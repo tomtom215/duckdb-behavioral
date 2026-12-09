@@ -22,7 +22,9 @@ env:
   # The DuckDB release the SQL logic tests (Makefile: DUCKDB_TEST_VERSION) and
   # the per-platform check below run against. The older releases are in the
   # `compat` matrix.
-  DUCKDB_VERSION: "v2.0.0"
+  DUCKDB_VERSION: "v2.0.1"
+  # Fail the build if any dependency enables the unstable DuckDB C API.
+  QUACK_RS_REQUIRE_STRICT_ABI: "1"
 
 jobs:
   build:
@@ -91,9 +93,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # v1.4.5 and v1.5.6 are the releases the community-extensions build
-        # compiles this extension for (scripts/build.py there).
-        duckdb: ["v1.3.2", "v1.4.4", "v1.4.5", "v1.5.0", "v1.5.6"]
+        # v1.4.5, v1.5.6 and v2.0.x are the releases the community-extensions
+        # build compiles this extension for (scripts/build.py there).
+        duckdb: ["v1.3.2", "v1.4.4", "v1.4.5", "v1.5.0", "v1.5.6", "v2.0.0"]
     steps:
       # No checkout of the code under test is needed beyond the scripts.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

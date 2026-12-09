@@ -80,7 +80,7 @@ the call, and `GROUP BY` is the normal way to use all but `sessionize`.
 
 One binary serves every DuckDB release: it uses only DuckDB's stable C API
 (stamped `C_STRUCT`, C API v1.2.0), and CI loads the same build into DuckDB 1.3.2,
-1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 and asserts the results. To build from source:
+1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0 and 2.0.1 and asserts the results. To build from source:
 
 ```bash
 git submodule update --init --recursive
@@ -123,8 +123,11 @@ What to expect from all of them:
   and CI runs a `GROUP BY` at 1 and 4 threads and requires identical rows.
   ClickHouse's own results depend on row order in two cases; see
   [ClickHouse parity](#clickhouse-parity).
-- **Exact at the edges.** Gaps touching DuckDB's `±infinity` timestamps are
-  computed exactly instead of wrapping.
+- **Overflow-safe at the edges.** Gaps touching DuckDB's `±infinity` timestamp
+  sentinels (`i64::MIN + 1` / `i64::MAX` microseconds) are computed in unsigned
+  64-bit arithmetic without signed wrap-around (`infinity - infinity` is `0`,
+  and finite-to-`±infinity` uses the sentinel microsecond distance rather than
+  symbolic `+∞`).
 
 Reference pages, with edge cases per function:
 [Function Reference](https://tomtom215.github.io/duckdb-behavioral/functions/sessionize.html).
@@ -304,29 +307,30 @@ depend on thread count or row order.
 
 ## Known limitations
 
-- **`TIMESTAMPTZ_NS` columns need a cast.** DuckDB 2.0.0 added the type and gave
-  it no implicit cast to `TIMESTAMP` or `TIMESTAMPTZ` (`TIMESTAMP_NS` has one), so
-  passing it to any function here is a binder error. Write
-  `ts::TIMESTAMPTZ` (rounded to the nearest microsecond; checked on 2.0.0).
+- **`TIMESTAMPTZ_NS` columns need a cast.** DuckDB 2.0.0+ added the type and gave
+  it no implicit cast to `TIMESTAMP` or `TIMESTAMPTZ` (`TIMESTAMP_NS` has one,
+  rounding to the nearest microsecond on DuckDB 2.0+), so passing `TIMESTAMPTZ_NS`
+  to any function here is a binder error. Write `ts::TIMESTAMPTZ` (rounded to the
+  nearest microsecond; checked on DuckDB 2.0.0 and 2.0.1 LTS).
 - **Crashes in DuckDB's C API aggregate path before 2.0.** Some query shapes
   make DuckDB read out of bounds for *every* C API aggregate, not just this
   extension ([duckdb/duckdb#26109](https://github.com/duckdb/duckdb/issues/26109),
-  fixed by [#26455](https://github.com/duckdb/duckdb/pull/26455) on the 2.0 line
-  only): `ORDER BY` inside the call, `OVER ()`, a frame written `BETWEEN
+  fixed by [#26455](https://github.com/duckdb/duckdb/pull/26455) in DuckDB 2.0.0
+  and later): `ORDER BY` inside the call, `OVER ()`, a frame written `BETWEEN
   UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`, and, on 1.3.2 through 1.4.5,
   `OVER (PARTITION BY g)` with no `ORDER BY`. **The community channel builds
-  this extension for DuckDB 1.4.5 and 1.5.6 as well as 2.0.0, so on those two
-  releases these crashes are yours.** Which releases crash was tested per shape:
+  this extension for DuckDB 1.4.5 and 1.5.6 as well as 2.0.x, so on those
+  pre-2.0 releases these crashes are yours.** Which releases crash was tested per shape:
 
-  | Query shape | 1.3.2 | 1.4.4 | 1.4.5 | 1.5.0 | 1.5.6 | 2.0.0 |
-  |---|---|---|---|---|---|---|
-  | `f(.. ORDER BY ts)`, `OVER ()`, `UNBOUNDED..UNBOUNDED` | crash | crash | crash | crash | crash | works |
-  | `OVER (PARTITION BY g)` or `OVER (PARTITION BY 1)` (no `ORDER BY`) | **crash** | **crash** | **crash** | works | works | works |
-  | `OVER (PARTITION BY g ORDER BY ts)` with any bounded frame | works | works | works | works | works | works |
+  | Query shape | 1.3.2 | 1.4.4 | 1.4.5 | 1.5.0 | 1.5.6 | 2.0.0 | 2.0.1 |
+  |---|---|---|---|---|---|---|---|
+  | `f(.. ORDER BY ts)`, `OVER ()`, `UNBOUNDED..UNBOUNDED` | crash | crash | crash | crash | crash | works | works |
+  | `OVER (PARTITION BY g)` or `OVER (PARTITION BY 1)` (no `ORDER BY`) | **crash** | **crash** | **crash** | works | works | works | works |
+  | `OVER (PARTITION BY g ORDER BY ts)` with any bounded frame | works | works | works | works | works | works | works |
 
   Run for `window_funnel` on every release shown (`scripts/crash-shapes.sh`
   prints this table); the first two rows were also run for the other seven
-  functions on 1.3.2 and 2.0.0, and on 2.0.0 CI asserts all eight functions on
+  functions on 1.3.2, 2.0.0, and 2.0.1, and on 2.0.1 CI asserts all eight functions on
   these shapes. None of these shapes is needed: the functions sort by timestamp
   themselves, so on DuckDB older than 2.0 use `GROUP BY` (and a join to put the
   result back on each row) or a bounded frame. Details:
@@ -428,14 +432,14 @@ microseconds with `(?t)` thresholds in seconds, windows are `INTERVAL`s, and
 
 | | |
 |---|---|
-| Unit tests | 544, plus 1 doc-test, including 39 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
-| Integration tests | 35, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, `±infinity` timestamps, and parallel determinism |
-| End-to-end | `make test_release` (8 SQL logic files in `test/sql/`) and 21 asserted queries (`scripts/compat-check.sh`; 25 on DuckDB 2.x, where the crash shapes above also run) on Linux and macOS, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0 and 1.5.6 |
+| Unit tests | 561, plus 1 doc-test, including 40 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
+| Integration tests | 38, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, `±infinity` timestamps, and parallel determinism |
+| End-to-end | `make test_release` (8 SQL logic files in `test/sql/`) and 21 asserted queries (`scripts/compat-check.sh`; 25 on DuckDB 2.x, where the crash shapes above also run) on Linux and macOS in DuckDB 2.0.1, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 |
 | Differential | Against ClickHouse, see above |
 | Mutation testing | cargo-mutants: 93.9% of viable mutants detected across the 9 non-FFI modules (0.10.0 audit, before the test changes in this release) |
 | Lints | Clippy pedantic + nursery + cargo groups with `-D warnings`; `unsafe_code` denied outside `src/ffi`, every `unsafe` block one operation with a `// SAFETY:` note (lint-enforced) |
-| CI | Format, clippy, tests on 2 OSes, docs, MSRV 1.88, compile checks for Windows, macOS x86_64, Linux ARM64 and WASM, `cargo deny`, workflow and shell lint, a documentation-consistency check, coverage; weekly toolchain, dependency, DuckDB-nightly and fuzzing canaries |
-| Fuzzing | cargo-fuzz targets for the parser, the sequence matcher and the funnel (`fuzz/`), run weekly |
+| CI | Format, clippy, tests on 3 OSes (Linux, macOS, Windows), docs, MSRV 1.88, compile checks for Windows, macOS x86_64, Linux ARM64 and WASM, Miri, ASan/LSan, PR fuzz smoke, `cargo deny` (root + `fuzz/`), workflow and shell lint, a documentation-consistency check, coverage; weekly toolchain, dependency, DuckDB-nightly and fuzzing canaries |
+| Fuzzing | cargo-fuzz targets for the parser, the sequence matcher and the funnel (`fuzz/`), run per PR (smoke) and weekly |
 | Releases | 4 platforms, SHA-256 checksums and build-provenance attestations; a stable release must be a CI-green commit of `main` |
 
 ## Building and contributing

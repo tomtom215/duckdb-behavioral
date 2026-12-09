@@ -114,15 +114,17 @@ to the nearest microsecond.
 
 For wildcard-separated patterns such as `(?1).*(?2).*(?3)`, a single scan
 takes the earliest event for each condition in turn and stops at the first
-full match. Other patterns use the two-pass matcher described under
-[`sequence_match`](./sequence-match.md#implementation); when no full match
-exists, a forward pass first finds the furthest `(?N)` step any chain reaches.
+full match; for adjacent-condition patterns up to 1,024 steps, bit-parallel
+Shift-And finds the first full match (or earliest longest partial prefix) in a
+single pass. Other patterns run the lightweight forward reachability pass first
+and only allocate multi-level feasibility bitsets for the steps actually
+reached, using monotonic two-pointer gate cursors in O(s · n) worst-case time.
 
 | Operation | Complexity |
 |---|---|
 | Update | O(1) amortized (event append) |
 | Combine | O(m) where m = events in other state |
-| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns, otherwise O(s · n log n) for s pattern steps |
+| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns and O(n · ceil(k / 64)) Shift-And for adjacent conditions, otherwise O(s · n) worst-case for s pattern steps |
 | Space | O(n) -- all collected events |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.

@@ -7,6 +7,119 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+Upgrades the extension to `quack-rs 0.21.0`, `quack-rs-tools 0.21.0`, and
+`libduckdb-sys 1.20001.0` targeting DuckDB v2.0.1 LTS (*Cyanoptera*), while
+preserving single-binary `C_STRUCT v1.2.0` compatibility back to DuckDB v1.3.2
+(540 SQL overloads unchanged). Fixes silent correctness bugs in `sessionize`,
+1-step `window_funnel_events`, and `NULL`-timestamp configuration validation;
+hardens FFI soundness and pattern-engine DoS resistance to `O(s · n)` worst-case
+time; and upgrades the CI pipeline with Miri, ASan/LSan, PR fuzz smoke, Windows
+CI testing, and `fuzz/` `cargo-deny` auditing.
+
+### Fixed
+
+- **`sessionize` `WindowSegmentTree` non-associativity & `NULL`-gap flip
+  (`CORR-1`)**: `SessionizeBoundaryState::new()` was not a right-identity for
+  `current_row_null`, causing `NULL`-gap rows to flip between a stale session
+  ID and `NULL` across DuckDB's 528-row segment-tree boundary. Added
+  `has_rows: bool` so `new()` is a proven two-sided monoid identity, and made
+  `NULL` gap rows call `mark_null_row()` so they emit `NULL` consistently at
+  every window position.
+- **1-step `window_funnel_events` returned the last matching timestamp instead
+  of the first (`CORR-2`)**: `group_any` and `group_once` did not stop when
+  `steps == 1` on `idx == 0`, overwriting the first match with every later
+  timestamp (contradicting the documented and multi-step "stop at the first
+  event that completes the funnel" rule). Both paths and the exhaustive oracle
+  now stop immediately on step 1 completion.
+- **Configuration validation bypassed on `NULL`-timestamp rows (`CORR-3`)**:
+  Invalid or conflicting intervals, modes, and patterns on `NULL`-timestamp rows
+  were silently skipped in `sessionize`, `window_funnel`, and `sequence_*`.
+  All non-`NULL` config arguments are now validated and recorded across every
+  row of the group (preserving `NULL` output for all-`NULL`-timestamp groups in
+  `sequence_*` via `has_valid_row: bool`).
+- **Negative `window_size_us` wrap-around & `num_steps > 32` shift overflow
+  (`CORR-4`, `CORR-8`)**: Direct Rust callers passing negative `window_size_us`
+  to `WindowFunnelState` now clamp safely to `0` instead of panicking or
+  wrapping to `u64::MAX`, and `SequenceNextNodeState` guards
+  `step < MAX_EVENT_CONDITIONS` before shifting.
+- **FFI soundness hardening (`FFI-1`–`FFI-6`)**:
+  - `Varchars::slot` now reads the 4-byte `duckdb_string_t` length first and
+    copies only initialized bytes (`4 + len` inline or `8 + size_of::<*const u8>()`
+    pointer) into a zeroed `[u8; 16]`, eliminating uninitialized-byte UB on
+    inline `< 12 B` strings and 32-bit `wasm32` pointer padding.
+  - Non-UTF-8 `VARCHAR` config and value columns now surface explicit SQL errors
+    via `VectorReader::try_read_str` instead of silently becoming `""`.
+  - OOM error paths use non-allocating `&'static str` messages, `finalize`
+    errors in `sequence_*` return immediately, failed-init states in
+    `window_funnel_events` / `sequence_match_events` emit `NULL`, and all LIST
+    outputs route through `quack_rs::vector::ListBuilder` with explicit bounds
+    and null-pointer guards.
+- **32-bit / WASM parser overflow & raw pattern size cap (`WASM-1`)**:
+  `parse_number` now accumulates in `u64` (identical on 32-bit and 64-bit),
+  caps condition indices to `1..=32`, and rejects raw pattern strings larger than
+  64 KiB.
+- **Pattern engine algorithmic DoS resistance (`SEC-1A/B/D`, `SEC-2`)**:
+  - Adjacent-condition patterns (`(?1)(?2)...`, up to 1,024 steps) now use
+    bit-parallel Shift-And (`[u64; 16]`) for `sequence_match`, `sequence_count`,
+    and `sequence_match_events`, eliminating `O(n · k)` late-mismatch blowup.
+  - Non-tail and tail gaps normalize redundant gates (`(?1)((?t>=1)(?t!=1))^255(?2)`
+    collapses to a single `Gte(2)` gate while preserving exact semantics for
+    sequential gates like `(?t<=5)(?t>=10)` and vacuous tail gates).
+  - Feasibility and range-reachability sweeps replace per-row galloping binary
+    searches with monotonic `O(n)` two-pointer gate cursors (`O(s · n)`
+    worst-case time with zero integer division in the hot cursor loop).
+  - `sequence_match` uses rolling 2-buffer feasibility (`O(n / 8)` bitset RAM
+    regardless of pattern length) with early-exit on empty levels and compact
+    `u32` `NextTrue` tables (`4 B/event`).
+- **`SequenceState::combine` compiled-pattern retention (`API-1`)**: Preserves
+  the cached `Arc<CompiledPattern>` when combining states.
+
+### Changed
+
+- **Stack upgrade to `quack-rs 0.21.0` + `quack-rs-tools 0.21.0` +
+  `libduckdb-sys 1.20001.0` (DuckDB v2.0.1 LTS)**:
+  - Explicit `EntryPointOptions::new().abi_policy(AbiPolicy::Strict).registration(Registration::Transactional)`
+    with `QUACK_RS_REQUIRE_STRICT_ABI=1` enforced across CI, E2E, and release.
+  - Migrated test harnesses, `description.yml` validation, release-profile
+    validation, and metadata stamping in `tests/extension_load.rs` to
+    `quack-rs-tools 0.21.0`.
+  - Enabled `[profile.release] overflow-checks = true`, Cargo `resolver = "3"`,
+    `allow_attributes_without_reason = "warn"`, and removed blanket integer-cast
+    lint allows across `src/` and `benches/`.
+  - Pinned Rust toolchain bumped from `1.99.1` to `1.100.1` (MSRV remains `1.88`).
+  - Removed retired `windows_amd64_rtools` from `description.yml`.
+- **Hot-path FFI & state optimizations (`PERF-1`, `PERF-2`, `PERF-4`, `PERF-6`,
+  `PERF-7`, `PERF-8`, `PERF-9`)**:
+  - `Chunk::bool_range` returns stack-inline `SmallVec<[Bools; 32]>` with
+    non-null bulk slice fast paths (`FastConditions`, `Timestamps::as_slice_if_all_valid`).
+  - `retention` uses `states.run_end` batching, bitmask updates, early-skip when
+    all conditions are already set, and stack-buffered `finalize_into`.
+  - `window_funnel` / `window_funnel_events` specialize `Scan` / `StepPath` over
+    `N ∈ {4, 8, 16, 32}` (shrinking per-group stack zeroing for 1–4 step funnels
+    from 17.4 KB to 320 B) and reuse `Matcher` scratch buffers across timestamp
+    groups in `strict_once`.
+  - `sequence_match_events` runs lightweight forward reachability first,
+    avoiding multi-level feasibility allocation when no chain (or only step 0)
+    is reached.
+  - `sequence_next_node` stores values in `String` with zero-copy `finalize_str()`
+    (feeding `quack-rs 0.21.0` inline `<= 12 B` `write_varchar`) and batches
+    updates with `states.run_end`.
+- **CI/CD & supply-chain hardening**:
+  - Added `windows-latest` to the `test` matrix, plus mandatory `miri`, `asan`
+    (ASan/LSan), `fuzz-smoke` (10s/target), and `fuzz/` `cargo-deny` gates.
+  - Hardened `deny.toml` (`all-features = true`, `unmaintained = "all"`,
+    `unsound = "all"`, `yanked = "deny"`, `unused-allowed-license = "deny"`,
+    `wildcards = "deny"`) and added dedicated `fuzz/deny.toml`.
+  - Updated `e2e.yml` to DuckDB `v2.0.1` and added `v2.0.0` to the `compat`
+    matrix (`v1.3.2`–`v2.0.1`).
+  - Updated `release.yml` `update-description-ref` to open a PR against `main`
+    instead of pushing directly, preserving branch protection (`GOV-1`).
+  - Absorbed SHA-pinned GitHub Actions updates (`install-action v2.90.5`,
+    `cargo-deny-action v2.1.2`, `codeql-action v4.39.3`, `action-gh-release v3.0.4`)
+    and fixed Dependabot `/fuzz` ignores for root crate dependencies.
+
 ## [0.11.0] - 2026-10-30
 
 No change to the SQL surface (540 overloads). Four results change:
@@ -1018,7 +1131,8 @@ all bumping deps to versions at or below those landed here: #58, #61,
 - 88.4% mutation testing kill rate (cargo-mutants)
 - MIT license
 
-[Unreleased]: https://github.com/tomtom215/duckdb-behavioral/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/tomtom215/duckdb-behavioral/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/tomtom215/duckdb-behavioral/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/tomtom215/duckdb-behavioral/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/tomtom215/duckdb-behavioral/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/tomtom215/duckdb-behavioral/compare/v0.9.1...v0.10.0

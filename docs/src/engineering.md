@@ -25,7 +25,7 @@ The project spans several distinct engineering disciplines:
 | **Database internals** | DuckDB's segment tree windowing, aggregate function lifecycle (init, update, combine, finalize, destroy), data chunk format |
 | **Algorithm design** | Feasibility-then-greedy pattern matching, recursive descent parsing, greedy funnel search, bitmask-based retention analysis |
 | **Performance engineering** | Cache-aware data structures, algorithmic complexity analysis, Criterion.rs benchmarking with confidence intervals, negative result documentation |
-| **Software quality** | 544 unit tests, 35 in-process integration tests (real extension load), 8 sqllogictest files (44 `query` + 34 `statement` directives) run against the DuckDB CLI, property-based testing (proptest), mutation testing (cargo-mutants, 93.9% of viable mutants detected in the 0.10.0 audit), zero clippy warnings under pedantic lints |
+| **Software quality** | 561 unit tests, 38 in-process integration tests (real extension load), 8 sqllogictest files (44 `query` + 34 `statement` directives) run against the DuckDB CLI, property-based testing (proptest), Miri + ASan/LSan + PR fuzz smoke, mutation testing (cargo-mutants, 93.9% of viable mutants detected in the 0.10.0 audit), zero clippy warnings under pedantic lints |
 | **CI/CD and release engineering** | Multi-platform builds (Linux x86/ARM, macOS x86/ARM), SemVer validation, artifact attestation, reproducible builds |
 | **Technical writing** | mdBook documentation site, function reference pages, optimization history with measured data, ClickHouse compatibility matrix |
 
@@ -134,16 +134,16 @@ graph TB
   documenting the invariants it relies on.
 
 - **Entry point** (`src/lib.rs`): Uses the `quack_rs::entry_point_v2!` macro
-  with the `Connection`/`Registrar` trait pattern. Functions are registered via
-  `con.register_aggregate_set(builder)` (variadic aggregates) and
-  `con.register_aggregate(builder)` (`sessionize`). This replaces ~80 lines of hand-rolled
+  with the `Connection`/`Registrar` trait pattern. All 8 aggregate functions are
+  registered via `con.register_aggregate_set(builder)` and `behavioral_version`
+  via `con.register_scalar(builder)`. This replaces ~80 lines of hand-rolled
   unsafe code and eliminates struct layout fragility across DuckDB versions.
 
 ### Why This Matters
 
 This architecture enables:
 
-- **Independent unit testing**: The 544 unit tests exercise Rust structs
+- **Independent unit testing**: The 561 unit tests exercise Rust structs
   directly and run in about two seconds, without loading the extension.
 - **Safe evolution**: Updating the DuckDB version only requires updating
   `libduckdb-sys` in `Cargo.toml` and re-running E2E tests. Business logic
@@ -163,8 +163,8 @@ This architecture enables:
 graph TB
     subgraph "Complementary Test Levels"
         L3["Mutation Testing<br/>93.9% detected (570/607, 0.10.0 audit)<br/>cargo-mutants"]
-        L2["Integration + E2E<br/>29 in-process LOAD tests<br/>8 sqllogictest files on the DuckDB CLI"]
-        L1["Unit Tests (544)<br/>State lifecycle, edge cases, combine correctness<br/>Property-based (39 proptest), mutation-guided (67)"]
+        L2["Integration + E2E<br/>38 in-process LOAD tests<br/>8 sqllogictest files on the DuckDB CLI"]
+        L1["Unit Tests (561)<br/>State lifecycle, edge cases, combine correctness<br/>Property-based (40 proptest), mutation-guided (67)"]
     end
 
     style L1 fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
@@ -174,7 +174,7 @@ graph TB
 
 This project implements a rigorous multi-level testing strategy:
 
-**Level 1: Unit Tests (544 tests)**
+**Level 1: Unit Tests (561 tests)**
 
 Organized by category within each module:
 
@@ -184,7 +184,7 @@ Organized by category within each module:
   at type boundaries (`u32::MAX`, `i64::MIN`)
 - **Combine correctness** -- empty-into-empty, empty-into-populated,
   populated-into-empty, associativity verification, configuration propagation
-- **Property-based tests (37 proptest)** -- algebraic properties required by
+- **Property-based tests (40 proptest)** -- algebraic properties required by
   DuckDB's segment tree: combine associativity, commutativity, identity element,
   idempotency, monotonicity; plus two differential tests that check the
   sequence matcher against the original backtracking search on random
@@ -207,10 +207,11 @@ missed:
    configuration)
 
 This same load → register → execute chain also runs **in-process inside
-`cargo test`** (`tests/extension_load.rs`, 34 tests; run with
+`cargo test`** (`tests/extension_load.rs`, 38 tests; run with
 `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features`). It
-builds the real release `cdylib`, appends the DuckDB metadata footer, and
-`LOAD`s it via `quack_rs::testing::InMemoryDb::open_unsigned()` — so the entire
+builds the real release `cdylib`, appends the DuckDB metadata footer via
+`quack-rs-tools`, and `LOAD`s it via
+`quack_rs_tools::testing::InMemoryDb::open_unsigned()` — so the entire
 class of FFI-registration bugs above is now caught by the regular test suite,
 not only by the CLI-based E2E job in CI.
 
@@ -345,7 +346,7 @@ single core (a Criterion microbenchmark of the Rust state, not a SQL query; see
 
 DuckDB's Rust crate does not provide high-level aggregate function
 registration. This project uses the [quack-rs](https://crates.io/crates/quack-rs)
-SDK (v0.20.0) which wraps the raw C API with safe builders
+SDK (v0.21.0) which wraps the raw C API with safe builders
 (including `returns_logical(LogicalType)` for `LIST(T)` return types),
 state management, vector I/O, LIST output helpers, and the
 `aggregate_{update,combine,finalize}_callback!` macros that turn a panic into
@@ -417,9 +418,9 @@ flowchart LR
     SQL["Pattern String<br/>'(?1).*(?t<=3600)(?2)'"] --> PARSE["Recursive Descent<br/>Parser"]
     PARSE --> STEPS["CompiledPattern<br/>Condition(1), AnyEvents,<br/>TimeConstraint(<=, 3600),<br/>Condition(2)"]
     STEPS --> CLASS{Classify}
-    CLASS -->|"All adjacent"| FAST1["O(n) Sliding<br/>Window"]
+    CLASS -->|"All adjacent"| FAST1["O(n) Shift-And<br/>Bit-Parallel"]
     CLASS -->|"Wildcard-separated"| FAST2["O(n) Linear<br/>Scan"]
-    CLASS -->|"Time constraints<br/>or mixed"| NFA["Feasibility pass +<br/>greedy walk"]
+    CLASS -->|"Time constraints<br/>or mixed"| NFA["Feasibility pass +<br/>two-pointer cursors"]
 
     style SQL fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
     style PARSE fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
@@ -432,18 +433,20 @@ flowchart LR
 
 - A **recursive descent parser** that compiles pattern strings (e.g.,
   `(?1).*(?t<=3600)(?2)`) into an intermediate representation of typed steps
-- A **general matcher** for every other shape: one backward pass per
-  event-consuming step marks the positions from which the rest of the pattern
-  can still complete, then a forward walk takes the earliest such position at
-  each step. It returns exactly the match a lazy (`.*` matches as little as
-  possible) backtracking search finds first, in O(s · n log n) for `n` events
-  and `s` pattern steps. The extension used that backtracking search through
-  v0.9.1; it was replaced for being quadratic per group on patterns with
-  `.*` or skipping time constraints. It is kept as a test-only oracle, and
-  differential property tests check that the two agree.
+- A **general matcher** for every other shape: redundant gap gates are
+  normalized, then one backward pass per event-consuming step with monotonic
+  two-pointer gate cursors marks the positions from which the rest of the
+  pattern can still complete, and a forward walk takes the earliest such
+  position at each step. It returns exactly the match a lazy (`.*` matches as
+  little as possible) backtracking search finds first, in O(s · n) worst-case
+  time for `n` events and `s` pattern steps (`sequence_match` uses only two
+  rolling bitsets, O(n / 8) bitset memory). The extension used that
+  backtracking search through v0.9.1; it was replaced for being quadratic per
+  group on patterns with `.*` or skipping time constraints. It is kept as a
+  test-only oracle, and differential property tests check that the two agree.
 - **Fast-path classifiers** that detect common pattern shapes (adjacent
-  conditions, wildcard-separated conditions) and dispatch to specialized O(n)
-  linear scans
+  conditions up to 1,024 steps via bit-parallel Shift-And, wildcard-separated
+  conditions via linear scan) and dispatch to specialized O(n) paths
 
 ### Combine Semantics in DuckDB's Segment Tree
 
@@ -460,11 +463,11 @@ incorrect results that passed all unit tests but failed E2E validation.
 
 | Metric | Value |
 |---|---|
-| Unit tests | 544 |
+| Unit tests | 561 |
 | Doc-tests | 1 |
-| In-process integration tests | 29 (`tests/extension_load.rs`) |
+| In-process integration tests | 38 (`tests/extension_load.rs`) |
 | SQL logic tests | 8 files: 44 `query` + 34 `statement` directives |
-| Property-based tests | 37 (proptest) |
+| Property-based tests | 40 (proptest) |
 | Mutation-guided tests | 67 |
 | Mutation kill rate | 93.9% detected (570/607 viable, 0.10.0 audit of the non-FFI modules) |
 | Clippy warnings | 0 (pedantic + nursery + cargo) |
@@ -472,7 +475,7 @@ incorrect results that passed all unit tests but failed E2E validation.
 | MSRV | Rust 1.88 |
 | Criterion benchmark files | 7 |
 | Max benchmark scale | 1 billion elements (`sessionize_update`) |
-| CI jobs | 11 (fmt, clippy, test, doc, MSRV, cross-check, deny, hygiene, coverage, e2e, ci-gate) |
+| CI jobs | 14 (fmt, clippy, test on Linux/macOS/Windows, doc, MSRV, cross-check, miri, asan, fuzz-smoke, deny, hygiene, coverage, e2e, ci-gate) |
 | Documented negative results | 5 (radix sort, branchless, string pool, compiled pattern, first-condition pre-check) |
 | ClickHouse parity | Complete (all 6 ClickHouse behavioral functions, all modes, 32 conditions) + 2 extension-only functions |
 
@@ -483,8 +486,8 @@ incorrect results that passed all unit tests but failed E2E validation.
 | Layer | Technology | Purpose |
 |---|---|---|
 | Language | Rust (stable, MSRV 1.88) | Memory safety, zero-cost abstractions, `unsafe` confinement |
-| Database | DuckDB 2.0.0 (stable C API; loads into 1.3.2+) | Analytical SQL engine, segment tree windowing |
-| FFI | quack-rs 0.20.0 over libduckdb-sys 1.20000.1 (C API) | Aggregate registration, callback macros, vector I/O |
+| Database | DuckDB 2.0.1 LTS (stable C API; loads into 1.3.2+) | Analytical SQL engine, segment tree windowing |
+| FFI | quack-rs 0.21.0 + quack-rs-tools 0.21.0 over libduckdb-sys 1.20001.0 (C API) | Aggregate registration, callback macros, vector I/O, test/validation tooling |
 | Benchmarking | Criterion.rs | Statistical benchmarking with confidence intervals |
 | Property testing | proptest | Algebraic property verification |
 | Mutation testing | cargo-mutants | Test suite effectiveness measurement |

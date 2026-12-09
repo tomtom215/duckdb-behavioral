@@ -34,15 +34,15 @@ The extension has exactly **three** runtime dependencies:
 
 | Crate | Version | Purpose |
 |-------|---------|---------|
-| `quack-rs` | `=0.20.0` | Rust SDK for DuckDB loadable extensions — entry point macro, aggregate builders, safe state management, vector I/O |
-| `libduckdb-sys` | `=1.20000.1` | DuckDB C API bindings (re-exported by quack-rs; pinned explicitly because the FFI callbacks use its raw types) |
-| `smallvec` | `1` | Inline storage for the first two events of a group, so the many tiny groups of a typical query make no heap allocation (locked by `Cargo.lock`) |
+| `quack-rs` | `0.21.0` | Rust SDK for DuckDB loadable extensions — entry point macro (`AbiPolicy::Strict`), aggregate builders, safe state management, vector I/O |
+| `libduckdb-sys` | `1.20001.0` | DuckDB C API bindings (re-exported by quack-rs; declared explicitly because the FFI callbacks use its raw types) |
+| `smallvec` | `1.16.6` | Inline storage for small event groups and chunk-level condition columns (locked by `Cargo.lock`) |
 
-`quack-rs` and `libduckdb-sys` are **pinned exactly** to prevent silent updates.
+All dependency versions are locked by `Cargo.lock` and CI builds with `--locked`.
 `quack-rs` provides `entry_point_v2!`, `Connection`/`Registrar` trait,
 `AggregateFunctionSetBuilder`, `FfiState<T>`, `VectorReader`/`VectorWriter`,
-the `aggregate_{update,combine,finalize}_callback!` macros (panic guard that
-reports a panic as a SQL error), and `AggregateTestHarness`.
+`ListBuilder`, and the `aggregate_{update,combine,finalize}_callback!` macros
+(panic guard that reports a panic as a SQL error).
 `libduckdb-sys` with the `loadable-extension` feature provides runtime
 function pointer stubs via global atomic statics.
 
@@ -53,7 +53,7 @@ release extension binary:
 
 | Crate | Purpose |
 |-------|---------|
-| `quack-rs` (`bundled-test-prebuilt`, feature `e2e`) | `InMemoryDb` for the in-process extension-load integration test; it brings in the `duckdb` crate, which links a prebuilt libduckdb (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`). Off by default: `cargo test --lib` builds without it |
+| `quack-rs-tools` (`0.21.0`, `bundled-test-prebuilt` via feature `e2e`) | `AggregateTestHarness`, `validate`, `append_metadata`, and `InMemoryDb` for the in-process extension-load integration test; `e2e` brings in the `duckdb` crate, which links a prebuilt libduckdb (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`). Off by default: `cargo test --lib` builds without it |
 | `criterion` | Benchmarking framework |
 | `proptest` | Property-based testing |
 
@@ -79,10 +79,11 @@ Release builds use the following Cargo profile for deterministic output:
 ```toml
 [profile.release]
 opt-level = 3
-lto = true          # Full link-time optimization
-codegen-units = 1   # Single codegen unit
-panic = "unwind"    # Required: quack-rs turns callback panics into SQL errors
-strip = true        # Strip debug symbols
+lto = true            # Full link-time optimization
+codegen-units = 1     # Single codegen unit
+overflow-checks = true # Catch integer overflow in release builds
+panic = "unwind"      # Required: quack-rs turns callback panics into SQL errors
+strip = true          # Strip debug symbols
 ```
 
 Using `codegen-units = 1` and `lto = true` reduces non-determinism from
@@ -94,7 +95,7 @@ to pin all transitive dependency versions.
 Release artifacts include:
 
 1. **SHA256 checksums** (`SHA256SUMS.txt`) for every release artifact
-2. **GitHub artifact attestations** via `actions/attest-build-provenance` v4.1.0 (SHA-pinned),
+2. **GitHub artifact attestations** via `actions/attest-build-provenance` v4.2.2 (SHA-pinned),
    which provides a cryptographic link between the artifact and the GitHub
    Actions build that produced it
 3. **Immutable build logs** in GitHub Actions with full command output
@@ -106,7 +107,7 @@ Release artifacts include:
 sha256sum -c SHA256SUMS.txt
 
 # Verify GitHub attestation (requires gh CLI)
-gh attestation verify behavioral-v0.11.0-linux_amd64.tar.gz \
+gh attestation verify behavioral-v0.12.0-linux_amd64.tar.gz \
   --repo tomtom215/duckdb-behavioral
 ```
 

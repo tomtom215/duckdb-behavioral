@@ -99,15 +99,16 @@ does the `behavioral_version()` scalar. In all, 540 overloads.
 ### Entry Point via quack-rs
 
 The extension uses the `quack_rs::entry_point_v2!` macro with the
-`Connection`/`Registrar` trait pattern. Functions are registered via
-`con.register_aggregate_set(builder)` (variadic aggregates),
-`con.register_aggregate(builder)` (`sessionize`), and
-`con.register_scalar(builder)` (`behavioral_version`). This replaces ~80 lines of
+`Connection`/`Registrar` trait pattern. All 8 aggregate functions are registered
+via `con.register_aggregate_set(builder)` and `behavioral_version` via
+`con.register_scalar(builder)`. This replaces ~80 lines of
 hand-rolled unsafe code from earlier versions.
 
 ### quack-rs SDK
 
-The FFI layer uses [quack-rs](https://crates.io/crates/quack-rs) v0.20.0,
+The FFI layer uses [quack-rs](https://crates.io/crates/quack-rs) v0.21.0
+(plus [quack-rs-tools](https://crates.io/crates/quack-rs-tools) v0.21.0 for
+dev-only testing, metadata stamping, and `description.yml` validation),
 a Rust SDK for DuckDB loadable extensions. It provides:
 
 - **`AggregateFunctionSetBuilder`**: Safe registration of function sets with
@@ -115,21 +116,23 @@ a Rust SDK for DuckDB loadable extensions. It provides:
   and `.returns_logical(LogicalType)` for parameterized types like `LIST(T)`.
 - **`FfiState<T>`**: Null-checked state management with `with_state_mut()`
   returning `Option<&mut T>`, safe init/destroy lifecycle.
-- **`VectorReader`**: Safe input reading (`read_bool()`, `read_str()`,
-  `read_i64()`, `read_interval()`, `is_valid()`).
+- **`VectorReader`**: Safe input reading (`read_bool()`, `try_read_str()`,
+  `read_i64()`, `read_interval()`, `is_valid()`, `all_valid()`, `as_slice()`).
 - **`VectorWriter`**: Safe output writing (`write_i32()`, `write_bool()`,
-  `write_varchar()`, `set_null()` with automatic validity bitmap setup).
-- **`ListVector`**: Safe LIST output (`reserve()`, `set_size()`, `set_entry()`,
-  `child_writer()`) replacing raw `duckdb_list_vector_*` pointer arithmetic.
+  `write_varchar()` with zero-allocation inline ≤12 B writes, `set_null()` with
+  automatic validity bitmap setup).
+- **`ListBuilder` / `ListVector`**: Safe bounded LIST output (`with_element_limit`,
+  `push_row`, `try_finish`) replacing raw `duckdb_list_vector_*` pointer arithmetic.
 - **`LogicalType::list()`**: RAII construction of `LIST(T)` types for
   `returns_logical()`.
 - **`aggregate_{update,combine,finalize}_callback!`**: Macros that generate
   the `extern "C"` callbacks with a panic guard, reporting a panic as a SQL
   error.
-- **`AggregateTestHarness`**: Unit-test harness for verifying combine
-  config-propagation without E2E testing.
-- **`testing::InMemoryDb`** (dev-only `bundled-test-prebuilt` feature): used
-  by `tests/extension_load.rs` to `LOAD` the built extension in-process.
+- **`AggregateTestHarness`** (`quack-rs-tools`): Unit-test harness for verifying
+  combine config-propagation without E2E testing.
+- **`testing::InMemoryDb`** (`quack-rs-tools`, dev-only `bundled-test-prebuilt`
+  feature): used by `tests/extension_load.rs` to `LOAD` the built extension
+  in-process.
 
 All 8 aggregate functions use quack-rs builders for registration: the seven
 variadic functions via `AggregateFunctionSetBuilder` (including `retention`,
@@ -139,13 +142,14 @@ and `sessionize` via the same builder with a fixed argument list (two
 overloads, one per timestamp type) — DuckDB windows any aggregate, so no
 window-specific registration exists.
 The in-process extension-load tests sit behind the `e2e` feature, which makes
-quack-rs depend on the `duckdb` crate so that they link a prebuilt libduckdb
+`quack-rs-tools` depend on the `duckdb` crate so that they link a prebuilt libduckdb
 (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`); without it the unit tests build
 with no DuckDB library at all.
 
-The extension uses only the stable C API. The `.duckdb_extension` file is
+The extension uses only the stable C API (`AbiPolicy::Strict`, enforced with
+`QUACK_RS_REQUIRE_STRICT_ABI=1`). The `.duckdb_extension` file is
 stamped with C API version `v1.2.0` and ABI type `C_STRUCT`, so one binary
-loads into DuckDB 1.3.2 and later (CI checks 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, and 2.0.0).
+loads into DuckDB 1.3.2 and later (CI checks 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0, and 2.0.1).
 
 ## Event Representation
 
@@ -189,9 +193,9 @@ flowchart LR
 
     SQL --> PARSE --> CP --> CLASS
 
-    CLASS -->|Adjacent| ADJ["O(n) Sliding Window"]
+    CLASS -->|Adjacent| ADJ["O(n) Shift-And"]
     CLASS -->|Wildcard-separated| WC["O(n) Linear Scan"]
-    CLASS -->|Complex| NFA["Feasibility pass +<br/>greedy walk"]
+    CLASS -->|Complex| NFA["O(s · n) Feasibility +<br/>two-pointer cursors"]
 
     ADJ --> RES["MatchResult"]
     WC --> RES
@@ -223,12 +227,14 @@ The recursive descent parser (`parser.rs`) converts pattern strings like
 The executor (`executor.rs`) classifies patterns at execution time and dispatches
 to specialized code paths:
 
-- **Adjacent conditions** (`(?1)(?2)(?3)`): O(n) sliding window scan
+- **Adjacent conditions** (`(?1)(?2)(?3)`, up to 1,024 steps): bit-parallel
+  Shift-And scan (`O(n)` for `k <= 64`, `O(n · ceil(k / 64))` up to 1,024)
 - **Wildcard-separated** (`(?1).*(?2).*(?3)`): O(n) single-pass linear scan
-- **Everything else**: a backward pass per `(?N)`/`.` step marks the events
-  from which the rest of the pattern can still complete, then a forward walk
-  takes the earliest such event at each step. O(s · n log n) for `s` pattern
-  steps.
+- **Everything else**: redundant gap gates are normalized, then a backward pass
+  per `(?N)`/`.` step using monotonic two-pointer gate cursors marks the events
+  from which the rest of the pattern can still complete, and a forward walk
+  takes the earliest such event at each step — O(s · n) worst-case time for
+  `s` pattern steps (`sequence_match` uses only two rolling bitsets).
 
 Two entry points are provided:
 

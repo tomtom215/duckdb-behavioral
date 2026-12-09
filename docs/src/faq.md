@@ -28,7 +28,7 @@ git submodule update --init --recursive   # first time only
 cp target/release/libbehavioral.so /tmp/behavioral.duckdb_extension   # .dylib on macOS
 python3 extension-ci-tools/scripts/append_extension_metadata.py \
   -l /tmp/behavioral.duckdb_extension -n behavioral \
-  -p linux_amd64 -dv v1.2.0 -ev v0.11.0 \
+  -p linux_amd64 -dv v1.2.0 -ev v0.12.0 \
   -o /tmp/behavioral.duckdb_extension
 ```
 
@@ -402,16 +402,19 @@ defined by `GROUP BY` for aggregate functions or `PARTITION BY` for `sessionize`
 Memory scales linearly with the number of events in that group: a single user
 with 10 million events needs about 160 MB for the event-collecting functions
 (16 bytes per event). While finalizing, `sequence_*` patterns that use more
-than conditions and `.*` also need about 8 bytes per event, plus one bit per event
-for each `(?N)` or `.` step; patterns are capped at 1024 steps. This memory is
+than conditions and `.*` also need about 4 bytes per event (`u32` `NextTrue`
+index) plus two rolling bitsets (`n / 4` bytes) for `sequence_match`, or one bit
+per event per `(?N)`/`. ` step for `sequence_count` and `sequence_match_events`;
+patterns are capped at 1024 steps (and 64 KiB raw input). This memory is
 not counted against DuckDB's `memory_limit`; an allocation that fails raises
 an `out of memory` error instead of crashing.
 
 Time is linear for `window_funnel`, `retention`, `sessionize`,
 `sequence_next_node`, and for `sequence_*` patterns built only from
-conditions and `.*`. Other `sequence_*` patterns (time constraints, `.`,
-adjacent conditions mixed with `.*`) take O(s · n log n) for `s` pattern
-steps. With one group of 10 million events, `sequence_count` took 0.78–0.90 s
+conditions and `.*` (adjacent conditions up to 1,024 steps use bit-parallel
+Shift-And). Other `sequence_*` patterns (time constraints, `.`,
+adjacent conditions mixed with `.*`) take O(s · n) worst-case time for `s`
+pattern steps after gap normalization and monotonic two-pointer gate cursors. With one group of 10 million events, `sequence_count` took 0.78–0.90 s
 for `(?1).*(?t<5)(?2).*(?3)` and for `(?1)(?t>=5)(?3)` (DuckDB 1.5.6, 3 runs
 each). Through v0.9.1 these patterns used a backtracking search that was
 quadratic when the pattern did not complete: 8.3–9.1 s at 32,000 events, and
@@ -527,20 +530,20 @@ A defect in DuckDB's C API for aggregate functions
 ([duckdb/duckdb#26109](https://github.com/duckdb/duckdb/issues/26109)) makes
 DuckDB read out of bounds, and usually crash with a segmentation fault, when
 **any** aggregate registered through the C API, including every function in
-this extension, is called in certain shapes. DuckDB fixed it for 2.0.0 only
+this extension, is called in certain shapes. DuckDB fixed it in 2.0.0 and later
 ([duckdb/duckdb#26455](https://github.com/duckdb/duckdb/pull/26455) makes the C
 API aggregate update flatten the state vector); the heads of the 1.4 and 1.5
 branches still lack the fix, and the community channel builds this extension
-for 1.4.5 and 1.5.6 as well as 2.0.0. Which DuckDB release crashes on which
+for 1.4.5 and 1.5.6 as well as 2.0.x. Which DuckDB release crashes on which
 shape (`window_funnel`, run by `scripts/crash-shapes.sh`):
 
-| Query shape | 1.3.2 | 1.4.4 | 1.4.5 | 1.5.0 | 1.5.6 | 2.0.0 |
-|---|---|---|---|---|---|---|
-| `ORDER BY` inside the call, such as `retention(c1, c2 ORDER BY ts)` | crash | crash | crash | crash | crash | ok |
-| `OVER ()` | crash | crash | crash | crash | crash | ok |
-| A frame written `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | crash | crash | crash | crash | crash | ok |
-| `OVER (PARTITION BY g)` or `OVER (PARTITION BY 1)`, no `ORDER BY` | crash | crash | crash | ok | ok | ok |
-| `OVER (PARTITION BY g ORDER BY ts)`, running or bounded frame | ok | ok | ok | ok | ok | ok |
+| Query shape | 1.3.2 | 1.4.4 | 1.4.5 | 1.5.0 | 1.5.6 | 2.0.0 | 2.0.1 |
+|---|---|---|---|---|---|---|---|
+| `ORDER BY` inside the call, such as `retention(c1, c2 ORDER BY ts)` | crash | crash | crash | crash | crash | ok | ok |
+| `OVER ()` | crash | crash | crash | crash | crash | ok | ok |
+| A frame written `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | crash | crash | crash | crash | crash | ok | ok |
+| `OVER (PARTITION BY g)` or `OVER (PARTITION BY 1)`, no `ORDER BY` | crash | crash | crash | ok | ok | ok | ok |
+| `OVER (PARTITION BY g ORDER BY ts)`, running or bounded frame | ok | ok | ok | ok | ok | ok | ok |
 
 On DuckDB 2.0.0 none of the shapes crashed for any of the eight functions
 (100,000 rows in one partition), and the seven event functions returned the

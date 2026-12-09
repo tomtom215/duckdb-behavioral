@@ -52,7 +52,10 @@ FROM events;
 - A gap exactly equal to the threshold does **not** start a new session; the gap
   must strictly exceed the threshold.
 - The threshold may differ per row: each row is compared with its own gap.
-- Gaps touching DuckDB's `±infinity` timestamps are computed exactly.
+- Gaps touching DuckDB's `±infinity` timestamp sentinels (`i64::MIN + 1` /
+  `i64::MAX` microseconds) are computed in unsigned 64-bit arithmetic without
+  signed wrap-around (`infinity - infinity = 0`, finite-to-`±infinity` uses
+  the sentinel microsecond distance).
 - A row whose timestamp is below the previous row's in the same window raises
   an error; order ascending. Equal timestamps are fine.
 
@@ -78,15 +81,16 @@ silently sessionizing with a zero threshold:
   day/hour/minute/second units (e.g. `INTERVAL '30 minutes'`)
 - **Negative gap** — the gap must be non-negative
 
-With a frame ending at the current row (the default), a `NULL` timestamp
-produces a `NULL` session ID for that row. The rule follows the frame's last
-row, so with a frame that ends elsewhere it applies to that row instead: over
-`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` with the `NULL`
-timestamps sorted last (`NULLS LAST`) every row of the partition is `NULL`, and
-sorted first every row, the `NULL` ones too, gets the last session's ID. Keep
-`NULL` timestamps out of such windows (`WHERE ts IS NOT NULL`). A row whose gap
-is `NULL` is left out of the session chain and receives the current session ID
-(`NULL` if no earlier row counted).
+With a frame ending at the current row (the default), a `NULL` timestamp or a
+`NULL` gap produces a `NULL` session ID for that row (without advancing or
+corrupting the session chain for subsequent non-`NULL` rows). The rule follows
+the frame's last row, so with a frame that ends elsewhere it applies to that
+row instead: over `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`
+with `NULL` rows sorted last (`NULLS LAST`) every row of the partition is
+`NULL`, and sorted first every row gets the last session's ID. Keep `NULL`
+timestamps and gaps out of such windows (`WHERE ts IS NOT NULL`). Non-`NULL`
+gaps on `NULL`-timestamp rows are still validated (month-based or negative gaps
+raise an error).
 
 
 ### Timestamp types

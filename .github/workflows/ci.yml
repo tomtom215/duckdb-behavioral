@@ -26,11 +26,8 @@ env:
   CARGO_NET_RETRY: 5
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
-  # Dev/test builds link a prebuilt libduckdb downloaded by libduckdb-sys
-  # instead of compiling DuckDB's C++ tree from source (quack-rs
-  # `bundled-test-prebuilt`). The release path (`make release` in e2e.yml)
-  # does not set it.
-  DUCKDB_DOWNLOAD_LIB: "1"
+  # Fail the build if any dependency enables the unstable DuckDB C API.
+  QUACK_RS_REQUIRE_STRICT_ABI: "1"
 
 # Every `cargo` call uses --locked: a stale Cargo.lock fails the job instead
 # of being silently rewritten.
@@ -56,6 +53,8 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      DUCKDB_DOWNLOAD_LIB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,16 +68,18 @@ jobs:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      DUCKDB_DOWNLOAD_LIB: "1"
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-nextest
       # Unit tests, proptests, and tests/extension_load.rs (which builds the
@@ -87,7 +88,9 @@ jobs:
       # at full scale (a billion elements), for nothing a unit test does not.
       - run: cargo nextest run --lib --tests --all-features --locked --profile ci
       # nextest does not run doc-tests.
-      - run: cargo test --doc --locked
+      - env:
+          DUCKDB_DOWNLOAD_LIB: "0"
+        run: cargo test --doc --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -116,6 +119,8 @@ jobs:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      DUCKDB_DOWNLOAD_LIB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,6 +161,89 @@ jobs:
           cache-key: cross-${{ matrix.target }}
       - run: cargo check --target "${{ matrix.target }}" --lib --locked
 
+  # ── Memory safety and fuzzing ────────────────────────────────────────
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: ""
+      DUCKDB_DOWNLOAD_LIB: "0"
+      MIRIFLAGS: "-Zmiri-disable-isolation"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: nightly
+          components: miri rust-src
+          cache-key: miri
+      - name: Run pure-Rust core and FFI layout tests under Miri
+        run: >-
+          cargo miri test --lib --locked --
+          ffi::view::tests
+          common::
+          sessionize::boundary_tests
+          sessionize::infinity_tests
+          retention::tests
+          window_funnel::tests
+          sequence::tests
+          sequence_next_node::tests
+          sequence_next_node::mutation_tests
+          pattern::parser::tests
+          pattern::parser::normalization_tests
+          pattern::parser::overflow_tests
+          pattern::parser::step_limit_tests
+          pattern::parser::max_condition_tests
+          pattern::parser::error_text_tests
+          pattern::executor::memory_tests
+
+  asan:
+    name: AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-Z sanitizer=address"
+      ASAN_OPTIONS: "allocator_may_return_null=1:detect_leaks=1"
+      DUCKDB_DOWNLOAD_LIB: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: nightly
+          cache-key: asan
+      - name: Run pure-Rust test suite under ASan/LSan
+        run: cargo test --target x86_64-unknown-linux-gnu --lib --locked
+
+  fuzz-smoke:
+    name: Fuzz smoke (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: ""
+      DUCKDB_DOWNLOAD_LIB: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse, sequence, funnel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: nightly
+          cache-key: fuzz-smoke
+      - name: Install cargo-fuzz
+        run: cargo install --locked --version 0.13.2 cargo-fuzz
+      - name: Fuzz ${{ matrix.target }} (10s smoke)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo fuzz run "$TARGET" -- -max_total_time=10 -timeout=5 -dict=fuzz/dict.txt
+
   # ── Supply chain and hygiene ─────────────────────────────────────────
   deny:
     name: Cargo deny
@@ -165,9 +253,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - name: Check root crate
+        uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
         with:
           command: check advisories bans licenses sources
+      - name: Check fuzz crate
+        uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check --config fuzz/deny.toml advisories bans licenses sources
 
   hygiene:
     name: Hygiene (unused deps, typos, workflows)
@@ -177,7 +271,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-machete,typos,zizmor,shellcheck
       # `--with-metadata` asks cargo for the real dependency graph, which finds
@@ -216,6 +310,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     continue-on-error: true
+    env:
+      DUCKDB_DOWNLOAD_LIB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -223,7 +319,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-llvm-cov,cargo-nextest
       - name: Generate coverage report
@@ -250,6 +346,9 @@ jobs:
       - doc
       - msrv
       - cross-check
+      - miri
+      - asan
+      - fuzz-smoke
       - deny
       - hygiene
       - e2e

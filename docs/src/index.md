@@ -225,9 +225,10 @@ Key design choices that enable this performance:
   bitmask OR
 - **In-place combine** for event-collecting functions -- O(N) amortized instead
   of O(N^2) from repeated allocation
-- **Sequence fast paths** -- common pattern shapes dispatch to specialized O(n)
-  linear scans; every other pattern uses a feasibility pass plus a greedy walk,
-  O(s · n log n), replacing a backtracking search that was quadratic per group
+- **Sequence fast paths** -- common pattern shapes dispatch to bit-parallel
+  Shift-And or linear scans; every other pattern uses normalized gaps,
+  monotonic two-pointer gate cursors, and a greedy walk in O(s · n) worst-case
+  time, replacing a backtracking search that was quadratic per group
 - **Presorted detection** -- O(n) check skips O(n log n) sort when events
   already arrive in timestamp order
 
@@ -246,11 +247,11 @@ For a comprehensive technical overview, see the
 | Area | Highlights |
 |---|---|
 | **Language & Safety** | Pure Rust core with `unsafe` confined to the FFI bridge (`src/ffi/`, 10 files). Aggregate callbacks wrapped by quack-rs `aggregate_*_callback!` macros, which turn a panic into a SQL error. Zero clippy warnings under pedantic, nursery, and cargo lint groups. |
-| **Testing Rigor** | 544 unit tests, 35 in-process integration tests that `LOAD` the built extension, 78 sqllogictest directives (44 `query` + 34 `statement`) across 8 SQL test files run against the DuckDB CLI, 37 property-based tests (proptest), 88.4% mutation kill rate (cargo-mutants, measured on v0.4.x and not re-measured since). |
+| **Testing Rigor** | 561 unit tests, 38 in-process integration tests that `LOAD` the built extension, 78 sqllogictest directives (44 `query` + 34 `statement`) across 8 SQL test files run against the DuckDB CLI, 40 property-based tests (proptest), Miri + ASan/LSan + PR fuzz smoke, 93.9% mutation detection rate (cargo-mutants, 0.10.0 audit). |
 | **Performance** | Optimization sessions recorded in [PERF.md](https://github.com/tomtom215/duckdb-behavioral/blob/main/PERF.md) with before/after Criterion.rs measurements and 95% confidence intervals, including a 1-billion-event `sessionize_update` benchmark and five documented negative results. |
-| **Algorithm Design** | Custom pattern engine with recursive descent parser, fast-path classification, and a feasibility-then-greedy matcher differentially tested against a backtracking reference. Bitmask-based retention with O(1) combine. |
-| **Database Internals** | DuckDB C API integration via [quack-rs](https://crates.io/crates/quack-rs) SDK with safe builders, state management, and vector I/O. Variadic signatures registered as function sets (31 overloads for `retention`, 62 each for `sequence_match`/`sequence_count`/`sequence_match_events`, 128 each for `window_funnel`/`window_funnel_events`, 64 for `sequence_next_node`; every timestamp argument takes `TIMESTAMP` or `TIMESTAMPTZ`). Stable C API (v1.2.0): one binary loads into DuckDB 1.3.2 through 2.0.0. Correct combine semantics for segment tree windowing. |
-| **CI/CD** | 11 CI jobs (incl. compile checks for Windows, macOS x86_64, Linux ARM64 and DuckDB-WASM), 4-platform release builds that must come from a CI-green commit of `main`, SemVer validation, artifact attestation, MSRV verification. |
+| **Algorithm Design** | Custom pattern engine with recursive descent parser, fast-path classification, gap normalization, and an O(s · n) feasibility-then-greedy matcher differentially tested against a backtracking reference. Bitmask-based retention with O(1) combine. |
+| **Database Internals** | DuckDB C API integration via [quack-rs](https://crates.io/crates/quack-rs) SDK with safe builders, state management, and vector I/O. Variadic signatures registered as function sets (31 overloads for `retention`, 62 each for `sequence_match`/`sequence_count`/`sequence_match_events`, 128 each for `window_funnel`/`window_funnel_events`, 64 for `sequence_next_node`; every timestamp argument takes `TIMESTAMP` or `TIMESTAMPTZ`). Stable C API (v1.2.0): one binary loads into DuckDB 1.3.2 through 2.0.1 LTS. Correct combine semantics for segment tree windowing. |
+| **CI/CD** | 14 CI jobs (incl. Linux/macOS/Windows tests, Miri, ASan/LSan, PR fuzz smoke, cross-compile checks for Windows, macOS x86_64, Linux ARM64 and DuckDB-WASM), 4-platform release builds that must come from a CI-green commit of `main`, SemVer validation, artifact attestation, MSRV verification. |
 | **Feature Completeness** | All six ClickHouse behavioral functions (source-verified semantics) plus `sessionize` and `window_funnel_events`: 6 combinable funnel modes, 32-condition support, time-constrained pattern syntax. |
 
 ---
@@ -276,7 +277,7 @@ For a comprehensive technical overview, see the
 
 ## Requirements
 
-- **DuckDB 1.3.2 or later** (built against 2.0.0; stable C API, so one binary serves every release CI checks: 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0)
+- **DuckDB 1.3.2 or later** (built against 2.0.1 LTS; stable C API, so one binary serves every release CI checks: 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0, 2.0.1)
 - **Rust 1.88+** (MSRV) for building from source
 - Python 3 and `make` for `make configure release` (stamps the metadata footer)
 
