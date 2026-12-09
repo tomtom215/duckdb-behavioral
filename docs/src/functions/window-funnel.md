@@ -8,10 +8,10 @@ reached.
 
 ```
 window_funnel(window INTERVAL, timestamp TIMESTAMP,
-              cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> INTEGER
+              cond1 BOOLEAN [, cond2 BOOLEAN, ...]) -> INTEGER
 
 window_funnel(window INTERVAL, mode VARCHAR, timestamp TIMESTAMP,
-              cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> INTEGER
+              cond1 BOOLEAN [, cond2 BOOLEAN, ...]) -> INTEGER
 ```
 
 **Parameters:**
@@ -99,12 +99,13 @@ under `strict_once`; see
 
 ## Modes
 
-Modes combine via a comma-separated string parameter, as in ClickHouse. Mode names are
-case-insensitive, and whitespace around them is ignored.
+Multiple modes combine in a single comma-separated `VARCHAR` parameter (unlike
+ClickHouse, which passes each mode as a separate string argument). Mode names
+are case-insensitive, and surrounding whitespace is ignored.
 
 | Mode | Description |
 |---|---|
-| `strict_deduplication` | A condition firing again for a step already reached stops the scan; the result is the step reached so far. `'strict'` is accepted as an alias (ClickHouse 26.9 rejects `'strict'`). |
+| `strict_deduplication` | A condition firing again for a step already reached stops the scan; the result is the step reached so far. `'strict'` is accepted as an alias (ClickHouse 26.9 / 26.10 rejects `'strict'`). |
 | `strict_order` | Once a chain has been entered, an event matching no condition, or a step arriving before its predecessor has been reached, stops the scan. A repeated entry or step does not. |
 | `strict_increase` | Each step must be strictly later than the step before it, so one event cannot fill two steps. |
 | `strict_once` | An event fills at most one step of a chain. |
@@ -129,7 +130,7 @@ window_funnel(INTERVAL '1 hour', 'strict_order, allow_reentry',
   ts, cond1, cond2, cond3)
 ```
 
-## Errors
+## Errors & NULL Handling
 
 Invalid configuration aborts the query with a descriptive SQL error instead of
 silently producing wrong results:
@@ -137,23 +138,31 @@ silently producing wrong results:
 - **Unknown mode string** — `window_funnel: unknown mode 'strict_typo'; valid
   modes are 'strict', 'strict_deduplication', 'strict_order',
   'strict_increase', 'strict_once', 'allow_reentry', 'timestamp_dedup'
-  (comma-separated for combinations)`
-- **Month-based window** — month intervals are ambiguous (28-31 days); use
-  day/hour/minute/second units (e.g. `INTERVAL '30 days'`)
+  (comma-separated for combinations)` (long invalid values are truncated at 60
+  UTF-8 characters).
+- **Month-based window** — month intervals are ambiguous (28–31 days); use
+  day/hour/minute/second units (e.g. `INTERVAL '30 days'`).
 - **Negative window** — the window must be non-negative (reports the offending
-  span, e.g. `got INTERVAL -3600 seconds`)
+  span, e.g. `got INTERVAL -3600 seconds`).
+- **Interval overflow** — `window_funnel: invalid INTERVAL window: the total must fit in signed 64-bit microseconds`.
 - **`allow_reentry` without `strict_order`** — `window_funnel: mode
-  'allow_reentry' requires 'strict_order' (e.g. 'strict_order, allow_reentry')`
+  'allow_reentry' requires 'strict_order' (e.g. 'strict_order, allow_reentry')`.
+- **Conflicting per-group config** — `window` and `mode` must agree across all
+  non-`NULL` rows of a group (`... the window argument must be the same for every row of a group`). Note that an empty mode string `''` explicitly selects `'default'` (and conflicts with non-default modes), and `'strict_increase'` vs `'timestamp_dedup'` occupy distinct mode bits.
+- **Coarse timestamp overflow** — finite `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS`
+  values outside signed 64-bit microseconds raise a range error.
+- **Out of memory** — allocation failure raises `window_funnel: out of memory while collecting events for one group` instead of aborting the process.
 
-A row whose window is `NULL` is skipped, like a row with a `NULL` timestamp.
-A `NULL` mode means no mode.
+**`NULL` and empty input:**
 
-The `window` and `mode` arguments must be the same for every row of a group
-(normally a literal). A group with two different non-`NULL` values is an
-error, whatever the row order (`... the window argument must be the same for
-every row of a group`). `NULL` values are ignored.
+- Empty groups, all-`NULL`-timestamp groups, and all-`NULL`-window groups return `0`.
+- Rows with a `NULL` timestamp or `NULL` window do not record an event, **but**
+  any non-`NULL` `window` or `mode` on those rows is still validated and
+  recorded for the group.
+- `NULL` boolean conditions count as `false`. A `NULL` mode means no mode
+  constraint on that row.
 
-### Timestamp types
+## Timestamp Types
 
 `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
@@ -176,24 +185,28 @@ probed dynamically at load time) are all accepted via native overloads:
 
 ## Implementation
 
-Events are collected during the update phase and sorted during finalize. One
-pass over the sorted events keeps, per funnel step, the chain with the latest
-entry (and, for `strict_increase`, separately the best chain ending before the
-current timestamp). Under `strict_once`, whether a chain can use distinct
-same-timestamp events for consecutive steps is decided by bipartite matching
-(at most 32 steps), so a large same-timestamp burst stays polynomial.
+`WindowFunnelState` (64 B, inline `FfiState` = 72 B) stores the first 2 matching
+events inline in `SmallVec<[Event; 2]>` (dropping conditionless rows except
+under `strict_order` or before a mode is observed) and tracks a zero-byte
+`seen_conditions: u32` bitmask in trailing padding. During finalize, groups with
+`max_possible <= 1` return `0` or `1` in O(1) without sorting; otherwise an O(n)
+presorted check skips `pdqsort` when events arrive in `(timestamp, conditions)`
+order, and a specialized `Scan<NoPath, N>` (`N ∈ {4, 8, 16, 32}`) tracks the
+latest-entry chain per step (with bounded Kuhn bipartite matching and
+non-candidate span collapse for `strict_once` same-timestamp bursts).
 
 | Operation | Complexity |
 |---|---|
-| Update | O(1) amortized (event append) |
-| Combine | O(m) where m = events in other state |
-| Finalize | O(n log n) sort + O(n * k) scan, n = events, k = conditions |
-| Space | O(n) -- all collected events |
+| Update | O(1) amortized (read-only on non-matching rows) |
+| Combine | O(m) where m = stored events in other state |
+| Finalize | O(1) when `max_possible <= 1`; otherwise O(n log n) sort (O(n) if presorted) + O(n · k) scan (+ bounded O(k²) matching per same-timestamp group under `strict_once`) |
+| Space | O(n) stored matching events (72 B inline `FfiState` for `<= 2` events) |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 
 ## See Also
 
+- [`window_funnel_events`](./window-funnel-events.md) -- matched step timestamps of the winning funnel chain
 - [`sequence_match`](./sequence-match.md) -- pattern matching for more flexible event sequences
 - [`sequence_count`](./sequence-count.md) -- count non-overlapping pattern occurrences
 - [`sequence_next_node`](./sequence-next-node.md) -- find what happens after a matched pattern

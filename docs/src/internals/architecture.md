@@ -1,352 +1,260 @@
 # Architecture
 
-This page describes the internal architecture of the `duckdb-behavioral` extension,
-including the module structure, design decisions, and the FFI bridge between Rust
-business logic and DuckDB's C API.
+This page describes the internal architecture of `duckdb-behavioral`, covering
+module layout, inline aggregate state sizing, the pattern compilation and
+execution pipeline, parallel combine semantics, and sorting/selection design.
 
 ## Module Structure
 
 ```
 src/
-  lib.rs                       Entry point via quack_rs::entry_point_v2! macro
+  lib.rs                       Entry point via quack_rs::entry_point_v2! (Strict + Transactional)
   common/
     mod.rs
-    config.rs                  Error messages for per-group constant arguments and out-of-memory
-    event.rs                   Event type (u32 bitmask, Copy, 16 bytes)
-    timestamp.rs               Interval-to-microseconds conversion + TimestampUnit (Micros / Nanos)
+    config.rs                  Uniformity checks, truncated SQL error formatting, OOM messages
+    event.rs                   Shared Event type (u32 bitmask, Copy, 16 bytes)
+    timestamp.rs               Interval conversion + TimestampUnit (Micros / Nanos)
   pattern/
     mod.rs
-    parser.rs                  Recursive descent parser for pattern strings
-    executor.rs                Pattern matcher: fast paths + feasibility/greedy matcher
+    parser.rs                  Recursive descent parser (1,024-step / 64 KiB cap)
+    executor.rs                PreparedPattern, 256-slot lock-free interning, fast paths + O(s·n) matcher
     reference_nfa.rs           Test-only: original backtracking search (differential oracle)
-  sessionize.rs                Session boundary tracking (O(1) combine)
-  retention.rs                 Bitmask-based cohort retention (O(1) combine)
-  window_funnel.rs             Port of ClickHouse windowFunnel, combinable mode bitflags
-  sequence.rs                  Sequence match/count/events state management
-  sequence_next_node.rs        Next event value after pattern match (10 B inline StoredEvent + byte buffer for >10 B)
-  oracle_tests.rs              Test-only: window_funnel vs an exhaustive reference; order/combine invariance
+  sessionize.rs                48 B Copy session boundary state (O(1) combine)
+  retention.rs                 16 B bitmask cohort retention state (O(1) combine)
+  window_funnel.rs             ClickHouse windowFunnel port, mode bitflags, Scan<P, N>, Kuhn strict_once, seen_conditions
+  sequence.rs                  Sequence state (pattern_slot: u16, seen_conditions, SmallVec<[Event; 2]>)
+  sequence_next_node.rs        24 B StoredEvent (<= 10 B inline + external byte buffer), has_anchor, O(n) selection
+  oracle_tests.rs              Test-only: exhaustive window_funnel reference + order/combine invariance
   ffi/
-    mod.rs                     register_all<R: Registrar>() dispatcher + dynamic TIMESTAMPTZ_NS probing
-    view.rs                    Safe views over DuckDB's raw handles (DataChunk, validity_words): the only unsafe constructors
-    sessionize.rs              FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 6/7 overloads)
-    retention.rs               FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListBuilder
-    window_funnel.rs           FFI via quack-rs builder + FfiState + VectorReader/VectorWriter
-    window_funnel_events.rs    FFI sharing window_funnel update/combine + LIST(<ts>) finalize
-    sequence.rs                FFI via quack-rs builder for sequence_match/count
-    sequence_match_events.rs   FFI via quack-rs builder + returns_logical(LIST(<ts>)) + ListBuilder
-    sequence_next_node.rs      FFI via quack-rs builder + Output<VarcharKind>
+    mod.rs                     register_all<R: Registrar>() dispatcher + dynamic TIMESTAMPTZ_NS probe + size assertions
+    view.rs                    Safe views over DuckDB's raw handles (Chunk, States, Output, validity_words, read_string_slot)
+    sessionize.rs              Sessionize FFI callbacks (6/7 timestamp overloads)
+    retention.rs               Retention FFI callbacks + LIST(BOOLEAN) output + word-level validity scan
+    window_funnel.rs           Window funnel FFI callbacks + read-only non-matching rows + seen_run hoist
+    window_funnel_events.rs    Window funnel events FFI callbacks (delegates update/combine, reusable Vec<i64> finalize)
+    sequence.rs                Sequence match/count FFI callbacks + 8-slot TLS pattern cache + read-only non-matching rows
+    sequence_match_events.rs   Sequence match events FFI callbacks + LIST(<ts>) reusable Vec<i64> finalize
+    sequence_next_node.rs      Sequence next node FFI callbacks + Output<VarcharKind>
     version.rs                 behavioral_version() scalar via quack-rs ScalarFunctionBuilder
 ```
 
 ## Design Principles
 
-### Pure Rust Core with FFI Bridge
+### Pure Rust Core with Confined FFI Bridge
 
 All business logic lives in the top-level modules (`sessionize.rs`, `retention.rs`,
-`window_funnel.rs`, `sequence.rs`, `sequence_next_node.rs`, `pattern/`) with zero
-FFI dependencies. These modules are fully testable in isolation using standard
-Rust unit tests.
+`window_funnel.rs`, `sequence.rs`, `sequence_next_node.rs`, `common/`,
+`pattern/`) with `unsafe_code = "deny"` and zero FFI dependencies.
 
-The `ffi/` submodules handle DuckDB C API registration exclusively. This
-separation ensures that:
+All `unsafe` code is confined to `src/ffi/` (10 files):
+- Raw DuckDB handles enter checked safe wrapper types in `src/ffi/view.rs`
+  (`Chunk`, `States<T>`, `Output<K>`) through single-operation `unsafe`
+  constructors with clippy-enforced `// SAFETY:` comments.
+- `read_string_slot` in `src/ffi/view.rs` reads DuckDB `duckdb_string_t`
+  inline/pointer slots safely without forming references over uninitialized
+  inline tail bytes; `ListOutput::push` writes child elements individually
+  without forming `&mut [T]` over uninitialized resized child vectors.
+- Update, combine, and finalize callbacks are generated by `quack-rs`'s
+  `aggregate_{update,combine,finalize}_callback!` macros, turning panics into
+  SQL errors (`panic = "unwind"` in release).
 
-- Business logic can be tested without a DuckDB instance.
-- The unsafe FFI boundary is confined to a single directory.
-- Every callback's `unsafe` block has a `// SAFETY:` comment documenting its
-  invariants.
-- The update, combine, and finalize callbacks are generated by quack-rs's
-  `aggregate_{update,combine,finalize}_callback!` macros, which turn a panic
-  into a SQL error. The release profile sets `panic = "unwind"` so that this
-  guard is effective.
+### Aggregate Function Lifecycle & Inline Arena States
 
-### Aggregate Function Lifecycle
-
-Each aggregate registers these callbacks (plus a destroy callback that frees
-the Rust state):
+Every aggregate registers all six DuckDB C API lifecycle callbacks:
 
 | Callback | Purpose |
 |---|---|
 | `state_size` | Returns the byte size of the inline `FfiState<T>` |
-| `state_init` | Initializes a new `T` inline in DuckDB's aggregate state arena (zero per-group `Box` allocation) |
-| `state_update` | Processes input rows, updating the state |
-| `state_combine` | Merges two states (used by DuckDB's segment tree) |
-| `state_finalize` | Produces the output value from a state |
+| `state_init` | Initializes a fresh `T` inline in DuckDB's aggregate state arena (zero per-group `Box` allocation) |
+| `state_update` | Processes a `DataChunk` (up to 2,048 rows) into target states |
+| `state_combine` | Merges read-only `source` states into `target` states (parallel hash agg & `WindowSegmentTree`) |
+| `state_finalize` | Computes results and writes them to the output vector |
+| `state_destroy` | Drops each inline `T` in place, freeing any spilled Rust heap buffers |
 
-Each FFI module uses `quack_rs::aggregate::FfiState<T>` for safe state
-management. In `quack-rs` 0.21.0, every type within `INLINE_LIMIT = 256` bytes
-is stored **inline** directly inside DuckDB's aggregate state arena — zero
-per-group `Box` allocation — with null-checked `with_state_mut()` accessors and
-in-place `drop` on `destroy` (freeing any spilled heap buffers). With
-`smallvec/union` enabled, all five aggregate states sit well below the 256-byte
-limit (64-bit sizes asserted in `src/ffi/mod.rs`):
+In `quack-rs` 0.21.0, every `FfiState<T>` within `INLINE_LIMIT = 256` bytes
+lives **inline** inside DuckDB's aggregate state arena. With `smallvec/union`
+enabled and trailing struct padding used for `seen_conditions`, `pattern_slot`,
+and `has_anchor`, all five states are compact (asserted at compile/test time in
+`src/ffi/mod.rs` on 64-bit targets):
 
-| State struct | Rust size | `FfiState<T>` size | Inline storage |
+| State struct | Rust size | `FfiState<T>` size | Inline storage & first-spill policy |
 |---|---|---|---|
 | `RetentionState` | 16 B | 24 B | 100% inline (`u32` bitmask, zero heap allocations) |
 | `SessionizeBoundaryState` | 48 B | 56 B | 100% inline (`Copy`, fits in a single 64-byte cache line) |
-| `WindowFunnelState` | 64 B | 72 B | First 2 `Event`s inline in `SmallVec<[Event; 2]>` |
-| `SequenceState` | 72 B | 80 B | First 2 `Event`s inline in `SmallVec<[Event; 2]>` |
-| `SequenceNextNodeState` | 96 B | 104 B | First 2 `StoredEvent`s inline in `SmallVec<[StoredEvent; 2]>` + `<= 10 B` values inline |
+| `WindowFunnelState` | 64 B | 72 B | `SmallVec<[Event; 2]>` + `seen_conditions: u32`; first spill jumps `2 → 8` (128 B) |
+| `SequenceState` | 72 B | 80 B | `SmallVec<[Event; 2]>` + `pattern_slot: u16` + `seen_conditions: u32`; first spill jumps `2 → 8` (128 B) |
+| `SequenceNextNodeState` | 96 B | 104 B | `SmallVec<[StoredEvent; 2]>` (`<= 10 B` UTF-8 values inline) + `has_anchor: bool`; first spill jumps `2 → 16` (384 B) |
+
+Jumping straight to 8 slots (`window_funnel`/`sequence_*`) or 16 slots
+(`sequence_next_node`) on the first heap spill (with exact `+1` OOM fallback)
+eliminates `2 → 4 → 8 → 16` realloc churn on medium/large groups while keeping
+1–2 event groups 100% heap-free and avoiding the `+19.5%` tiny-group RAM
+penalty measured when widening inline capacity to `[Event; 4]` (Negative Result
+#6 in `PERF.md`).
 
 ### Function Sets for Variadic Signatures
 
-DuckDB does not provide a `duckdb_aggregate_function_set_varargs` API. To support
-variable numbers of boolean condition parameters, each variadic function is
-registered as a **function set** with one overload per arity, and for each
-function with a timestamp argument one per supported timestamp type: six native
-types on all DuckDB 1.x releases (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`,
-`DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`), plus `TIMESTAMPTZ_NS` on DuckDB 2.0+,
-probed dynamically at load time via `LogicalType::try_new(TypeId::TimestampTzNs)`.
-Registering `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` natively avoids DuckDB's
-implicit-cast preference for `TIMESTAMP_NS` (`TargetTypeCost(TIMESTAMP_NS) =
-119 < 120`): they convert losslessly to `i64` microseconds internally and return
-`TIMESTAMP[]` on `*_events` functions for backward compatibility.
+DuckDB's C API has no variadic aggregate API, so each function registers one
+overload per `(arity, timestamp_type)` via `AggregateFunctionSetBuilder`:
+six native timestamp types on all DuckDB 1.3.2+ releases (`TIMESTAMP`,
+`TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`), plus
+`TIMESTAMPTZ_NS` on DuckDB 2.0+, probed dynamically at load time via
+`LogicalType::try_new(TypeId::TimestampTzNs)`. Registering `DATE`,
+`TIMESTAMP_S`, and `TIMESTAMP_MS` natively avoids DuckDB's implicit-cast
+preference for `TIMESTAMP_NS` (`TargetTypeCost(TIMESTAMP_NS) = 119 < 120`):
+they convert losslessly to `i64` microseconds internally and return `TIMESTAMP[]`
+on `*_events` functions.
 
 | Function | Conditions | Overloads (DuckDB 1.x / 2.0+) |
 |---|---|---|
 | `retention` (no timestamp) | 2 to 32 | 31 |
 | `sequence_match`, `sequence_count`, `sequence_match_events` | 2 to 32 | 186 / 217 each |
-| `window_funnel`, `window_funnel_events` | 1 to 32, with and without a mode `VARCHAR` | 384 / 448 each |
-| `sequence_next_node` | base condition + 1 to 32 event conditions | 192 / 224 |
+| `window_funnel`, `window_funnel_events` | 1 to 32, with and without mode `VARCHAR` | 384 / 448 each |
+| `sequence_next_node` | base + 1 to 32 event conditions | 192 / 224 |
+| `sessionize` | fixed 2 args | 6 / 7 |
+| `behavioral_version` | scalar, 0 args | 1 |
+| **Total** | | **1,556 / 1,810** |
 
-The `sessionize` function has a fixed two-parameter signature (6 overloads on
-DuckDB 1.x, 7 on DuckDB 2.0+, one per supported timestamp type) and does not
-require a variadic arity loop; neither does the `behavioral_version()` scalar
-(1 overload). In all, 1,556 overloads on DuckDB 1.x and 1,810 on DuckDB 2.0+.
+### Entry Point & `quack-rs` SDK
 
-### Entry Point via quack-rs
+`src/lib.rs` uses `quack_rs::entry_point_v2!` with `EntryPointOptions`
+enforcing `AbiPolicy::Strict` and `RegistrationPolicy::Transactional` over
+[quack-rs](https://crates.io/crates/quack-rs) v0.21.0 (and dev-only
+[quack-rs-tools](https://crates.io/crates/quack-rs-tools) v0.21.0):
 
-The extension uses the `quack_rs::entry_point_v2!` macro with the
-`Connection`/`Registrar` trait pattern. All 8 aggregate functions are registered
-via `con.register_aggregate_set(builder)` and `behavioral_version` via
-`con.register_scalar(builder)`. This replaces ~80 lines of
-hand-rolled unsafe code from earlier versions.
+- **Strict ABI enforcement**: `QUACK_RS_REQUIRE_STRICT_ABI=1` and
+  `scripts/check-stable-api.py` verify that every called C API slot stays inside
+  DuckDB's 357-slot stable prefix (`v1.2.0`, 76 of 548 slots used, highest 306),
+  keeping one single binary compatible across DuckDB `1.3.2`, `1.4.4`, `1.4.5`,
+  `1.5.0`, `1.5.6`, `2.0.0`, and `2.0.1`.
+- **Safe builders & test harnesses**: `AggregateFunctionSetBuilder`,
+  `ScalarFunctionBuilder`, `FfiState<T>`, `DataChunk`, `VectorReader`/
+  `VectorWriter`, `ListBuilder`, `LogicalType`, plus `MockRegistrar` and
+  `testing::InMemoryDb` (gated behind the `e2e` feature so `cargo test --lib`
+  links zero C++ libraries).
 
-### quack-rs SDK
+## Event Representations & Read-Only Fast Paths
 
-The FFI layer uses [quack-rs](https://crates.io/crates/quack-rs) v0.21.0
-(plus [quack-rs-tools](https://crates.io/crates/quack-rs-tools) v0.21.0 for
-dev-only testing, metadata stamping, and `description.yml` validation),
-a Rust SDK for DuckDB loadable extensions. It provides:
-
-- **`AggregateFunctionSetBuilder`**: Safe registration of function sets with
-  automatic per-overload naming. Supports both `.returns(TypeId)` for simple types
-  and `.returns_logical(LogicalType)` for parameterized types like `LIST(T)`.
-- **`FfiState<T>`**: Inline arena state management (up to 256 B; all five
-  states 24–104 B, zero per-group `Box` allocation) with null-checked
-  `with_state_mut()` returning `Option<&mut T>` and safe init/destroy lifecycle.
-- **`DataChunk` / `VectorReader`**: Safe chunk and input reading
-  (`DataChunk::from_raw`, `read_bool()`, `try_read_str()`, `read_i64()`,
-  `read_interval()`, `is_valid()`, `all_valid()`, `validity_words()`,
-  `as_slice()`).
-- **`VectorWriter`**: Safe output writing (`write_i32()`, `write_bool()`,
-  `write_varchar()` with zero-allocation inline ≤12 B writes, `set_null()` with
-  automatic validity bitmap setup).
-- **`ListBuilder` / `ListVector`**: Safe bounded LIST output (`with_element_limit`,
-  `push_row`, `try_finish`) replacing raw `duckdb_list_vector_*` pointer arithmetic.
-- **`LogicalType::list()` / `LogicalType::try_new()`**: RAII construction of
-  `LIST(T)` types for `returns_logical()` and safe runtime probing of
-  DuckDB 2.0+ `TIMESTAMPTZ_NS` using only stable C API slots.
-- **`aggregate_{update,combine,finalize}_callback!`**: Macros that generate
-  the `extern "C"` callbacks with a panic guard, reporting a panic as a SQL
-  error.
-- **`AggregateTestHarness` & `MockRegistrar`** (`quack-rs-tools`): Unit-test
-  harnesses for verifying combine config-propagation (`aggregate_with_combine`)
-  and pure-Rust `Registrar` registration contracts (also executed under Miri).
-- **`testing::InMemoryDb`** (`quack-rs-tools`, dev-only `bundled-test-prebuilt`
-  feature): used by `tests/extension_load.rs` to `LOAD` the built extension
-  in-process.
-
-All 8 aggregate functions use quack-rs builders for registration: the seven
-variadic functions via `AggregateFunctionSetBuilder` (including `retention`,
-`window_funnel_events`, and `sequence_match_events`, which use
-`.returns_logical(LogicalType::list(...))` for their `LIST(T)` return types),
-and `sessionize` via the same builder with a fixed argument list (one
-overload per supported timestamp type) — DuckDB windows any aggregate, so no
-window-specific registration exists. All registration helpers are generic over
-`R: quack_rs::connection::Registrar`.
-The in-process extension-load tests sit behind the `e2e` feature, which makes
-`quack-rs-tools` depend on the `duckdb` crate so that they link a prebuilt libduckdb
-(`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`); without it the unit tests build
-with no DuckDB library at all.
-
-The extension uses only the stable C API (`AbiPolicy::Strict`, enforced with
-`QUACK_RS_REQUIRE_STRICT_ABI=1`; 76 of 548 slots used, highest is 306, stable
-prefix is 357 — verified by `scripts/check-stable-api.py`). The `.duckdb_extension` file is
-stamped with C API version `v1.2.0` and ABI type `C_STRUCT`, so one binary
-loads into DuckDB 1.3.2 and later (CI checks 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0, and 2.0.1).
-
-## Event Representation
-
-The `Event` struct is shared across `window_funnel`, `sequence_match`,
-`sequence_count`, and `sequence_match_events`:
+`window_funnel`, `window_funnel_events`, `sequence_match`, `sequence_count`,
+and `sequence_match_events` share the 16-byte `Copy` `Event` struct:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
-    pub timestamp_us: i64,   // 8 bytes
-    pub conditions: u32,     // 4 bytes
-    // 4 bytes padding (alignment to 8)
-}                            // Total: 16 bytes
+    pub timestamp_us: i64,   // 8 bytes (microseconds or nanoseconds per state TimestampUnit)
+    pub conditions: u32,     // 4 bytes (bitmask for up to 32 conditions)
+    // 4 bytes alignment padding
+}                            // Total: 16 bytes (4 events per 64-byte cache line)
 ```
 
-**Design choices:**
+`sequence_next_node` uses a 24-byte `Copy` `StoredEvent` that packs UTF-8
+values `<= 10 B` directly inline (zero external buffer writes, reads, or offset
+rebasing) and spills only `> 10 B` values to a contiguous per-state byte buffer
+(with adjacent duplicate deduplication and a 4 GiB `u32::MAX` cap).
 
-- **`u32` bitmask** instead of `Vec<bool>` eliminates per-event heap allocation
-  and enables O(1) condition checks via bitwise AND. Supports up to 32 conditions
-  (ClickHouse's `windowFunnel` and `sequenceMatch` also allow 32; its
-  `sequenceNextNode` allows 64).
-- **`Copy` semantics** enable zero-cost event duplication in combine operations.
-- **16 bytes** packs four events per 64-byte cache line, maximizing spatial
-  locality during sorting and scanning.
-- Expanding from `u8` (8 conditions) to `u32` (32 conditions) was a zero-cost
-  change: the struct is 16 bytes in both cases due to alignment padding from the
-  `i64` field.
+In `src/ffi/{window_funnel,sequence,retention}.rs`, unchanged configuration
+writes (`timestamp_unit`, `window_size_us`, `mode`, `num_conditions`,
+`has_valid_row`, `conditions_met |= 0`) are guarded so non-matching rows
+(~90% of real ClickBench `hits` traffic) never dirty hash-table cache lines,
+and per-run `seen_run: u32` bitmasks accumulate in a CPU register before a
+single OR into `state.seen_conditions`.
+
+In `window_funnel`, `window_funnel` and `window_funnel_events` share a single
+generic `Scan<P, N>` engine (`NoPath` zero-sized recorder for counts vs
+`StepPath<N>` stack-allocated path recorder for timestamps, with `stop_at`
+tightened to `max_possible = (!seen_conditions).trailing_zeros().min(steps)`
+on count-only scans while preserving `steps` for `strict_order`).
 
 ## Pattern Engine
 
-The pattern engine (`src/pattern/`) compiles pattern strings into a structured
-list of steps and matches them against the sorted events.
+The pattern engine (`src/pattern/`) parses, interns, classifies, and executes
+patterns with zero per-group parsing or cross-core `Arc` contention:
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#ffffff', 'primaryTextColor': '#1a1a1a', 'primaryBorderColor': '#333333', 'lineColor': '#333333', 'secondaryColor': '#f5f5f5', 'tertiaryColor': '#e0e0e0', 'textColor': '#1a1a1a'}}}%%
 flowchart LR
-    SQL["SQL Pattern String<br/>'(?1).*(?t<=3600)(?2)'"]
-    PARSE["Recursive Descent<br/>Parser"]
-    CP["CompiledPattern<br/>Vec of PatternStep"]
-    CLASS["Pattern<br/>Classifier"]
-
-    SQL --> PARSE --> CP --> CLASS
-
-    CLASS -->|Adjacent| ADJ["O(n) Shift-And"]
-    CLASS -->|Wildcard-separated| WC["O(n) Linear Scan"]
-    CLASS -->|Complex| NFA["O(s · n) Feasibility +<br/>two-pointer cursors"]
-
-    ADJ --> RES["MatchResult"]
-    WC --> RES
-    NFA --> RES
+    SQL["SQL Pattern<br/>'(?1).*(?t<=3600)(?2)'"] --> TLS["8-slot TLS MRU Cache<br/>(<= 1,024 B)"]
+    TLS --> INTERN["256-slot Static Table<br/>[OnceLock<InternedPattern>; 256]<br/>(<= 128 B -> pattern_slot: u16)"]
+    INTERN --> PARSE["Recursive Descent<br/>Parser"]
+    PARSE --> PREP["PreparedPattern<br/>Steps + Plan +<br/>required_mask"]
+    PREP --> SEEN{"seen_conditions<br/>O(1) short-circuit"}
+    SEEN -->|Miss| EXIT["O(1) false / 0 / []"]
+    SEEN -->|Hit| EXEC{Pre-classified Plan}
+    EXEC -->|Adjacent| ADJ["O(n) Shift-And"]
+    EXEC -->|Wildcard-separated| WC["O(n) Linear Scan"]
+    EXEC -->|General| GEN["O(s · n) Feasibility +<br/>two-pointer cursors"]
+    ADJ & WC & GEN --> RES["MatchResult /<br/>Vec&lt;i64&gt;"]
 
     style SQL fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style TLS fill:#f0f0f0,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style INTERN fill:#f0f0f0,stroke:#333333,stroke-width:2px,color:#1a1a1a
     style PARSE fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style CP fill:#e0e0e0,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style CLASS fill:#ffffff,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style PREP fill:#e0e0e0,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style SEEN fill:#ffffff,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style EXIT fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style EXEC fill:#ffffff,stroke:#333333,stroke-width:2px,color:#1a1a1a
     style ADJ fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
     style WC fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style NFA fill:#d9d9d9,stroke:#333333,stroke-width:2px,color:#1a1a1a
+    style GEN fill:#d9d9d9,stroke:#333333,stroke-width:2px,color:#1a1a1a
     style RES fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
 ```
 
-### Parser
+### Parser, Interning & `PreparedPattern`
 
-The recursive descent parser (`parser.rs`) converts pattern strings like
-`(?1).*(?t<=3600)(?2)` into a `CompiledPattern` containing a sequence of
-`PatternStep` variants:
-
-- `Condition(usize)` -- match an event where condition N is true
-- `AnyEvents` -- match zero or more events (`.*`)
-- `OneEvent` -- match exactly one event (`.`)
-- `TimeConstraint(TimeOp, i64)` -- time constraint between steps
+- **`parser.rs`**: Recursive descent parser producing `CompiledPattern` steps
+  (`Condition(usize)` 0-indexed, `AnyEvents`, `OneEvent`,
+  `TimeConstraint(TimeOp, i64)`), enforcing a hard cap of 1,024 steps and
+  64 KiB raw input.
+- **`PreparedPattern`**: Built **once** at parse time, pre-classifying the
+  execution plan (adjacent Shift-And, wildcard linear scan, or normalized
+  general `Plan`) and precomputing `required_mask: u32`, `first_cond_bit`,
+  `min_events`, and `has_oob_condition`.
+- **Two-tier caching (`executor.rs` + `ffi/sequence.rs`)**: An 8-slot
+  thread-local MRU cache avoids re-parsing per chunk, and short patterns
+  (`<= 128 B`, up to 256 per process) intern into `[OnceLock<InternedPattern>;
+  256]` so every `SequenceState` stores only a plain `pattern_slot: u16` with
+  zero cross-core atomic `Arc` refcount RMWs (falling back to `Arc<PreparedPattern>`
+  for longer/overflow patterns).
 
 ### Executor
 
-The executor (`executor.rs`) classifies patterns at execution time and dispatches
-to specialized code paths:
-
 - **Adjacent conditions** (`(?1)(?2)(?3)`, up to 1,024 steps): bit-parallel
-  Shift-And scan (`O(n)` for `k <= 64`, `O(n · ceil(k / 64))` up to 1,024)
-- **Wildcard-separated** (`(?1).*(?2).*(?3)`): O(n) single-pass linear scan
-- **Everything else**: redundant gap gates are normalized, then a backward pass
-  per `(?N)`/`.` step using monotonic two-pointer gate cursors marks the events
-  from which the rest of the pattern can still complete, and a forward walk
-  takes the earliest such event at each step — O(s · n) worst-case time for
-  `s` pattern steps (`sequence_match` uses only two rolling bitsets).
+  Shift-And scan (`O(n)` for `k <= 64`, `O(n · ceil(k / 64))` up to 1,024).
+- **Wildcard-separated** (`(?1).*(?2).*(?3)`): O(n) single-pass linear scan.
+- **General patterns** (time constraints, `.`, mixed): normalized gap gates +
+  backward feasibility pass with monotonic two-pointer gate cursors + forward
+  greedy walk in worst-case O(s · n) time (with stack-inline `SmallVec` scratch
+  buffers for `<= 63` filtered events, `Vec<i32>` `DeltaBuf` below `i32::MAX`
+  events, and only two rolling bitsets for `sequence_match`).
 
-Two entry points are provided:
-
-| Mode | Function | Returns |
-|---|---|---|
-| `execute_pattern` | `sequence_match` / `sequence_count` | `MatchResult` (match + count) |
-| `execute_pattern_events` | `sequence_match_events` | `Vec<i64>` (matched timestamps) |
-
-Results are defined by a lazy backtracking search (`.*` matches as few events
-as possible; the first match from the earliest start wins), which the
-extension used through v0.9.1. That search is quadratic per group when the
-pattern does not complete, so it survives only as a test oracle
-(`reference_nfa.rs`); differential property tests check the executor against
-it. The greedy walk reproduces its first match because each gap step (`.*` or
-a time constraint, measured from the same event) reaches a superset of
-positions when it starts earlier.
+Entry points (`execute_pattern_with_unit` and `execute_pattern_events_with_unit`,
+plus microsecond convenience wrappers `execute_pattern` / `execute_pattern_events`)
+are differentially verified by property tests against `reference_nfa.rs`.
 
 ## Combine Strategy
 
-DuckDB's segment tree windowing calls `combine` O(n log n) times. The combine
-implementation is the dominant cost for event-collecting functions.
-
-```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#ffffff', 'primaryTextColor': '#1a1a1a', 'primaryBorderColor': '#333333', 'lineColor': '#333333', 'secondaryColor': '#f5f5f5', 'tertiaryColor': '#e0e0e0', 'textColor': '#1a1a1a', 'clusterBkg': '#f5f5f5', 'clusterBorder': '#333333'}}}%%
-flowchart TB
-    subgraph "DuckDB Segment Tree"
-        R["Root State"]
-        L1["State A"]
-        L2["State B"]
-        L3["State C"]
-        L4["State D"]
-        R --- L1 & L2
-        L1 --- L3 & L4
-    end
-
-    subgraph "Combine Operation"
-        T["Target<br/>(zero-initialized)"]
-        S["Source State"]
-        T -->|"extend events<br/>propagate config"| M["Merged State"]
-        S -->|"append events"| M
-    end
-
-    subgraph "Finalize"
-        M -->|"sort events"| SORT["Sorted Events"]
-        SORT -->|"scan / match"| OUT["Result"]
-    end
-
-    style R fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style L1 fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style L2 fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style L3 fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style L4 fill:#e8e8e8,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style T fill:#f0f0f0,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style S fill:#f0f0f0,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style M fill:#d9d9d9,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style SORT fill:#e0e0e0,stroke:#333333,stroke-width:2px,color:#1a1a1a
-    style OUT fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
-```
+DuckDB invokes `combine` during both parallel `GROUP BY` hash-table merging and
+windowed `WindowSegmentTree` evaluation. Because `WindowSegmentTree` can share
+a `source` node across multiple frames and threads, `combine` treats `source`
+as strictly read-only and mutates only `target` in place:
 
 | Function | Combine Strategy | Complexity |
 |---|---|---|
-| `sessionize` | Compare boundary timestamps | O(1) |
-| `retention` | Bitwise OR of bitmasks | O(1) |
-| `window_funnel` | In-place event append | O(m) |
-| `sequence_*` | In-place event append | O(m) |
-| `sequence_next_node` | In-place event append | O(m) |
+| `sessionize` | Compare boundary timestamps + check ascending order | O(1) |
+| `retention` | Bitwise OR of `u32` bitmasks | O(1) |
+| `window_funnel`, `window_funnel_events` | In-place event append + OR `seen_conditions` | O(m) |
+| `sequence_*` | In-place event append + `u16` slot check + OR `seen_conditions` | O(m) |
+| `sequence_next_node` | In-place `StoredEvent` append + rebase external ranges + OR `has_anchor` | O(m) |
 
-The in-place combine (`combine_in_place`) extends `self.events` in place instead
-of allocating a new buffer. This reduces a left-fold chain from O(N^2) total
-copies to O(N) amortized. Events are sorted once during finalize, not during
-combine. This deferred sorting strategy avoids redundant work.
+In-place extension reduces a left-fold combine chain from O(N²) to O(N)
+amortized copies; sorting or selection is deferred until `finalize`.
 
-## Sorting
+## Sorting & O(n) Selection
 
-Events are sorted with an unstable sort (pdqsort) on a total key:
+Every event-collecting function breaks timestamp ties using a deterministic
+total key so results never depend on thread count or input order:
 
-| State | Sort key |
-|---|---|
-| `Event` (`window_funnel`, `window_funnel_events`, `sequence_*`) | `(timestamp, conditions)` |
-| `StoredEvent` (`sequence_next_node`) | `(timestamp, value, base_condition, conditions)` |
-
-1. An O(n) presorted check (`windows(2)` over the same key) detects input that
-   is already in key order and skips the sort entirely.
-2. For unsorted input, pdqsort provides O(n log n) worst-case with good
-   cache locality for 16-byte `Copy` types.
-
-Ties on timestamp are broken by the remaining key fields, so the result is
-deterministic regardless of the order in which DuckDB delivers rows or
-combines partial states. A stable sort would not give that guarantee, because
-arrival order itself varies with parallel aggregation.
+| State | Total order key | Finalize strategy |
+|---|---|---|
+| `Event` (`window_funnel`, `window_funnel_events`, `sequence_*`) | `(timestamp_us, conditions)` | O(1) `seen_conditions` short-circuit → O(n) presorted check → `sort_unstable_by_key` (`pdqsort`) only if unsorted |
+| `StoredEvent` (`sequence_next_node`) | `(timestamp_us, value, base_condition, conditions)` | O(1) `has_anchor` short-circuit → **O(n) anchor scan + top-K selection** (zero-swap stack scan for `k <= 4`; partition + `select_nth_unstable_by` + O(k log k) sort for `5 <= k <= 32`) — no full O(n log n) sort |

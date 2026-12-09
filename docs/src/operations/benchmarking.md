@@ -1,122 +1,119 @@
 # Benchmarking
 
-This page documents the benchmark infrastructure, methodology, and
-reproduction instructions for the duckdb-behavioral extension.
+This page documents the three-tier benchmark infrastructure — Criterion.rs
+microbenchmarks, synthetic 10M-row SQL timings (`scripts/bench-sql.sh`), and
+real-data ClickBench `hits` benchmarks (`scripts/bench-hits.py`) — along with
+measurement discipline and reproduction commands.
 
-## Methodology
+For measured results and optimization history, see
+[Performance](../internals/performance.md) and the
+[ClickBench `hits` Benchmark](../internals/hits-benchmark.md).
 
-All benchmarks use [Criterion.rs](https://bheisler.github.io/criterion.rs/book/)
-with the following configuration:
+---
 
-- **Sample size:** 100 samples (default), reduced to 10 for inputs >= 100M
-- **Confidence level:** 95%
-- **Measurement time:** Extended to 30-60 seconds for large inputs
-- **Outlier detection:** Criterion's built-in outlier classification
-- **Iterations:** Criterion automatically determines iteration count
-- **Warm-up:** Criterion's default warm-up period
+## Tier 1: Criterion.rs Microbenchmarks (Rust Aggregate States)
 
-Results are reported with confidence intervals. A result is considered
-statistically significant only when 95% confidence intervals do not overlap.
+Seven Criterion.rs (`0.8`) benchmark files time the Rust aggregate states
+(`update`, `combine`, `finalize`) in isolation without DuckDB SQL overhead:
 
-## Benchmark Suite
+- **Sample size:** 100 samples by default, reduced to 10 for large scales
+  (`>= 10M` in `window_funnel_bench`, `>= 1M` in `sequence_next_node_bench`,
+  `>= 100M` in the remaining suites)
+- **Confidence level:** 95% confidence intervals with built-in outlier analysis
+- **Statistical bar:** A change is accepted as a speedup only when 95%
+  confidence intervals do not overlap across 3+ runs
 
-Seven benchmark files cover the Rust state of every aggregate function. They
-are microbenchmarks of update/combine/finalize, not end-to-end SQL queries:
+| Benchmark | Functions | Max Scale | Memory / State Footprint |
+|---|---|---|---|
+| `sessionize_bench` | `sessionize_update` (1B), `sessionize_combine` (100M) | **1 billion** (update) / 100M (combine) | O(1) — 56 B inline `FfiState` |
+| `retention_bench` | `retention_update` (4–32 conds), `retention_combine` (100M) | 100 million | O(1) — 24 B inline `FfiState` |
+| `window_funnel_bench` | `finalize`, `combine`, `window_funnel_events_finalize` | 100 million | 16 B/event (`SmallVec<[Event; 2]>`) |
+| `sequence_bench` | `match`, `count`, `combine`, `sequence_match_time_constraint` | 100 million | 16 B/event (`SmallVec<[Event; 2]>`) |
+| `sort_bench` | reverse-ordered with jitter, presorted | 100 million | 16 B/event + clone |
+| `sequence_next_node_bench` | `update` + `finalize`, `combine`, `realistic` (100 distinct values) | 10 million | 24 B `StoredEvent` (`<= 10 B` inline) + external bytes for `> 10 B` |
+| `sequence_match_events_bench` | `update` + `finalize`, `combine` | 100 million | 16 B/event (`SmallVec<[Event; 2]>`) |
 
-| Benchmark | Functions | Max Scale | Memory Limit |
-|-----------|-----------|-----------|--------------|
-| `sessionize_bench` | update, combine | **1 billion** | O(1) state, no limit |
-| `retention_bench` | update, combine | 100 million | O(1) state |
-| `window_funnel_bench` | finalize, combine, `window_funnel_events` finalize | 100 million | 16 bytes/event |
-| `sequence_bench` | match, count, combine, time constraint | 100 million | 16 bytes/event |
-| `sort_bench` | reverse-ordered with jitter, presorted | 100 million | 16 bytes/event + clone |
-| `sequence_next_node_bench` | update, combine, realistic | 10 million | 24-byte `StoredEvent` (`<= 10 B` inline) + external value bytes |
-| `sequence_match_events_bench` | update, combine | 100 million | 16 bytes/event |
-
-### Scale Limits
-
-Event-collecting functions store events in a `SmallVec<[Event; 2]>` (first 2
-events inline, spilling to the heap at 16 bytes per event). At 100 million
-events, this requires 1.6 GB of memory. Criterion
-clones the data per iteration, requiring approximately 3.2 GB total. On
-a 21 GB system, 100 million is the practical maximum for event-collecting
-benchmarks.
-
-O(1)-state functions (sessionize, retention) store no per-event data.
-`sessionize_update` runs up to 1 billion elements; `retention_combine` is
-currently capped at 100 million (a 1-billion run was measured once, in
-PERF.md Session 4).
-
-`sequence_next_node` stores a 24-byte `StoredEvent` record per event (storing
-`<= 10 B` strings directly inline, plus external value bytes only for `> 10 B`
-values), which lowers the maximum feasible scale below the 16-byte-event
-functions.
-
-## Running Benchmarks
+### Running Criterion Benchmarks
 
 ```bash
-# Run all benchmarks (may require several hours for full suite)
+# Run all Criterion benchmarks (full 100M/1B suite takes significant time)
 cargo bench
 
-# Run a specific benchmark
+# Run a single benchmark target or group
 cargo bench --bench sessionize_bench
-cargo bench --bench retention_bench
 cargo bench --bench window_funnel_bench
-cargo bench --bench sequence_bench
-cargo bench --bench sort_bench
-cargo bench --bench sequence_next_node_bench
-cargo bench --bench sequence_match_events_bench
-
-# Run a specific benchmark group
 cargo bench --bench sequence_bench -- sequence_match
+cargo bench --bench sequence_next_node_bench
 
-# Compile benchmarks without running (for CI)
+# Convenience runner script (saves timestamped logs)
+./scripts/run-benchmarks.sh
+
+# Compile-check all benchmarks without running (CI checks this via `cargo clippy --all-targets`)
 cargo bench --no-run
 ```
 
-## Reading Results
-
-Criterion generates HTML reports in `target/criterion/`. Open
-`target/criterion/report/index.html` in a browser for interactive
-charts.
-
-Command-line output includes:
+Criterion writes interactive HTML reports to
+`target/criterion/report/index.html` and prints 95% CIs on stdout (illustrative
+format):
 
 ```
 sequence_match/100000000
-    time:   [1.0521 s 1.0789 s 1.1043 s]
-    thrpt:  [90.551 Melem/s 92.687 Melem/s 95.049 Melem/s]
+    time:   [430.1 ms 432.4 ms 434.8 ms]
+    thrpt:  [230.0 Melem/s 231.3 Melem/s 232.5 Melem/s]
 ```
 
-The three values in brackets represent the lower bound, point estimate,
-and upper bound of the 95% confidence interval.
+---
 
-## Baseline Validation Protocol
+## Tier 2: Synthetic 10M-Row SQL Timings (`scripts/bench-sql.sh`)
 
-Before any optimization work:
+`scripts/bench-sql.sh` generates 10 million rows across 100,000 groups (100
+events per group) and runs eight end-to-end SQL queries in fresh `duckdb`
+processes (including process startup, `LOAD`, scan, grouping, and finalize),
+reporting median and `[min–max]` wall time:
 
-1. Run `cargo bench` 3 times to establish a stable baseline
-2. Compare against the documented baseline in [PERF.md](https://github.com/tomtom215/duckdb-behavioral/blob/main/PERF.md)
-3. Environment differences (CPU, memory, OS) produce different absolute
-   numbers but the same relative improvements
+```bash
+make configure release
+scripts/bench-sql.sh "$(command -v duckdb)" build/release/behavioral.duckdb_extension
+```
 
-After optimization:
+When comparing two extension builds side by side, DuckDB derives its entry-point
+symbol (`behavioral_init_c_api`) from the filename — keep each build named
+`behavioral.duckdb_extension` in a separate directory, and alternate **BEFORE**
+and **AFTER** runs on an idle machine so thermal drift or shared-host noise
+affects both arms equally.
 
-1. Run `cargo bench` 3 times with the optimization
-2. Compare 95% CIs against the pre-optimization baseline
-3. Accept only when CIs do not overlap (statistically significant)
-4. If CIs overlap, revert and document as a negative result
+---
 
-## Benchmark Data Generation
+## Tier 3: Real-Data ClickBench `hits` Benchmark (`scripts/bench-hits.py`)
 
-Each benchmark generates synthetic data with realistic patterns:
+`scripts/bench-hits.py` downloads SHA-256-verified partitions of ClickBench's
+real web-analytics `hits` dataset (1M, 10M, or all 99,997,497 rows), runs 11
+queries (including `scan` floor and pure-SQL baselines for `sessionize` and
+`retention`), verifies exact result parity across repetitions and thread counts,
+and records JSON + Markdown output in `benches/hits/results/`:
 
-- **Sessionize:** Events every 5 minutes with a 33-minute gap every 10
-  events (simulates real session boundaries)
-- **Retention:** Rotating true conditions per event
-- **Window funnel:** Conditions fire for 1/3 of events in round-robin
-- **Sequence:** Alternating condition patterns for match/count testing
-- **Sort:** Reverse-order timestamps with jitter (worst case), and
-  forward-order (best case for presorted detection)
-- **Sequence next node:** Unique strings per event (worst case) and
-  pooled 100-value cardinality (realistic case)
+```bash
+scripts/bench-hits.py fetch --partitions 10
+scripts/bench-hits.py run --duckdb "$(command -v duckdb)" \
+    --extension build/release/behavioral.duckdb_extension --partitions 10
+
+# Regenerate the SVG charts from checked-in JSON results
+python3 -I scripts/bench-hits-charts.py
+```
+
+---
+
+## Shared / Noisy-Neighbor CPU Discipline
+
+Recent sessions (`PERF.md` Sessions 24–26, including the 10M ClickBench `hits`
+comparison against ClickHouse `26.12.1`) were measured on a **shared,
+noisy-neighbor CPU**. Whenever running benchmarks on a shared or thermally
+constrained machine:
+
+1. Never compile Rust or run heavy background work while timing queries.
+2. Always run strictly **interleaved A/B rounds** (A → B → A → B, or reversed
+   order between rounds) rather than running all A reps before all B reps.
+3. Report medians **and** `[min–max]` spreads (or 95% CIs), compare only
+   same-machine numbers, and reject/document changes whose ranges overlap
+   (see the six documented negative results in
+   [`PERF.md`](https://github.com/tomtom215/duckdb-behavioral/blob/main/PERF.md)).

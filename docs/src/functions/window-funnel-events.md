@@ -10,10 +10,10 @@ computing step-to-step latencies.
 
 ```
 window_funnel_events(window INTERVAL, timestamp TIMESTAMP,
-                     cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> TIMESTAMP[]
+                     cond1 BOOLEAN [, cond2 BOOLEAN, ...]) -> TIMESTAMP[]
 
 window_funnel_events(window INTERVAL, mode VARCHAR, timestamp TIMESTAMP,
-                     cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> TIMESTAMP[]
+                     cond1 BOOLEAN [, cond2 BOOLEAN, ...]) -> TIMESTAMP[]
 ```
 
 **Parameters:**
@@ -76,19 +76,26 @@ WHERE len(chain) = 3;
 - An event that fills several steps contributes its timestamp once per step,
   so the list length always equals the step count.
 
-## Errors
+### Determinism
 
-Shares `window_funnel`'s validation: unknown mode strings, month-based or
-negative windows, and `allow_reentry` without `strict_order` abort the query
-with a descriptive SQL error. A row whose window is `NULL` is skipped; a
-`NULL` mode means no mode.
+Events sort by `(timestamp, conditions)` before the scan, so the returned chain
+is deterministic regardless of thread count, physical row order, or parallel
+combine order, including same-timestamp bursts.
 
-The `window` and `mode` arguments must be the same for every row of a group
-(normally a literal). A group with two different non-`NULL` values is an
-error, whatever the row order (`... the window argument must be the same for
-every row of a group`). `NULL` values are ignored.
+## Errors & NULL Handling
 
-### Timestamp types
+Shares `window_funnel`'s full validation (see [`window_funnel` Errors](./window-funnel.md#errors--null-handling)):
+unknown modes, month-based/negative/overflowing windows, `allow_reentry` without
+`strict_order`, conflicting per-group `window` or `mode`, coarse timestamp
+overflow, OOM (`window_funnel_events: out of memory while collecting events for one group`),
+and the `2^28`-element chunk list output limit all raise descriptive SQL errors.
+
+- Empty groups, all-`NULL`-timestamp groups, and all-`NULL`-window groups return `[]`.
+- Non-`NULL` `window` or `mode` arguments on `NULL`-timestamp / `NULL`-window
+  rows are still validated and recorded for the group.
+- `NULL` boolean conditions count as `false`.
+
+## Timestamp Types
 
 `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
@@ -111,16 +118,26 @@ probed dynamically at load time) are all accepted via native overloads:
 
 ## Implementation
 
-Shares `WindowFunnelState` and the update/combine FFI callbacks with
-`window_funnel` — only finalize differs. The scan is generic over how a chain
-stores its step timestamps: `window_funnel` stores none, `window_funnel_events`
-stores one timestamp per step.
+Shares `WindowFunnelState` (64 B, inline `FfiState` = 72 B) and the core Rust
+`update_impl` / `combine_impl` helpers with `window_funnel` (registering its own
+FFI callbacks so SQL errors carry the `window_funnel_events:` prefix). The scan
+is generic over `PathStore` and specialized over `StepPath<N>` (`N ∈ {4, 8, 16, 32}`)
+so 1–4 step funnels allocate only 320 B on the stack, reusing one `Vec<i64>`
+output buffer across groups in finalize.
+
+| Operation | Complexity |
+|---|---|
+| Update | O(1) amortized (read-only on non-matching rows) |
+| Combine | O(m) where m = stored events in other state |
+| Finalize | O(1) when entry never fires (or single 1-step event); otherwise O(n log n) sort (O(n) if presorted) + O(n · k) scan (+ bounded O(k²) matching per same-timestamp group under `strict_once`) |
+| Space | O(n) stored matching events (72 B inline `FfiState` for `<= 2` events) |
+
+Measured throughput is on the [Performance](../internals/performance.md) page.
 
 This function is an extension beyond ClickHouse: `windowFunnel` has no
 timestamp-returning companion there.
 
 ## See Also
 
-- [window_funnel](./window-funnel.md) — step counts and mode semantics
-- [sequence_match_events](./sequence-match-events.md) — matched timestamps for
-  sequence patterns
+- [`window_funnel`](./window-funnel.md) -- step counts and mode semantics
+- [`sequence_match_events`](./sequence-match-events.md) -- matched timestamps for sequence patterns

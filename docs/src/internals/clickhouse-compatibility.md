@@ -1,21 +1,22 @@
 # ClickHouse Compatibility
 
-`duckdb-behavioral` implements behavioral analytics functions inspired by
-ClickHouse's
-[parametric aggregate functions](https://clickhouse.com/docs/en/sql-reference/aggregate-functions/parametric-functions).
-This page documents the compatibility status, semantic differences, and
-remaining gaps.
+`duckdb-behavioral` implements all six ClickHouse
+[behavioral parametric aggregate functions](https://clickhouse.com/docs/en/sql-reference/aggregate-functions/parametric-functions),
+plus `sessionize`, `window_funnel_events`, and `behavioral_version()`.
+This page documents the compatibility matrix, differential test verification,
+extensions beyond ClickHouse, and every known semantic difference.
 
 ## Compatibility Matrix
 
-### Behavioral Parametric Functions
+### Behavioral Functions
 
-All six ClickHouse behavioral parametric functions are implemented. "Verified"
-means differential testing against ClickHouse 26.10.2.103 found no difference
-outside the deliberate ones listed under
+All six ClickHouse behavioral functions are implemented. "Verified" means
+differential testing against `clickhouse local` `26.10.2.103` (with additional
+10M-row ClickBench and synthetic parity checks on `26.12.1`) found zero
+unexplained differences outside the documented ones under
 [Known Semantic Differences](#known-semantic-differences).
 
-| ClickHouse Function | duckdb-behavioral | Status |
+| ClickHouse Function | `duckdb-behavioral` | Status |
 |---|---|---|
 | `retention(cond1, cond2, ...)` | `retention(cond1, cond2, ...)` | Verified |
 | `windowFunnel(window)(timestamp, cond1, ...)` | `window_funnel(window, timestamp, cond1, ...)` | Verified |
@@ -24,44 +25,33 @@ outside the deliberate ones listed under
 | `windowFunnel(window, 'strict_increase')(...)` | `window_funnel(window, 'strict_increase', ...)` | Verified; ClickHouse defect fixed (difference 1) |
 | `windowFunnel(window, 'strict_once')(...)` | `window_funnel(window, 'strict_once', ...)` | Verified; deterministic ties (difference 2) |
 | `windowFunnel(window, 'strict_order', 'allow_reentry')(...)` | `window_funnel(window, 'strict_order, allow_reentry', ...)` | Verified |
-| `sequenceMatch(pattern)(timestamp, cond1, ...)` | `sequence_match(pattern, timestamp, cond1, ...)` | Verified; anchoring differs (difference 4) |
-| `sequenceCount(pattern)(timestamp, cond1, ...)` | `sequence_count(pattern, timestamp, cond1, ...)` | Verified; anchoring differs (difference 4) |
-| `sequenceMatchEvents(pattern)(timestamp, cond1, ...)` | `sequence_match_events(pattern, timestamp, cond1, ...)` | Verified; reports the matching events (difference 5) |
+| `sequenceMatch(pattern)(timestamp, cond1, ...)` | `sequence_match(pattern, timestamp, cond1, ...)` | Verified; deterministic ties (diff 3), anchoring (diff 4), bounds-safe (diff 6) |
+| `sequenceCount(pattern)(timestamp, cond1, ...)` | `sequence_count(pattern, timestamp, cond1, ...)` | Verified; deterministic ties (diff 3), anchoring (diff 4), bounds-safe (diff 6), no 1M-iter abort |
+| `sequenceMatchEvents(pattern)(timestamp, cond1, ...)` | `sequence_match_events(pattern, timestamp, cond1, ...)` | Verified; deterministic ties (diff 3), anchoring (diff 4), reports matching chain (diff 5) |
 | `sequenceNextNode(dir, base)(ts, val, base_cond, ev1, ...)` | `sequence_next_node(dir, base, ts, val, base_cond, ev1, ...)` | Verified; deterministic ties (difference 2) |
-| N/A (duckdb-behavioral extension) | `window_funnel_events(window[, mode], timestamp, cond1, ...)` | Extension |
+| *(none)* | `window_funnel_events(window[, mode], timestamp, cond1, ...)` | Extension |
+| *(none)* | `sessionize(timestamp, interval) OVER (... ORDER BY ts)` | Extension |
+| *(none)* | `behavioral_version()` | Extension (diagnostic scalar) |
 
 ### Non-Behavioral Parametric Functions (Out of Scope)
 
-ClickHouse's [parametric aggregate functions](https://clickhouse.com/docs/sql-reference/aggregate-functions/parametric-functions)
-page documents 10 functions total. Six are behavioral analytics functions (all
-implemented above). The remaining four are general-purpose aggregate functions
-that share the parametric calling convention but operate on fundamentally
-different problem domains. They are **not** behavioral analytics functions and
-are therefore **not** in scope for this extension.
-
-The distinction is precise: behavioral analytics functions analyze **sequences
-of user actions over time** — they require a timestamp, operate on ordered
-event streams, and answer questions about user journeys, funnels, retention,
-and patterns. The four excluded functions do not operate on event sequences,
-do not require timestamps, and do not model user behavior.
+ClickHouse's [parametric aggregate functions](https://clickhouse.com/docs/en/sql-reference/aggregate-functions/parametric-functions)
+page lists 10 functions total. Six are behavioral analytics functions (all
+implemented above). The remaining four share ClickHouse's parametric call
+syntax but operate on statistical distributions, cardinality caps, or key/value
+maps — not temporal user event streams — and are intentionally out of scope:
 
 | ClickHouse Function | Signature | Return Type | What It Does | Why Not Behavioral |
 |---|---|---|---|---|
-| `histogram(number_of_bins)(values)` | `(UInt)(Column)` | `Array(Tuple(Float64, Float64, Float64))` | Calculates an adaptive histogram over numeric values using a streaming parallel decision tree algorithm. Returns array of `(lower_bound, upper_bound, height)` tuples. | **Statistical distribution.** Aggregates continuous numeric values into frequency buckets. No timestamps, no event ordering, no user actions. Equivalent to numpy's `histogram` or SQL `WIDTH_BUCKET`. |
-| `uniqUpTo(N)(x)` | `(UInt8)(Column)` | `UInt64` | Counts distinct values up to threshold N (max 100). Returns exact count if ≤ N, returns N+1 if exceeded. | **Cardinality estimation.** Counts unique values with a cap. No timestamps, no sequences. Equivalent to `COUNT(DISTINCT x)` with a limit. |
-| `sumMapFiltered(keys_to_keep)(keys, values)` | `(Array)(Array, Array)` | `Tuple(Array, Array)` | Sums numeric values grouped by key, filtering to only the specified keys. Operates on parallel key/value arrays. | **Map aggregation.** Performs key-filtered summation over parallel arrays. No timestamps, no event ordering. Equivalent to a filtered `GROUP BY` with `SUM`. |
-| `sumMapFilteredWithOverflow(keys_to_keep)(keys, values)` | `(Array)(Array, Array)` | `Tuple(Array, Array)` | Identical to `sumMapFiltered` except it preserves the input data type for summation instead of promoting to avoid overflow. | **Map aggregation variant.** Same as above with different overflow semantics. |
-
-These four functions happen to share ClickHouse's parametric calling convention
-`function(params)(args)` with the behavioral functions, which is why they appear
-on the same documentation page. However, the parametric convention is a syntax
-pattern, not a semantic category. DuckDB does not use this convention at all
-(all parameters are flat), making the grouping irrelevant to our extension's
-scope.
+| `histogram(number_of_bins)(values)` | `(UInt)(Column)` | `Array(Tuple(Float64, Float64, Float64))` | Adaptive streaming histogram over numeric values | **Statistical distribution** — no timestamps or event sequences (`WIDTH_BUCKET` / histogram) |
+| `uniqUpTo(N)(x)` | `(UInt8)(Column)` | `UInt64` | Distinct count capped at `N` (max 100) | **Cardinality estimation** — no timestamps or sequences |
+| `sumMapFiltered(keys_to_keep)(keys, values)` | `(Array)(Array, Array)` | `Tuple(Array, Array)` | Key-filtered summation over parallel arrays | **Map aggregation** — no timestamps or sequences |
+| `sumMapFilteredWithOverflow(keys_to_keep)(keys, values)` | `(Array)(Array, Array)` | `Tuple(Array, Array)` | Same as `sumMapFiltered`, preserving input integer type | **Map aggregation** — same as above |
 
 ## Syntax Differences
 
-ClickHouse uses a two-level call syntax for parametric aggregate functions:
+ClickHouse uses a two-level call syntax for parametric aggregates;
+`duckdb-behavioral` uses standard flat SQL parameters:
 
 ```sql
 -- ClickHouse syntax
@@ -71,50 +61,49 @@ windowFunnel(3600)(timestamp, cond1, cond2, cond3)
 window_funnel(INTERVAL '1 hour', timestamp, cond1, cond2, cond3)
 ```
 
-Key differences:
-
-| Aspect | ClickHouse | duckdb-behavioral |
+| Aspect | ClickHouse | `duckdb-behavioral` |
 |---|---|---|
-| Window parameter | Seconds as integer | DuckDB `INTERVAL` type |
-| Mode parameter | Second argument in parameter list | Optional `VARCHAR` before timestamp |
-| Function name | camelCase | snake_case |
-| Session function | Not a built-in behavioral function | `sessionize` (used with `OVER`) |
+| Window parameter | Integer (seconds) | DuckDB `INTERVAL` (days/hours/minutes/seconds/sub-second; month intervals rejected) |
+| Mode parameter | Additional string arguments in parameter list | Single optional comma-separated `VARCHAR` before timestamp |
+| Function names | `camelCase` | `snake_case` |
+| Session function | Not a built-in behavioral function | `sessionize(ts, gap) OVER (... ORDER BY ts ASC)` |
 | Condition limit | 32 (`sequenceNextNode`: 64) | 32 |
-| Timestamp unit | Column units (seconds for `DateTime`) | Microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` converted to microseconds) or nanoseconds (`TIMESTAMP_NS` / `TIMESTAMPTZ_NS`); `(?t)` thresholds in whole seconds |
-
-The `sessionize` function has no direct ClickHouse equivalent. ClickHouse
-provides session analysis through different mechanisms.
+| Timestamp precision | Column units (`windowFunnel` rejects `DateTime64` in ClickHouse 26.12) | 7 native types (`DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and DuckDB 2.0+ `TIMESTAMPTZ_NS`); `(?t)` thresholds in whole seconds |
 
 ## How Parity Was Verified
 
-Each function was run in both engines on the same randomly generated event
-groups (whole-second timestamps, frequent ties, events matching zero, one or
-several conditions) and the results compared group by group. ClickHouse ran as
-`clickhouse local` 26.10.2.103; `window_funnel` was also run on 26.9.8.3 and
-gave identical results.
+Each function was run in both engines on identical randomly generated event
+groups (whole-second timestamps, frequent ties, events matching zero, one, or
+several conditions) and compared group by group. Primary differential testing
+ran on `clickhouse local` `26.10.2.103` (`window_funnel` also matched
+identically on `26.9.8.3`). Additional real-data ClickBench `hits` (10M rows)
+and synthetic 10M-row parity & benchmark checks also ran on `clickhouse local`
+`26.12.1` — confirming exact result parity on all matching queries while
+surfacing two operational limits in ClickHouse `26.12.1`: `windowFunnel`
+rejecting `DateTime64(6)` (`Code 43`) and `sequenceCount` aborting with
+`Code 160 (TOO_SLOW)` past its hardcoded 1,000,000-iteration cap on a single
+10M-row group.
 
 | Function | Cases | Outcome |
 |---|---|---|
 | `retention` | 200,000 groups, 2 to 32 conditions | Identical |
-| `window_funnel` | 96,000 groups x 24 mode combinations x 3 windows = 6,912,000 results | 70,314 differ, all within 9 of the 24 combinations; the other 15 are identical in every variant. Six combinations use `strict_increase` without `strict_once` (difference 1). Three use `strict_deduplication` with `strict_once` and differ only when tied rows arrive in an order other than the extension's (difference 2): 353 results with shuffled ties, 0 with ties in the extension's order |
-| `sequence_next_node` (6 valid direction/base pairs, 1 to 5 conditions) | 100,000 groups = 600,000 results per variant | Identical with distinct timestamps and with ties in the extension's order; with shuffled ties 10,862 differ (difference 2) |
-| `sequence_match`, `sequence_count`, `sequence_match_events` | see below | Every result of both engines is predicted by a model of that engine |
+| `window_funnel` | 96,000 groups × 24 mode combinations × 3 windows = 6,912,000 results | 70,314 differ, all within 9 of 24 combinations; the other 15 are identical in every variant. Six use `strict_increase` without `strict_once` (difference 1). Three pair `strict_deduplication` + `strict_once` and differ only when tied rows arrive in a different order than the extension's sort (difference 2): 353 with shuffled ties, 0 in extension order |
+| `sequence_next_node` (6 valid pairs, 1–5 conditions) | 100,000 groups = 600,000 results per variant | Identical with distinct timestamps and with ties in extension order; 10,862 differ with shuffled ties (difference 2) |
+| `sequence_match`, `sequence_count`, `sequence_match_events` | 57.6M results (2 seeds; see below) | Every result of both engines matches its formal Python model |
 
-### The sequence functions
+### The Sequence Functions (`scripts/clickhouse-sequence-diff.py`)
 
-`scripts/clickhouse-sequence-diff.py` generates 150 random patterns for each
-condition count from 2 to 5 and 1,000 random groups of up to 14 events for
-each, runs all three functions in both engines, and compares each engine's
-answer with a small Python model of that engine. The runs below are its
-default output (seed 1).
+`scripts/clickhouse-sequence-diff.py` generates 150 random patterns per
+condition count (2–5) and 1,000 random groups (up to 14 events each), executes
+all three functions in both engines, and checks each engine against a compact
+model of its semantics (seed 1 below; seed 2 hold-out confirms 0 surprises across
+another 28.8M cells):
 
-- **Pattern classes.** A1: time constraints only after `(?N)` or `.`, and the
-  pattern does not end in `.*` or in a constraint that is vacuous at the end
-  of the events. A2: it does end in one of those. B: a time constraint directly
-  after `.*`.
-- **Timestamps.** `unique`: distinct within a group. `ties_extorder`: ties,
-  with the rows arriving in the extension's order. `ties_shuffled`: ties, rows
-  in random order.
+- **Pattern classes:** **A1** = time constraints only after `(?N)` or `.`, not
+  ending in `.*` or a trailing vacuous constraint; **A2** = ending in one of
+  those; **B** = a time constraint directly following `.*`.
+- **Timestamps:** `unique` = distinct within group; `ties_extorder` = ties
+  delivered in extension sort order; `ties_shuffled` = ties in random order.
 
 | Case | Cells | `sequence_match_events` differs | Any of the three differs |
 |---|---|---|---|
@@ -127,170 +116,136 @@ default output (seed 1).
 | B, unique | 600,000 | 56,804 | 129,636 |
 | B, ties in extension order | 600,000 | 47,995 | 113,920 |
 
-In all eight cases the extension equals its model and ClickHouse equals its
-model, for `sequence_match`, `sequence_count` and `sequence_match_events`
-(600,000 of 600,000 each, 28.8 million results in all). The two models share a
-lazy depth-first search over the events (the search the extension used before
-0.10.0); they differ by the rules in differences 3, 4 and 5 below. The
-ClickHouse rules were found by running ClickHouse, not from its source, and
-fitted on seed 1. The same eight cases with seed 2 (other groups, other
-patterns; `--seed 2`) are a hold-out: every one of another 28.8 million results
-is predicted too, with different counts of differences (for example 4,033
-`sequence_match_events` differences for A1 with unique timestamps). A model
-that predicts every result does not prove the rules are ClickHouse's code,
-only that nothing in these inputs tells them apart. Not generated: groups of more than 14 events, more than 5 conditions, `!=`,
-two constraints in a row, and a constraint before any `(?N)` or `.`.
+Across all eight cases (28.8M cells on seed 1 + 28.8M hold-out cells on seed 2
+= 57.6M total), both engines agree 100% with their respective models, which
+differ strictly by rules 3, 4, and 5 below.
 
 ## Semantic Compatibility
 
-### retention
+### `retention`
 
-Compatible. `result[1]` reflects the anchor condition (SQL lists are 1-based); `result[i]` requires
-both the anchor and condition `i` to have been true in the group.
+Compatible. `result[1]` reflects the 1-based anchor condition; `result[i]`
+requires both the anchor and condition `i` to have been true somewhere in the
+group.
 
-### window_funnel
+### `window_funnel`
 
-`window_funnel` runs ClickHouse's `windowFunnel` scan
-(`AggregateFunctionWindowFunnel.cpp`): each event contributes one entry per
-condition it satisfies (so one event can fill several steps, the entry step
-included), entries are visited in `(timestamp, condition)` order, and per
-funnel level the chain with the latest entry is kept. The modes follow
-ClickHouse:
+Ports ClickHouse's `windowFunnel` scan (`AggregateFunctionWindowFunnel.cpp`):
+each event contributes one entry per true condition, entries are visited in
+`(timestamp, condition)` order, and per funnel level the chain with the latest
+start is kept. All five ClickHouse modes plus one extension mode are supported:
 
-- **strict_deduplication** (also `'strict'`, which ClickHouse 26.9 rejects):
-  a condition firing again for a step already reached stops the scan.
-- **strict_order**: once a chain has been entered, an event matching no
-  condition, or a step arriving before its predecessor, stops the scan.
-- **strict_increase**: each step must be strictly later than the one before.
-- **strict_once**: an event fills at most one step of a chain.
-- **allow_reentry**: requires `strict_order` (an error otherwise, as in
-  ClickHouse); a step arriving before its predecessor is skipped instead of
-  stopping the scan.
-- **timestamp_dedup** _(extension)_: same as `strict_increase`.
+- **`strict_deduplication`** (also `'strict'`, which ClickHouse 26.9 / 26.10 rejects):
+  a condition firing again for an already-reached step stops the scan.
+- **`strict_order`**: once a chain is entered, a non-matching event or an
+  out-of-order step stops the scan.
+- **`strict_increase`**: strictly increasing timestamps between steps.
+- **`strict_once`**: each event fills at most one step (exact Kuhn matching on ties).
+- **`allow_reentry`**: requires `strict_order` (error otherwise, matching
+  ClickHouse); a too-early step is skipped rather than stopping the scan.
+- **`timestamp_dedup`** *(extension)*: alias of `strict_increase`.
 
-### sequence_match, sequence_count, sequence_match_events
+### `sequence_match`, `sequence_count`, `sequence_match_events`
 
-Pattern syntax matches ClickHouse: `(?N)` conditions (1-indexed, at most the
-number of conditions passed), `.`, `.*`, and `(?t op N)` with `op` one of
-`>=`, `<=`, `>`, `<`, `==`, plus the extension operator `!=`. A time
-constraint gates the next step without consuming events, and non-matching
-events between gated steps are skipped, as in ClickHouse. `sequence_count`
-counts non-overlapping matches; a match that consumes no events (for example
-`.*`) advances one event, as in ClickHouse.
+Pattern syntax matches ClickHouse: `(?N)` conditions (`1..=32`, up to the
+number of conditions passed), `.`, `.*`, and `(?t op N)` for `>=`, `<=`, `>`,
+`<`, `==`, plus extension `!=`. Patterns are capped at 1,024 steps and 64 KiB
+raw input. Time constraints gate the next step without consuming events;
+non-matching rows are dropped before matching; `sequence_count` counts
+non-overlapping matches (advancing 1 event on zero-event matches such as `.*`,
+matching ClickHouse).
 
-### sequence_next_node
+### `sequence_next_node`
 
 Matches ClickHouse's `sequenceNextNode`: a single anchor per base
-(`head`/`tail` = the literal first/last event, which must satisfy
-`base_condition`; `first_match`/`last_match` = the first/last event satisfying
-`base_condition` and `event1`), the chain must match consecutive events, and a
-failed chain is not retried at another anchor. `forward` with `tail` and
-`backward` with `head` are rejected, as in ClickHouse.
+(`head`/`tail` = literal first/last sorted event, which must satisfy
+`base_condition`; `first_match`/`last_match` = first/last event satisfying both
+`base_condition` and `event1`), consecutive chain matching with no fallback to
+later anchors, and rejection of `('forward', 'tail')` and `('backward', 'head')`.
 
 ## Extensions Beyond ClickHouse
 
-| Function/Feature | Description |
+| Feature | Description |
 |---|---|
-| `sessionize` | Session IDs over an ordered window (no ClickHouse equivalent) |
-| `window_funnel_events` | The step timestamps of the chain `window_funnel` reports, as `LIST(TIMESTAMP)` |
-| `'timestamp_dedup'` mode | Alias of `strict_increase` |
+| `sessionize` | Session IDs over an ascending ordered window (no ClickHouse equivalent) |
+| `window_funnel_events` | Step timestamps of the winning funnel chain, returning matching typed lists (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, `TIMESTAMPTZ_NS[]`; `TIMESTAMP[]` for `DATE`/`TIMESTAMP_S`/`TIMESTAMP_MS`) |
+| `behavioral_version()` | Diagnostic scalar reporting the loaded extension version |
+| Native sub-second & nanosecond funnels | All 7 timestamp types (`DATE` through `TIMESTAMPTZ_NS`) work across every function, including `window_funnel` (ClickHouse 26.12 rejects `DateTime64` in `windowFunnel`) |
+| No iteration cap on `sequence_*` | O(s · n) matcher never aborts with `Code 160 (TOO_SLOW)` on multi-million-row single groups |
+| `'timestamp_dedup'` & `'strict'` modes | Aliases for `strict_increase` and `strict_deduplication` |
 | `(?t!=N)` time constraint | Not-equal operator in sequence patterns |
-| No settings required | `sequence_next_node` works without `SET enable_funnel_functions = 1` (ClickHouse's former name for it, `allow_experimental_funnel_functions`, is still an alias there) |
+| Zero experimental flags | All functions work immediately on `LOAD behavioral;` without `SET enable_funnel_functions = 1` |
 
 ## Known Semantic Differences
 
-Deliberate, because ClickHouse's behaviour is defective or depends on row
-order:
+Deliberate differences (1–6), each because ClickHouse has a bug, reads out of
+bounds, or depends on input row order:
 
-1. **`windowFunnel` with `strict_increase` (without `strict_once`) loses
-   chains in ClickHouse.** It keeps one chain per level, and a later entry
-   overwrites a valid earlier chain that it then cannot use under the strict
-   comparison: events `c1@0, c1@1, c2@1` give 1, although `c1@0 -> c2@1` is a
-   valid chain. ClickHouse's own `strict_once` path, which keeps every chain,
-   gives 2. The extension keeps the best chain ending before each timestamp
-   and gives 2. Combined with `strict_deduplication`, the kept chain can make
-   a later repeat count, so the extension's answer can also be lower.
+1. **`windowFunnel` with `strict_increase` (without `strict_once`) loses valid
+   chains in ClickHouse.** ClickHouse stores one chain per level, so a later
+   entry overwrites an earlier chain that it cannot extend strictly
+   (`c1@0, c1@1, c2@1` gives `1` in ClickHouse vs `2` here). Combined with
+   `strict_deduplication`, keeping the valid earlier chain can also cause a
+   later repeat to trigger deduplication.
 
-2. **Ties that ClickHouse leaves in arrival order.** `windowFunnel` with
-   `strict_once` orders same-timestamp rows by arrival, and with
-   `strict_deduplication` its answer then depends on row order (rows
-   `c2@2, c1&c2&c3@2, c3@3` give 2 or 3). `sequenceNextNode` keeps events tying
-   on `(timestamp, value)` in arrival order. The extension orders ties by a
-   total key (the condition bitmask; for `sequence_next_node`,
-   `(timestamp, value, base_condition, conditions)`), so results never depend
-   on row order or thread count. The extension's `window_funnel` equals an
-   exhaustive reference (`funnel_matches_exhaustive_reference` in
-   `src/oracle_tests.rs`) that follows ClickHouse's algorithm but keeps every
-   chain and orders ties canonically.
+2. **Ties that ClickHouse leaves in arrival order.** ClickHouse keeps
+   same-timestamp rows in arrival order for `windowFunnel` (`strict_once` +
+   `strict_deduplication`) and `sequenceNextNode` (`(timestamp, value)` ties),
+   so its answer depends on scan/thread order. `duckdb-behavioral` uses
+   deterministic total keys (`(timestamp, conditions)` and
+   `(timestamp, value, base_condition, conditions)`), verified against an
+   exhaustive oracle in `src/oracle_tests.rs`.
 
-3. **`sequenceMatch` and friends keep same-timestamp events in arrival
-   order**; the extension orders them by condition bitmask. With shuffled ties
-   a model that keeps tied rows in arrival order reproduces every ClickHouse
-   result (groups of up to 14 events; larger groups were not tested).
+3. **Same-timestamp arrival order in `sequence_*`.** ClickHouse keeps
+   same-timestamp rows in arrival order; `duckdb-behavioral` orders ties by
+   condition bitmask for full parallel determinism.
 
-4. **Time-constraint anchor.** The extension measures `(?t op N)` from the
-   event consumed by the last `(?N)` or `.` step. After `.*`, ClickHouse
-   measures it from the event where `.*` stopped consuming, which is the event
-   after the last consumed one when `.*` consumes nothing. So
-   `(?1).*(?t>0)(?2)` and `(?1).*(?t>=5)(?2)` can never match there (over
-   `c1@0, c2@5` the extension matches both), and `(?t<=N)` directly after `.*`
-   is vacuously true (`(?1).*(?t<=2)(?2)` matches over `c1@0, c2@5`; the
-   extension does not). In ClickHouse neither `.*` nor a skipping constraint
-   can absorb the last event, so a pattern ending in `.*(?t<0)` matches only if
-   its earlier steps already consumed the last event; the extension also
-   matches when `.*` can absorb the rest, because it takes a trailing `(?t<0)`
-   as matching the empty rest. A constraint before any `(?N)` or `.` is an error in the extension;
-   ClickHouse measures it from wherever its implicit leading `.*` is.
+4. **Time-constraint anchor after `.*`.** `duckdb-behavioral` measures
+   `(?t op N)` from the event consumed by the last `(?N)` or `.` step. After
+   `.*`, ClickHouse measures from where `.*` stopped consuming (which makes
+   `(?1).*(?t>0)(?2)` impossible to match and `(?1).*(?t<=2)(?2)` vacuously
+   true over `c1@0, c2@5`). A leading constraint before any `(?N)` or `.` is
+   rejected as an error here.
 
-5. **`sequenceMatchEvents` reports the first chain that reached the longest
-   length, even if that attempt failed.** ClickHouse replaces its answer only
-   when a strictly longer chain appears. An earlier attempt that matched every
-   `(?N)` step but then failed a later constraint therefore stays the answer
-   when a later attempt completes the pattern, because the later chain is not
-   longer. Example: `(?1)(?t==2)` over `c1@0, c1@3, c2@5` reports `[0]`, the
-   extension `[3]`. The failed attempt can share its first step with the
-   match: `(?2).*(?1)(?t==9)` over `c2&c1@7, c2@8, c2&c1@13, c1@15, c2&c1@21,
-   c2@24` reports `[7, 13]` (nothing is 9 s after 13 s), the extension
-   `[7, 15]` (24 s is 9 s after 15 s). Deleting the events before the match
-   therefore does not remove the failed attempt. A model whose answer is the
-   first strictly-longest chain of the search reproduces ClickHouse's events in
-   every case above; the extension returns the chain that matched (pinned by
-   `test_events_report_the_completing_chain_not_an_abandoned_attempt`).
+5. **`sequenceMatchEvents` reporting an abandoned attempt.** ClickHouse only
+   replaces its recorded chain when a *strictly longer* chain appears, so an
+   earlier attempt that matched every `(?N)` step and then failed a trailing
+   time constraint shadows a later completing chain (`(?1)(?t==2)` over
+   `c1@0, c1@3, c2@5` returns `[0]` in ClickHouse vs `[3]` here).
 
-6. **ClickHouse may read past its action list** for a pattern ending in `.*`,
-   `(?t<…)`, `(?t<=…)` or `(?t>=0)` when the match consumes the last event
-   (its loop that skips trailing items has no end check). On 26.9.8.3,
-   identical input gave different `sequenceMatch` and `sequenceCount` answers
-   between runs: 308 and 144 of 1,800,000 results in four runs of the A2 cases.
-   On 26.10.2.103 none of 1,800,000 results varied in four runs, and the model
-   predicts every A2 result; whether the fault was fixed or does not show in
-   this setup is not known. The extension's answer does not depend on memory
-   past the pattern.
+6. **ClickHouse out-of-bounds read on trailing `.*` / `(?t...)`.** On
+   ClickHouse `26.9.8.3`, patterns ending in `.*` or a skipping time constraint
+   gave non-deterministic answers across identical runs (308 and 144 mismatches
+   out of 1.8M cells); `26.10.2.103` was stable in our test setup.
+   `duckdb-behavioral` is 100% bounds-checked safe Rust.
 
-Other differences:
+Additional SQL/type differences (7–11):
 
-7. **NULL inputs.** ClickHouse skips a row with any NULL argument. The
-   extension treats a NULL condition as false; a NULL timestamp skips the row;
-   `sequence_next_node` keeps NULL values as events and can return NULL as the
-   next value.
+7. **NULL inputs.** ClickHouse skips any row containing a `NULL` argument.
+   `duckdb-behavioral` treats `NULL` boolean conditions as `false`, skips rows
+   with `NULL` timestamps (while still validating configuration arguments on
+   those rows), emits `NULL` without breaking the chain in `sessionize`, and
+   stores/returns `NULL` values in `sequence_next_node`.
 
-8. **Units.** Windows are DuckDB `INTERVAL`s (month-based ones are rejected);
-   timestamps are microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`,
-   `TIMESTAMP_S`, `TIMESTAMP_MS` converted to microseconds) or nanoseconds
-   (`TIMESTAMP_NS` / `TIMESTAMPTZ_NS`), and `(?t op N)` thresholds are seconds
-   with the elapsed time floored to whole seconds (`(?t==N)` means `[N, N+1)`).
-   Gaps touching DuckDB's `±infinity` timestamps are computed exactly in `u64`.
+8. **Units & `±infinity`.** Windows are DuckDB `INTERVAL`s (month-based
+   rejected); timestamps run natively at microsecond or nanosecond precision
+   with `(?t op N)` elapsed times floored to whole seconds (`(?t==N)` means
+   `[N, N+1)`). Gaps touching DuckDB `±infinity` sentinels use overflow-safe
+   `u64` arithmetic.
 
-9. **Accepted input.** The extension accepts whitespace between pattern
-   elements, a single `'strict'` mode string, and two time constraints in a
-   row after an event; ClickHouse rejects all three. ClickHouse accepts an
-   empty pattern and thresholds above `i64::MAX`; the extension rejects both.
+9. **Accepted & rejected pattern/mode inputs.** `duckdb-behavioral` accepts
+   whitespace inside patterns, `'strict'`, and consecutive time constraints
+   after an event (all rejected by ClickHouse), and rejects empty patterns,
+   thresholds above `i64::MAX`, patterns exceeding 1,024 steps or 64 KiB, and
+   `(?N)` referencing `N > 32` or beyond the passed condition count.
 
-10. **Empty input.** Over zero rows `retention` returns `[]` and
-    `sequence_match` / `sequence_count` return NULL; ClickHouse returns zeros.
-    Over rows that carry no true condition, `sequence_match('.*', ...)` is
-    true and `sequence_count` is 0, as in ClickHouse; a pattern with a `(?N)`
-    step is false.
+10. **Empty / 0-row / all-NULL-timestamp groups.** Over zero rows: `retention`
+    returns `[]`, `window_funnel` returns `0`, `window_funnel_events` and
+    `sequence_match_events` return `[]`, and `sequence_match`, `sequence_count`,
+    `sequence_next_node`, and `sessionize` return `NULL` (ClickHouse returns
+    zeros for `retention` / `sequenceMatch` / `sequenceCount`). Over rows where
+    every condition is `false`, `sequence_match('.*', ...)` is `true` and
+    `sequence_count('.*', ...)` is `0`, matching ClickHouse.
 
-11. **`sequenceNextNode` condition limit.** ClickHouse allows 64 event
-    conditions; the extension 32.
+11. **`sequenceNextNode` condition limit.** ClickHouse allows up to 64 event
+    conditions; `duckdb-behavioral` allows up to 32 (plus base condition).

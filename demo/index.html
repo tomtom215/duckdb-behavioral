@@ -5,12 +5,23 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DuckDB Behavioral Analytics - Interactive Demo</title>
+<title>duckdb-behavioral — Interactive SQL Demo</title>
 <link rel="icon" type="image/svg+xml" href="https://raw.githubusercontent.com/tomtom215/duckdb-behavioral/main/assets/logo-64.svg">
-<meta name="description" content="Interactive demo of duckdb-behavioral: behavioral analytics functions for DuckDB, inspired by ClickHouse.">
-<meta property="og:title" content="DuckDB Behavioral Analytics">
-<meta property="og:description" content="Session analysis, conversion funnels, retention cohorts, and event sequence pattern matching for DuckDB.">
+<link rel="canonical" href="https://tomtom215.github.io/duckdb-behavioral/demo.html">
+<meta name="description" content="Interactive SQL showcase of duckdb-behavioral v0.12.0: ClickHouse-compatible sessionization, retention cohorts, conversion funnels, sequence pattern matching, and user-flow analysis for DuckDB.">
+<meta name="theme-color" content="#0d1117">
+<meta property="og:site_name" content="duckdb-behavioral">
+<meta property="og:title" content="duckdb-behavioral — Interactive SQL Demo">
+<meta property="og:description" content="Session analysis, conversion funnels, retention cohorts, event sequence pattern matching, and next-node flow analysis for DuckDB.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://tomtom215.github.io/duckdb-behavioral/demo.html">
+<meta property="og:image" content="https://tomtom215.github.io/duckdb-behavioral/images/social-preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="duckdb-behavioral — Interactive SQL Demo">
+<meta name="twitter:description" content="ClickHouse-compatible behavioral analytics for DuckDB in pure SQL.">
+<meta name="twitter:image" content="https://tomtom215.github.io/duckdb-behavioral/images/social-preview.png">
 <style>
   :root {
     --bg: #0d1117; --surface: #161b22; --border: #30363d;
@@ -24,13 +35,26 @@
     background: var(--bg); color: var(--text); line-height: 1.6;
   }
   .container { max-width: 1100px; margin: 0 auto; padding: 24px; }
-  h1 { font-size: 28px; margin-bottom: 8px; }
+  .header {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 16px; margin-bottom: 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 16px; }
+  .nav-links { display: flex; gap: 12px; flex-wrap: wrap; }
+  .nav-link {
+    display: inline-block; padding: 6px 12px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--accent); text-decoration: none; font-size: 13px; font-weight: 500;
+  }
+  .nav-link:hover { border-color: var(--accent); background: #1c2533; }
+  h1 { font-size: 28px; margin-bottom: 4px; }
   h1 span { color: var(--accent); }
-  .subtitle { color: var(--text-muted); margin-bottom: 32px; font-size: 16px; }
+  .subtitle { color: var(--text-muted); margin-bottom: 0; font-size: 15px; }
   .note {
     background: #1a2332; border: 1px solid #1f4070; border-radius: 6px;
     padding: 12px 16px; margin-bottom: 24px; font-size: 14px; color: #79c0ff;
   }
+  .note a { color: #a5d6ff; }
   .tabs {
     display: flex; gap: 4px; border-bottom: 1px solid var(--border);
     margin-bottom: 0; overflow-x: auto;
@@ -41,6 +65,7 @@
     white-space: nowrap; font-family: inherit;
   }
   .tab:hover { color: var(--text); }
+  .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px 4px 0 0; }
   .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
   .panel { display: none; }
   .panel.active { display: block; }
@@ -50,9 +75,9 @@
   }
   .example-header {
     padding: 12px 16px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; gap: 8px;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
   }
-  .example-header h3 { font-size: 15px; flex: 1; }
+  .example-header h3 { font-size: 15px; flex: 1; min-width: 180px; }
   .badge {
     font-size: 11px; padding: 2px 8px; border-radius: 10px;
     font-weight: 600;
@@ -61,6 +86,10 @@
   .badge-ref { background: #2a1f0a; color: var(--yellow); }
   .example-body { padding: 16px; }
   .description { color: var(--text-muted); font-size: 14px; margin-bottom: 12px; }
+  .description code {
+    background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
+    color: var(--text); font-size: 12.5px;
+  }
   pre {
     background: var(--code-bg); border: 1px solid var(--border);
     border-radius: 6px; padding: 16px; overflow-x: auto;
@@ -77,6 +106,7 @@
     color: var(--text-muted); font-size: 12px; margin: 12px 0 4px;
     text-transform: uppercase; letter-spacing: 0.5px;
   }
+  .table-wrap { overflow-x: auto; }
   .result-table {
     width: 100%; border-collapse: collapse; font-size: 13px;
     font-family: 'SFMono-Regular', Consolas, monospace;
@@ -104,37 +134,46 @@
     color: var(--text-muted); font-size: 13px; text-align: center;
   }
   footer a { color: var(--accent); text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
 <div class="container">
 
-<div style="display: flex; align-items: center; gap: 16px; margin-bottom: 8px;">
-  <img src="https://raw.githubusercontent.com/tomtom215/duckdb-behavioral/main/assets/logo-64.svg" alt="" width="48" height="48">
-  <div>
-    <h1><span>behavioral</span> DuckDB Extension</h1>
-    <p class="subtitle" style="margin-bottom: 0;">Behavioral analytics functions for DuckDB, inspired by ClickHouse</p>
+<div class="header">
+  <div class="brand">
+    <img src="https://raw.githubusercontent.com/tomtom215/duckdb-behavioral/main/assets/logo-64.svg" alt="" width="48" height="48">
+    <div>
+      <h1><span>behavioral</span> DuckDB Extension</h1>
+      <p class="subtitle">ClickHouse-compatible behavioral analytics for DuckDB &middot; v0.12.0</p>
+    </div>
   </div>
+  <nav class="nav-links" aria-label="Documentation links">
+    <a class="nav-link" href="./index.html">Full Documentation &rarr;</a>
+    <a class="nav-link" href="./quick-reference.html">Quick Reference</a>
+    <a class="nav-link" href="https://github.com/tomtom215/duckdb-behavioral">GitHub</a>
+  </nav>
 </div>
 
 <div class="note">
-  This extension provides 8 aggregate functions for user behavior analysis:
-  sessionization, retention cohorts, conversion funnels, sequence pattern matching, and more.
-  Six follow ClickHouse's semantics for easy migration; the differences are listed in the docs.
+  Provides <strong>8 aggregate functions + <code>behavioral_version()</code></strong> across 7 native timestamp types
+  (<code>DATE</code> through <code>TIMESTAMPTZ_NS</code> on DuckDB 2.0+): sessionization, retention cohorts, conversion
+  funnels, step-timestamp extraction, sequence pattern matching, and next-node flow mining. Six follow ClickHouse's
+  semantics (with five documented differences in the <a href="./internals/clickhouse-compatibility.html">compatibility matrix</a>).
 </div>
 
-<div class="tabs" id="tabs">
-  <button class="tab active" data-panel="sessions">Sessions</button>
-  <button class="tab" data-panel="retention">Retention</button>
-  <button class="tab" data-panel="funnel">Funnels</button>
-  <button class="tab" data-panel="sequence">Sequences</button>
-  <button class="tab" data-panel="events">Event Mining</button>
-  <button class="tab" data-panel="git">Git Mining</button>
-  <button class="tab" data-panel="install">Install</button>
+<div class="tabs" id="tabs" role="tablist" aria-label="Example categories">
+  <button class="tab active" role="tab" aria-selected="true" aria-controls="sessions" data-panel="sessions">Sessions</button>
+  <button class="tab" role="tab" aria-selected="false" aria-controls="retention" data-panel="retention">Retention</button>
+  <button class="tab" role="tab" aria-selected="false" aria-controls="funnel" data-panel="funnel">Funnels</button>
+  <button class="tab" role="tab" aria-selected="false" aria-controls="sequence" data-panel="sequence">Sequences</button>
+  <button class="tab" role="tab" aria-selected="false" aria-controls="events" data-panel="events">Event Mining</button>
+  <button class="tab" role="tab" aria-selected="false" aria-controls="git" data-panel="git">Git Mining</button>
+  <button class="tab" role="tab" aria-selected="false" aria-controls="install" data-panel="install">Install</button>
 </div>
 
 <!-- Sessions -->
-<div class="panel active" id="sessions">
+<div class="panel active" id="sessions" role="tabpanel">
 <div class="example">
   <div class="example-header">
     <h3>User Work Session Detection</h3>
@@ -142,14 +181,15 @@
     <span class="badge badge-ref">Eyolfson et al., MSR 2011</span>
   </div>
   <div class="example-body">
-    <p class="description">Assign session IDs to events based on inactivity gaps. Events within the timeout window belong to the same session.</p>
+    <p class="description">Assign 1-based session IDs to events based on inactivity gaps. Events within the timeout window belong to the same session.</p>
 <pre class="sql"><span class="kw">SELECT</span> author, commit_time,
     <span class="fn">sessionize</span>(commit_time, <span class="kw">INTERVAL</span> <span class="str">'4 hours'</span>)
         <span class="kw">OVER</span> (<span class="kw">PARTITION BY</span> author <span class="kw">ORDER BY</span> commit_time)
         <span class="kw">AS</span> work_session
 <span class="kw">FROM</span> git_commits
 <span class="kw">ORDER BY</span> author, commit_time;</pre>
-    <p class="result-label">Result</p>
+    <p class="result-label">Result (verified against <code>test/sql/git_mining.test</code>)</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>author</th><th>commit_time</th><th>work_session</th></tr>
       <tr><td>alice</td><td>2024-03-15 09:00</td><td class="val-num">1</td></tr>
@@ -159,12 +199,13 @@
       <tr><td>bob</td><td>2024-03-15 14:00</td><td class="val-num">1</td></tr>
       <tr><td>bob</td><td>2024-03-16 10:00</td><td class="val-num">2</td></tr>
     </table>
+    </div>
   </div>
 </div>
 </div>
 
 <!-- Retention -->
-<div class="panel" id="retention">
+<div class="panel" id="retention" role="tabpanel">
 <div class="example">
   <div class="example-header">
     <h3>Contributor Retention Cohort Analysis</h3>
@@ -172,7 +213,7 @@
     <span class="badge badge-ref">Casalnuovo et al., ESEC/FSE 2015</span>
   </div>
   <div class="example-body">
-    <p class="description">Track whether users remain active in subsequent periods. Each boolean in the result indicates retention for that period.</p>
+    <p class="description">Track whether users remain active in subsequent periods in O(1) memory per group. Each boolean indicates whether both the anchor period and that period matched.</p>
 <pre class="sql"><span class="kw">SELECT</span> author,
     <span class="fn">retention</span>(
         active_month = first_month,
@@ -183,23 +224,25 @@
 <span class="kw">FROM</span> developer_activity
 <span class="kw">GROUP BY</span> author;</pre>
     <p class="result-label">Result</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>author</th><th>retained</th></tr>
       <tr><td>alice</td><td>[<span class="val-true">true</span>, <span class="val-true">true</span>, <span class="val-true">true</span>, <span class="val-false">false</span>]</td></tr>
       <tr><td>bob</td><td>[<span class="val-true">true</span>, <span class="val-true">true</span>, <span class="val-false">false</span>, <span class="val-false">false</span>]</td></tr>
       <tr><td>carol</td><td>[<span class="val-true">true</span>, <span class="val-true">true</span>, <span class="val-true">true</span>, <span class="val-false">false</span>]</td></tr>
     </table>
+    </div>
   </div>
 </div>
 </div>
 
 <!-- Funnel -->
-<div class="panel" id="funnel">
+<div class="panel" id="funnel" role="tabpanel">
 <div class="example">
   <div class="example-header">
     <h3>PR Lifecycle Funnel</h3>
     <span class="badge badge-fn">window_funnel</span>
-    <span class="badge badge-ref">Gousios et al., ICSE 2014</span>
+    <span class="badge badge-ref">Casalnuovo et al., ESEC/FSE 2015</span>
   </div>
   <div class="example-body">
     <p class="description">Model a conversion funnel: how far does each user progress through ordered steps within a time window? Returns the furthest step reached.</p>
@@ -215,19 +258,52 @@
 <span class="kw">FROM</span> pr_events
 <span class="kw">GROUP BY</span> author;</pre>
     <p class="result-label">Result</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>author</th><th>pr_funnel_step</th></tr>
       <tr><td>alice</td><td class="val-num">2</td></tr>
       <tr><td>bob</td><td class="val-num">2</td></tr>
       <tr><td>carol</td><td class="val-num">1</td></tr>
     </table>
+    </div>
     <p class="description" style="margin-top:12px">Supports 6 combinable modes: <code>strict_deduplication</code>, <code>strict_order</code>, <code>strict_increase</code>, <code>strict_once</code>, <code>allow_reentry</code>, <code>timestamp_dedup</code>.</p>
+  </div>
+</div>
+
+<div class="example">
+  <div class="example-header">
+    <h3>PR Funnel Step Timestamps</h3>
+    <span class="badge badge-fn">window_funnel_events</span>
+    <span class="badge badge-ref">Gousios et al., ICSE 2014</span>
+  </div>
+  <div class="example-body">
+    <p class="description">Returns the exact timestamps of the best funnel chain (list length always equals <code>window_funnel</code>), preserving the input timestamp precision (<code>TIMESTAMP[]</code>, <code>TIMESTAMPTZ[]</code>, <code>TIMESTAMP_NS[]</code>, or <code>TIMESTAMPTZ_NS[]</code>).</p>
+<pre class="sql"><span class="kw">SELECT</span> author,
+    <span class="fn">window_funnel_events</span>(
+        <span class="kw">INTERVAL</span> <span class="str">'24 hours'</span>,
+        event_time,
+        event_type = <span class="str">'pr_opened'</span>,
+        event_type = <span class="str">'first_review'</span>,
+        event_type = <span class="str">'approved'</span>,
+        event_type = <span class="str">'merged'</span>
+    ) <span class="kw">AS</span> step_timestamps
+<span class="kw">FROM</span> pr_events
+<span class="kw">GROUP BY</span> author;</pre>
+    <p class="result-label">Result</p>
+    <div class="table-wrap">
+    <table class="result-table">
+      <tr><th>author</th><th>step_timestamps</th></tr>
+      <tr><td>alice</td><td>[03-15 10:00, 03-15 11:30]</td></tr>
+      <tr><td>bob</td><td>[03-15 11:00, 03-15 14:30]</td></tr>
+      <tr><td>carol</td><td>[03-17 08:00]</td></tr>
+    </table>
+    </div>
   </div>
 </div>
 </div>
 
 <!-- Sequence -->
-<div class="panel" id="sequence">
+<div class="panel" id="sequence" role="tabpanel">
 <div class="example">
   <div class="example-header">
     <h3>Bug-Introducing Commit Pattern Detection</h3>
@@ -240,17 +316,19 @@
     <span class="fn">sequence_match</span>(
         <span class="str">'(?1)(?t&lt;=604800)(?2)'</span>,
         commit_time,
-        lines_changed > <span class="num">500</span>,
+        lines_changed &gt; <span class="num">500</span>,
         is_bug_fix
     ) <span class="kw">AS</span> has_bug_pattern
 <span class="kw">FROM</span> git_commits
 <span class="kw">GROUP BY</span> author;</pre>
     <p class="result-label">Result</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>author</th><th>has_bug_pattern</th></tr>
       <tr><td>alice</td><td class="val-true">true</td></tr>
       <tr><td>bob</td><td class="val-true">true</td></tr>
     </table>
+    </div>
   </div>
 </div>
 
@@ -273,17 +351,19 @@
 <span class="kw">FROM</span> ci_events
 <span class="kw">GROUP BY</span> author;</pre>
     <p class="result-label">Result</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>author</th><th>fail_fix_cycles</th></tr>
       <tr><td>alice</td><td class="val-num">0</td></tr>
       <tr><td>bob</td><td class="val-num">2</td></tr>
     </table>
+    </div>
   </div>
 </div>
 </div>
 
 <!-- Events -->
-<div class="panel" id="events">
+<div class="panel" id="events" role="tabpanel">
 <div class="example">
   <div class="example-header">
     <h3>PR Review-to-Merge Timeline</h3>
@@ -291,7 +371,7 @@
     <span class="badge badge-ref">Gousios et al., ICSE 2014</span>
   </div>
   <div class="example-body">
-    <p class="description">Extract timestamps of each matched step in a sequence pattern. Returns a list of timestamps for the condition steps.</p>
+    <p class="description">Extract timestamps of each matched condition step (or the longest partial chain if incomplete, matching ClickHouse <code>sequenceMatchEvents</code>).</p>
 <pre class="sql"><span class="kw">SELECT</span> pr_id,
     <span class="fn">sequence_match_events</span>(
         <span class="str">'(?1)(?2)(?3)(?4)'</span>,
@@ -304,12 +384,14 @@
 <span class="kw">FROM</span> pr_events
 <span class="kw">GROUP BY</span> pr_id;</pre>
     <p class="result-label">Result</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>pr_id</th><th>lifecycle_timestamps</th></tr>
       <tr><td>1001</td><td>[03-15 10:00, 03-15 14:30, 03-16 09:00, 03-16 10:00]</td></tr>
       <tr><td>1002</td><td>[03-15 11:00, 03-15 11:30, 03-15 12:00, 03-15 12:15]</td></tr>
       <tr><td>1003</td><td>[03-17 08:00]</td></tr>
     </table>
+    </div>
   </div>
 </div>
 
@@ -320,7 +402,7 @@
     <span class="badge badge-ref">Gall et al., ICSM 1998</span>
   </div>
   <div class="example-body">
-    <p class="description">Find what event value follows a pattern match. Discover which file developers modify after touching src/parser.rs.</p>
+    <p class="description">Find what event value follows (or precedes) a pattern match in O(N) time. Discover which file developers modify after touching <code>src/parser.rs</code>.</p>
 <pre class="sql"><span class="kw">SELECT</span> author,
     <span class="fn">sequence_next_node</span>(
         <span class="str">'forward'</span>, <span class="str">'first_match'</span>,
@@ -331,45 +413,51 @@
 <span class="kw">FROM</span> file_changes
 <span class="kw">GROUP BY</span> author;</pre>
     <p class="result-label">Result</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>author</th><th>next_file</th></tr>
       <tr><td>alice</td><td>src/executor.rs</td></tr>
       <tr><td>bob</td><td>src/ast.rs</td></tr>
       <tr><td>carol</td><td class="val-null">NULL</td></tr>
     </table>
+    </div>
   </div>
 </div>
 </div>
 
 <!-- Git Mining -->
-<div class="panel" id="git">
+<div class="panel" id="git" role="tabpanel">
 <div class="example">
   <div class="example-body">
-    <p class="description">All 7 examples above are grounded in published software engineering research. The extension turns DuckDB into a behavioral analytics engine for git repository mining, product analytics, and user behavior analysis.</p>
+    <p class="description">All 8 examples above are grounded in published software engineering research and verified against DuckDB. The extension turns DuckDB into a behavioral analytics engine for git repository mining, product analytics, and user behavior analysis.</p>
     <p class="result-label">Academic References</p>
+    <div class="table-wrap">
     <table class="result-table">
       <tr><th>Function</th><th>Use Case</th><th>Reference</th></tr>
       <tr><td><code>sessionize</code></td><td>Work session detection</td><td>Eyolfson, Tan, Lam. MSR 2011</td></tr>
       <tr><td><code>retention</code></td><td>Contributor cohorts</td><td>Casalnuovo et al. ESEC/FSE 2015</td></tr>
       <tr><td><code>window_funnel</code></td><td>Onboarding funnels</td><td>Casalnuovo et al. ESEC/FSE 2015</td></tr>
+      <tr><td><code>window_funnel_events</code></td><td>Funnel step-latency mining</td><td>Gousios et al. ICSE 2014</td></tr>
       <tr><td><code>sequence_match</code></td><td>Bug pattern detection</td><td>Eyolfson et al. MSR 2011</td></tr>
       <tr><td><code>sequence_count</code></td><td>CI/CD failure cycles</td><td>Vasilescu et al. ICSME 2014</td></tr>
       <tr><td><code>sequence_match_events</code></td><td>PR lifecycle mining</td><td>Gousios et al. ICSE 2014</td></tr>
       <tr><td><code>sequence_next_node</code></td><td>File co-change patterns</td><td>Gall, Hajek, Jazayeri. ICSM 1998</td></tr>
     </table>
+    </div>
   </div>
 </div>
 </div>
 
 <!-- Install -->
-<div class="panel" id="install">
+<div class="panel" id="install" role="tabpanel">
 <div class="install">
   <h3>Quick Start (Community Extension)</h3>
-<pre class="sql"><span class="cm">-- Install from DuckDB Community Extensions</span>
+<pre class="sql"><span class="cm">-- Install from DuckDB Community Extensions (DuckDB 1.4.4+)</span>
 <span class="kw">INSTALL</span> behavioral <span class="kw">FROM</span> community;
 <span class="kw">LOAD</span> behavioral;
 
-<span class="cm">-- Try it out</span>
+<span class="cm">-- Verify loaded version and try it out</span>
+<span class="kw">SELECT</span> <span class="fn">behavioral_version</span>();
 <span class="kw">SELECT</span> <span class="fn">sessionize</span>(ts, <span class="kw">INTERVAL</span> <span class="str">'30 minutes'</span>)
     <span class="kw">OVER</span> (<span class="kw">ORDER BY</span> ts)
 <span class="kw">FROM</span> events;</pre>
@@ -387,34 +475,43 @@ duckdb -unsigned
 </div>
 
 <div class="install" style="margin-top:16px">
-  <h3>All Functions</h3>
+  <h3>All 9 Functions</h3>
+  <div class="table-wrap">
   <table class="result-table">
     <tr><th>Function</th><th>Returns</th><th>Description</th></tr>
-    <tr><td><code>sessionize(ts, interval)</code></td><td>BIGINT</td><td>Window function: session IDs</td></tr>
-    <tr><td><code>retention(bool, ...)</code></td><td>BOOLEAN[]</td><td>Cohort retention analysis</td></tr>
-    <tr><td><code>window_funnel(interval, ts, bool, ...)</code></td><td>INTEGER</td><td>Conversion funnel tracking</td></tr>
-    <tr><td><code>window_funnel_events(interval, ts, bool, ...)</code></td><td>TIMESTAMP[]</td><td>Timestamps of the best funnel chain</td></tr>
-    <tr><td><code>sequence_match(pattern, ts, bool, ...)</code></td><td>BOOLEAN</td><td>Pattern matching over events</td></tr>
-    <tr><td><code>sequence_count(pattern, ts, bool, ...)</code></td><td>BIGINT</td><td>Count pattern matches</td></tr>
-    <tr><td><code>sequence_match_events(pattern, ts, bool, ...)</code></td><td>TIMESTAMP[]</td><td>Matched step timestamps</td></tr>
-    <tr><td><code>sequence_next_node(dir, base, ts, val, bool, ...)</code></td><td>VARCHAR</td><td>Next value after pattern match</td></tr>
+    <tr><td><code>sessionize(ts, interval)</code></td><td>BIGINT</td><td>Window aggregate: 1-based session IDs</td></tr>
+    <tr><td><code>retention(bool, ...)</code></td><td>BOOLEAN[]</td><td>Cohort retention analysis (2&ndash;32 conditions)</td></tr>
+    <tr><td><code>window_funnel(interval, [mode,] ts, bool, ...)</code></td><td>INTEGER</td><td>Conversion funnel tracking (1&ndash;32 conditions, 6 modes)</td></tr>
+    <tr><td><code>window_funnel_events(interval, [mode,] ts, bool, ...)</code></td><td>TIMESTAMP[]*</td><td>Timestamps of the best funnel chain</td></tr>
+    <tr><td><code>sequence_match(pattern, ts, bool, ...)</code></td><td>BOOLEAN</td><td>Regex-like pattern matching over events (2&ndash;32 conditions)</td></tr>
+    <tr><td><code>sequence_count(pattern, ts, bool, ...)</code></td><td>BIGINT</td><td>Count non-overlapping pattern matches</td></tr>
+    <tr><td><code>sequence_match_events(pattern, ts, bool, ...)</code></td><td>TIMESTAMP[]*</td><td>Matched step timestamps (or longest partial chain)</td></tr>
+    <tr><td><code>sequence_next_node(dir, base, ts, val, bool, ...)</code></td><td>VARCHAR</td><td>Next or previous value after pattern match</td></tr>
+    <tr><td><code>behavioral_version()</code></td><td>VARCHAR</td><td>Version of the loaded extension (e.g. <code>'0.12.0'</code>)</td></tr>
   </table>
+  </div>
+  <p class="description" style="margin-top:10px;margin-bottom:0">* <code>*_events</code> returns the matching list element type for <code>TIMESTAMP[]</code>, <code>TIMESTAMPTZ[]</code>, <code>TIMESTAMP_NS[]</code>, and (DuckDB 2.0+) <code>TIMESTAMPTZ_NS[]</code>; <code>DATE</code>, <code>TIMESTAMP_S</code>, and <code>TIMESTAMP_MS</code> return <code>TIMESTAMP[]</code>.</p>
 </div>
 </div>
 
 </div>
 
 <footer>
+  <a href="./index.html">Documentation</a> &middot;
   <a href="https://github.com/tomtom215/duckdb-behavioral">github.com/tomtom215/duckdb-behavioral</a>
-  &mdash; behavioral analytics for DuckDB, inspired by ClickHouse
+  &mdash; ClickHouse-compatible behavioral analytics for DuckDB
 </footer>
 
 <script>
 document.getElementById('tabs').addEventListener('click', e => {
   if (!e.target.classList.contains('tab')) return;
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(t => {
+    t.classList.remove('active');
+    t.setAttribute('aria-selected', 'false');
+  });
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   e.target.classList.add('active');
+  e.target.setAttribute('aria-selected', 'true');
   document.getElementById(e.target.dataset.panel).classList.add('active');
 });
 </script>

@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 200" width="512" height="200">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 200" width="512" height="200" role="img" aria-labelledby="banner-dark-title">
+  <title id="banner-dark-title">duckdb-behavioral — Behavioral Analytics for DuckDB</title>
   <defs>
     <linearGradient id="signal-grad-dark" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#FFD54F"/>
@@ -27,8 +28,8 @@
     <!-- Lower bill -->
     <path d="M 118 56 L 136 56 C 138 60, 137 63, 134 64
              L 118 60 Z" fill="#FF9800"/>
-    <!-- Eye -->
-    <circle cx="107" cy="46" r="6" fill="#1a1a2e"/>
+    <!-- Eye (high-contrast sclera + dark pupil + catchlight) -->
+    <circle cx="107" cy="46" r="6" fill="#F8FAFC"/>
     <circle cx="109" cy="44" r="3.5" fill="#1a1a1a"/>
     <circle cx="110.5" cy="43" r="1.2" fill="white"/>
   </g>
@@ -71,5 +72,5 @@
 
   <!-- Title -->
   <text x="256" y="168" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="28" font-weight="700" fill="#E0E0E0" text-anchor="middle" letter-spacing="3">BEHAVIORAL</text>
-  <text x="256" y="190" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#888899" text-anchor="middle" letter-spacing="5">FOR DUCKDB</text>
+  <text x="256" y="190" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#A8B0C8" text-anchor="middle" letter-spacing="5">FOR DUCKDB</text>
 </svg>

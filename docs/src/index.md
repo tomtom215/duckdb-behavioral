@@ -1,30 +1,34 @@
 <p align="center">
-  <img class="logo-light" src="images/banner.svg" alt="duckdb-behavioral" width="560">
-  <img class="logo-dark" src="images/banner-dark.svg" alt="duckdb-behavioral" width="560">
+  <img class="logo-light" src="images/banner.svg" alt="duckdb-behavioral — Behavioral Analytics for DuckDB" width="560">
+  <img class="logo-dark" src="images/banner-dark.svg" alt="duckdb-behavioral — Behavioral Analytics for DuckDB" width="560">
 </p>
 
 <div class="badges">
 <a href="https://github.com/tomtom215/duckdb-behavioral/actions/workflows/ci.yml"><img src="https://github.com/tomtom215/duckdb-behavioral/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-<a href="https://github.com/tomtom215/duckdb-behavioral/actions/workflows/e2e.yml"><img src="https://github.com/tomtom215/duckdb-behavioral/actions/workflows/e2e.yml/badge.svg" alt="E2E Tests"></a>
+<a href="https://github.com/tomtom215/duckdb-behavioral/releases/latest"><img src="https://img.shields.io/github/v/release/tomtom215/duckdb-behavioral?label=release&color=blue" alt="Latest Release"></a>
+<a href="https://duckdb.org/community_extensions/extensions/behavioral.html"><img src="https://img.shields.io/badge/DuckDB-Community%20Extension-FFF000?logo=duckdb&logoColor=000" alt="DuckDB Community Extension"></a>
 <a href="https://github.com/tomtom215/duckdb-behavioral/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
 <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/MSRV-1.88-blue.svg" alt="MSRV: 1.88"></a>
 </div>
 
 # duckdb-behavioral
 
-**Behavioral analytics for DuckDB -- session analysis, conversion funnels,
-retention cohorts, and event sequence pattern matching, all inside your SQL
-queries.**
+**ClickHouse-compatible behavioral analytics for DuckDB — sessionization,
+conversion funnels, retention cohorts, event sequence pattern matching, and
+user-journey flow analysis in pure SQL over tables, Parquet, and JSON.**
 
-`duckdb-behavioral` is a loadable DuckDB extension written in Rust that brings
-[ClickHouse-style behavioral analytics functions](https://clickhouse.com/docs/en/sql-reference/aggregate-functions/parametric-functions)
-to DuckDB. It ships eight battle-tested functions that cover the core patterns
-of user behavior analysis — all six ClickHouse behavioral functions with
-source-verified semantics, plus two extensions — and benchmark-validated
-performance at billion-row scale.
+`duckdb-behavioral` is a native loadable DuckDB extension written in Rust that
+brings [ClickHouse-style behavioral analytics functions](https://clickhouse.com/docs/en/sql-reference/aggregate-functions/parametric-functions)
+to DuckDB `1.3.2` through `2.0.1 LTS`. It ships **eight aggregate functions
+plus the `behavioral_version()` diagnostic scalar** — all six ClickHouse
+behavioral functions differentially tested against ClickHouse `26.10` (with
+five documented deliberate differences) plus `sessionize` and
+`window_funnel_events` — backed by an inline-arena Rust core benchmarked up to
+100 million real ClickBench rows in SQL and 1 billion events in Criterion.rs.
 
-No external services, no data pipelines, no additional infrastructure. Load the
-extension, write SQL, get answers.
+No external cluster, no ETL pipeline, no extra services. Install from DuckDB
+Community Extensions, query Parquet or local tables directly, and get answers
+in milliseconds.
 
 ---
 
@@ -33,22 +37,22 @@ extension, write SQL, get answers.
 ### Session Analysis
 
 Break a continuous stream of events into logical sessions based on inactivity
-gaps. Identify how many sessions a user has per day, how long each session lasts,
-and where sessions begin and end.
+gaps. Measure session count per user, session duration, bounce rate, and
+session-level attribution.
 
 ```sql
 SELECT user_id, event_time,
   sessionize(event_time, INTERVAL '30 minutes') OVER (
     PARTITION BY user_id ORDER BY event_time
-  ) as session_id
+  ) AS session_id
 FROM events;
 ```
 
 ### Conversion Funnels
 
 Track how far users progress through a multi-step conversion funnel (page view,
-add to cart, checkout, purchase) within a time window. Identify exactly where
-users drop off.
+add to cart, checkout, purchase) within a time window — or extract the exact
+step timestamps with `window_funnel_events` to measure step-to-step latency.
 
 ```sql
 SELECT user_id,
@@ -57,51 +61,52 @@ SELECT user_id,
     event_type = 'add_to_cart',
     event_type = 'checkout',
     event_type = 'purchase'
-  ) as furthest_step
+  ) AS furthest_step
 FROM events
 GROUP BY user_id;
 ```
 
 ### Retention Cohorts
 
-Measure whether users who appeared in a cohort (e.g., signed up in January)
-returned in subsequent periods. Build the classic retention triangle directly in
-SQL.
+Measure whether users active in an anchor cohort period returned in subsequent
+periods. Build cohort retention triangles directly in SQL with O(1) memory per
+group.
 
 ```sql
-SELECT cohort_month,
+-- activity_month and cohort_month are month-truncated DATE values (e.g. DATE_TRUNC('month', ...))
+SELECT user_id, cohort_month,
   retention(
-    activity_date = cohort_month,
-    activity_date = cohort_month + INTERVAL '1 month',
-    activity_date = cohort_month + INTERVAL '2 months',
-    activity_date = cohort_month + INTERVAL '3 months'
-  ) as retained
+    activity_month = cohort_month,
+    activity_month = cohort_month + INTERVAL '1 month',
+    activity_month = cohort_month + INTERVAL '2 months',
+    activity_month = cohort_month + INTERVAL '3 months'
+  ) AS retained
 FROM user_activity
 GROUP BY user_id, cohort_month;
 ```
 
 ### Event Sequence Pattern Matching
 
-Detect complex behavioral patterns using a mini-regex over event conditions.
-Find users who viewed a product, then purchased within one hour -- with any
-number of intervening events.
+Detect complex behavioral patterns using a mini-regex over event conditions
+with arbitrary wildcards and time constraints. Find users who viewed a product
+and purchased within one hour — with any number of intervening events.
 
 ```sql
 SELECT user_id,
   sequence_match('(?1).*(?t<=3600)(?2)', event_time,
     event_type = 'view',
     event_type = 'purchase'
-  ) as converted_within_hour
+  ) AS converted_within_hour
 FROM events
 GROUP BY user_id;
 ```
 
 ### User Journey / Flow Analysis
 
-Discover what users do *after* a specific behavioral sequence. What page do
-users visit after navigating from Home to Product? The inner query computes one
-next page per user; the outer query counts users per page (without the inner
-`GROUP BY user_id`, all users' events would form one sequence).
+Discover what users do *after* (or *before*) a specific behavioral sequence.
+The inner query computes one next page per user; the outer query counts users
+per destination (without the inner `GROUP BY user_id`, all users' events would
+form one sequence).
 
 ```sql
 SELECT next_page, COUNT(*) AS user_count
@@ -120,18 +125,20 @@ ORDER BY user_count DESC;
 
 ## Quick Installation
 
-### Community Extension
+### Community Extension (Recommended)
 
-The extension is listed in the
-[DuckDB Community Extensions](https://github.com/duckdb/community-extensions)
-repository:
+Available in the [DuckDB Community Extensions](https://github.com/duckdb/community-extensions)
+repository for DuckDB 1.4.4+ on Linux, macOS, and Windows x86_64:
 
 ```sql
 INSTALL behavioral FROM community;
 LOAD behavioral;
 ```
 
-No build tools, compilation, or `-unsigned` flag required.
+No build tools, compilation, or `-unsigned` flag required. Prebuilt,
+provenance-attested archives are also published on
+[GitHub Releases](https://github.com/tomtom215/duckdb-behavioral/releases)
+(Linux builds target glibc 2.34+).
 
 ### From Source
 
@@ -142,16 +149,18 @@ make configure release   # cargo build --release + metadata footer
 ```
 
 This produces `build/release/behavioral.duckdb_extension`. DuckDB only loads
-files ending in `.duckdb_extension`, so the raw `target/release/libbehavioral.so`
-(or `.dylib`) cannot be loaded directly. Locally built extensions are unsigned,
-so start DuckDB with `-unsigned`:
+files ending in `.duckdb_extension` that carry its metadata footer, so the raw
+`target/release/libbehavioral.so` (`.dylib` on macOS, `behavioral.dll` on
+Windows) cannot be loaded directly. Locally built extensions are unsigned, so
+start DuckDB with `-unsigned`:
 
 ```bash
 duckdb -unsigned -c "LOAD 'build/release/behavioral.duckdb_extension'; SELECT behavioral_version();"
 ```
 
-For detailed installation instructions, troubleshooting, and a complete
-worked example, see the [Getting Started](./getting-started.md) guide.
+For platform details, client library snippets (Python, Node.js, dbt),
+troubleshooting, and a complete worked example, see
+[Installation & Quick Start](./getting-started.md).
 
 ---
 
@@ -189,70 +198,88 @@ Eight aggregate functions plus one diagnostic scalar:
 
 | Function | Type | Returns | Description |
 |---|---|---|---|
-| [`sessionize`](./functions/sessionize.md) | Aggregate (used with `OVER (ORDER BY ...)`) | `BIGINT` | Assigns session IDs based on inactivity gaps |
+| [`sessionize`](./functions/sessionize.md) | Aggregate (used with `OVER (ORDER BY ...)`) | `BIGINT` | Assigns 1-based session IDs based on inactivity gaps |
 | [`retention`](./functions/retention.md) | Aggregate | `BOOLEAN[]` | Cohort retention analysis |
-| [`window_funnel`](./functions/window-funnel.md) | Aggregate | `INTEGER` | Conversion funnel step tracking |
-| [`window_funnel_events`](./functions/window-funnel-events.md) | Aggregate | `LIST(TIMESTAMP)` | Timestamps of the best funnel chain |
-| [`sequence_match`](./functions/sequence-match.md) | Aggregate | `BOOLEAN` | Pattern matching over event sequences |
+| [`window_funnel`](./functions/window-funnel.md) | Aggregate | `INTEGER` | Conversion funnel step tracking (6 combinable modes) |
+| [`window_funnel_events`](./functions/window-funnel-events.md) | Aggregate | `TIMESTAMP[]`\* | Timestamps of the best funnel chain |
+| [`sequence_match`](./functions/sequence-match.md) | Aggregate | `BOOLEAN` | Regex-like pattern matching over event sequences |
 | [`sequence_count`](./functions/sequence-count.md) | Aggregate | `BIGINT` | Count non-overlapping pattern matches |
-| [`sequence_match_events`](./functions/sequence-match-events.md) | Aggregate | `LIST(TIMESTAMP)` | Return matched condition timestamps |
-| [`sequence_next_node`](./functions/sequence-next-node.md) | Aggregate | `VARCHAR` | Next event value after pattern match |
-| `behavioral_version` | Scalar | `VARCHAR` | Version of the loaded extension |
+| [`sequence_match_events`](./functions/sequence-match-events.md) | Aggregate | `TIMESTAMP[]`\* | Return matched condition timestamps |
+| [`sequence_next_node`](./functions/sequence-next-node.md) | Aggregate | `VARCHAR` | Next or previous event value after a pattern match |
+| [`behavioral_version`](./functions/behavioral-version.md) | Scalar | `VARCHAR` | Version of the loaded extension (e.g. `'0.12.0'`) |
 
-Condition limits: `window_funnel` and `window_funnel_events` accept 1 to 32
+\* **`*_events` return types & supported timestamps:** Every timestamp-bearing
+function registers native overloads for `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`,
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (all DuckDB 1.3.2+ releases), and
+dynamically probed `TIMESTAMPTZ_NS` on DuckDB 2.0+. `window_funnel_events` and
+`sequence_match_events` preserve the exact list element type for `TIMESTAMP[]`,
+`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, and `TIMESTAMPTZ_NS[]` (`DATE`,
+`TIMESTAMP_S`, and `TIMESTAMP_MS` return `TIMESTAMP[]` to preserve the full
+±290,000-year microsecond range).
+
+**Condition limits:** `window_funnel` and `window_funnel_events` accept 1 to 32
 conditions; `retention`, `sequence_match`, `sequence_count`, and
 `sequence_match_events` accept 2 to 32; `sequence_next_node` accepts a base
 condition plus 1 to 32 event conditions (ClickHouse allows up to 64 for
-`sequenceNextNode`). See the [ClickHouse Compatibility](./internals/clickhouse-compatibility.md)
-page for the full parity matrix.
+`sequenceNextNode`). See [ClickHouse Compatibility](./internals/clickhouse-compatibility.md)
+for the full parity matrix.
 
 ---
 
-## Performance
+## Performance & Architecture
 
-The [Performance](./internals/performance.md) page has the measured numbers:
-Criterion.rs microbenchmarks of the Rust aggregate state (update, combine,
-finalize) with 95% confidence intervals, and end-to-end SQL timings from
-`scripts/bench-sql.sh` (10 million rows in 100,000 groups), each with the
-machine and the build. They are quoted there and in the README and nowhere
-else, so they cannot disagree.
+Measured numbers — Criterion.rs microbenchmarks (with 95% confidence intervals),
+end-to-end 10M-row SQL timings from `scripts/bench-sql.sh`, and real-data
+[ClickBench `hits`](./internals/hits-benchmark.md) comparisons against plain
+SQL and ClickHouse `26.12.1` — are published with full machine, build, and
+methodology notes on the [Performance](./internals/performance.md) and
+[ClickBench `hits` Benchmark](./internals/hits-benchmark.md) pages.
 
-Key design choices that enable this performance:
+Key systems-level design choices that drive throughput and low memory footprint:
 
-- **16-byte `Copy` events** with `u32` bitmask conditions -- four events per
-  cache line, zero heap allocation per event
-- **O(1) combine** for `sessionize` and `retention` via boundary tracking and
-  bitmask OR
-- **In-place combine** for event-collecting functions -- O(N) amortized instead
-  of O(N^2) from repeated allocation
-- **Sequence fast paths** -- common pattern shapes dispatch to bit-parallel
-  Shift-And or linear scans; every other pattern uses normalized gaps,
-  monotonic two-pointer gate cursors, and a greedy walk in O(s · n) worst-case
-  time, replacing a backtracking search that was quadratic per group
-- **Presorted detection** -- O(n) check skips O(n log n) sort when events
-  already arrive in timestamp order
+- **Inline aggregate states (`24–104 B` `FfiState<T>`)** — all five aggregate
+  states fit directly inside DuckDB's aggregate state arena with no outer
+  `Box<T>` pointer chase, and event-collecting functions keep 1–2 event groups
+  entirely off the Rust heap via `SmallVec<[T; 2]>`.
+- **Cache-dense event layouts** — 16-byte `Copy` `Event` (`i64` timestamp +
+  `u32` bitmask, four per cache line) for funnels and sequences; 24-byte `Copy`
+  `StoredEvent` packing UTF-8 values `<= 10 B` directly inline for
+  `sequence_next_node`.
+- **O(1) combine & bitmask short-circuits** — `sessionize` (56 B inline) and
+  `retention` (24 B inline) combine in O(1); `window_funnel`, `sequence_*`, and
+  `sequence_next_node` track `seen_conditions` / `has_anchor` in existing
+  struct padding to reject impossible groups in O(1) without sorting.
+- **Lock-free pattern interning & O(s · n) sequence matcher** — short SQL
+  patterns (`<= 128 B`) resolve to a 2-byte `pattern_slot: u16` with zero
+  cross-core atomic RMWs; common shapes dispatch to bit-parallel Shift-And or
+  linear scans; general patterns run in worst-case O(s · n) time via gap
+  normalization and monotonic two-pointer gate cursors (no iteration cap).
+- **O(n) `sequence_next_node` selection & presorted skip** — `sequence_next_node`
+  finds its anchor and top-K chain in O(n) without sorting the full group;
+  event-collecting functions verify `(timestamp, conditions)` order in O(n) and
+  skip `pdqsort` whenever input is already ordered.
 
-Full methodology, per-element cost analysis, and optimization history are
-documented in the [Performance](./internals/performance.md) section.
+For trade-offs, operational caveats (such as DuckDB's `GROUP BY ... LIMIT`
+early-stop behavior and running window frames), see the
+[FAQ](./faq.md#scaling-and-memory).
 
 ---
 
 ## Engineering Highlights
 
-This project demonstrates depth across systems programming, database internals,
-algorithm design, performance engineering, and software quality practices.
-For a comprehensive technical overview, see the
-[Engineering Overview](./engineering.md).
+This project demonstrates systems programming, database internals, algorithm
+design, empirical performance engineering, and release hardening. See the
+[Engineering Overview](./engineering.md) for the full technical deep dive.
 
 | Area | Highlights |
 |---|---|
-| **Language & Safety** | Pure Rust core with `unsafe` confined to the FFI bridge (`src/ffi/`, 10 files). Aggregate callbacks wrapped by quack-rs `aggregate_*_callback!` macros, which turn a panic into a SQL error. Zero clippy warnings under pedantic, nursery, and cargo lint groups. |
-| **Testing Rigor** | 610 unit tests, 44 in-process integration tests that `LOAD` the built extension, 102 sqllogictest directives (68 `query` + 34 `statement`) across 8 SQL test files run against the DuckDB CLI, 45 property-based tests (proptest), Miri + ASan/LSan + PR fuzz smoke (4 targets), 93.9% mutation detection rate (cargo-mutants, 0.10.0 audit). |
-| **Performance** | Optimization sessions recorded in [PERF.md](https://github.com/tomtom215/duckdb-behavioral/blob/main/PERF.md) with before/after Criterion.rs measurements and 95% confidence intervals, including a 1-billion-event `sessionize_update` benchmark and six documented negative results. |
-| **Algorithm Design** | Custom pattern engine with recursive descent parser, fast-path classification, gap normalization, and an O(s · n) feasibility-then-greedy matcher differentially tested against a backtracking reference. Bitmask-based retention with O(1) combine. |
-| **Database Internals** | DuckDB C API integration via [quack-rs](https://crates.io/crates/quack-rs) SDK with safe builders, inline arena state management (`FfiState<T>`, 24–104 B), and vector I/O. Variadic signatures registered as function sets (31 overloads for `retention`, 186/217 each for `sequence_match`/`sequence_count`/`sequence_match_events`, 384/448 each for `window_funnel`/`window_funnel_events`, 192/224 for `sequence_next_node`, 6/7 for `sessionize` — 1,556 on DuckDB 1.x / 1,810 on DuckDB 2.0+, natively accepting `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and dynamically probed `TIMESTAMPTZ_NS` on DuckDB 2.0+). Stable C API (v1.2.0): one binary loads into DuckDB 1.3.2 through 2.0.1 LTS. Correct combine semantics for segment tree windowing. |
-| **CI/CD** | 14 CI jobs (incl. Linux/macOS/Windows tests, Miri, ASan/LSan, PR fuzz smoke, cross-compile checks for Windows, macOS x86_64, Linux ARM64 and DuckDB-WASM), 4-platform release builds that must come from a CI-green commit of `main`, SemVer validation, artifact attestation, MSRV verification. |
-| **Feature Completeness** | All six ClickHouse behavioral functions (source-verified semantics) plus `sessionize` and `window_funnel_events`: 6 combinable funnel modes, 32-condition support, time-constrained pattern syntax. |
+| **Language & Safety** | Pure Rust core with `unsafe` confined to the FFI boundary (`src/ffi/`, 10 files). Aggregate callbacks wrapped by `quack-rs` `aggregate_*_callback!` macros that convert panics to SQL errors; overflow checks enabled even in release builds (`overflow-checks = true`). Zero warnings under `clippy::pedantic`, `nursery`, and `cargo`. |
+| **Testing Rigor** | 610 unit tests (including 45 property tests via `proptest`), 44 in-process integration tests that `LOAD` the built extension, 1 doc-test, 102 directives (68 result-checked queries + 34 statements) across 8 sqllogictest files, Miri + ASan/LSan + 4-target PR fuzz smoke, differential testing against ClickHouse `26.10`, and 93.9% mutation detection rate (`cargo-mutants`, v0.10.0 audit). |
+| **Performance** | 26 documented optimization sessions in [PERF.md](https://github.com/tomtom215/duckdb-behavioral/blob/main/PERF.md) with Criterion.rs 95% confidence intervals, interleaved SQL A/B benchmarks up to 100M real ClickBench rows, a 1-billion-event `sessionize_update` benchmark, and six documented negative results. |
+| **Algorithm Design** | Recursive descent pattern parser, parse-time `PreparedPattern` fast-path classification, O(s · n) feasibility-then-greedy matcher differentially verified against a backtracking oracle, O(n) anchor + top-K `sequence_next_node` selection, and Kuhn maximum matching for `strict_once` timestamp ties. |
+| **Database Internals** | Stable DuckDB C API (`v1.2.0`, 76 of 357 stable slots) via [quack-rs](https://crates.io/crates/quack-rs) with `EntryPointOptions` (Strict ABI + Transactional registration). Variadic function sets register 31 overloads for `retention`, 186/217 each for `sequence_match`/`sequence_count`/`sequence_match_events`, 384/448 each for `window_funnel`/`window_funnel_events`, 192/224 for `sequence_next_node`, 6/7 for `sessionize`, and 1 for `behavioral_version` — **1,556 overloads on DuckDB 1.x / 1,810 on DuckDB 2.0+**. One binary loads across DuckDB `1.3.2` through `2.0.1 LTS`. |
+| **CI/CD & Supply Chain** | 14 CI jobs (Linux/macOS/Windows tests, Miri, ASan/LSan, fuzz smoke, 4 cross-compile checks, `cargo-deny`, `zizmor`, `actionlint`, `check-docs.py`), 4-platform provenance-attested release builds gated on CI-green `main` commits, SemVer tag validation, and MSRV `1.88` verification. |
+| **Feature Completeness** | All six ClickHouse behavioral functions (differentially tested against ClickHouse `26.10`) plus `sessionize` and `window_funnel_events`: 6 combinable funnel modes, 32-condition bitmasks, 7 native timestamp types, and time-constrained pattern syntax. |
 
 ---
 
@@ -260,25 +287,29 @@ For a comprehensive technical overview, see the
 
 | Section | Contents |
 |---|---|
-| [Getting Started](./getting-started.md) | Installation, loading, troubleshooting, your first analysis |
-| [Function Reference](./functions/sessionize.md) | Detailed docs for all 8 functions with examples |
-| [Use Cases](./use-cases.md) | Five complete real-world examples with sample data and queries |
-| [SQL Cookbook](./cookbook.md) | 25+ practical SQL recipes for common analytics patterns |
-| [Quick Reference](./quick-reference.md) | One-page cheat sheet for all functions and patterns |
-| [FAQ](./faq.md) | Common questions about loading, patterns, modes, NULLs |
-| [Engineering Overview](./engineering.md) | Technical depth, architecture, quality standards, domain significance |
-| [Architecture](./internals/architecture.md) | Module structure, design decisions, FFI bridge |
-| [Performance](./internals/performance.md) | Benchmarks, algorithmic complexity, optimization history |
-| [ClickHouse Compatibility](./internals/clickhouse-compatibility.md) | Syntax mapping, semantic parity matrix |
-| [Operations](./operations/ci-cd.md) | CI/CD, security and supply chain, benchmarking methodology |
-| [Contributing](./contributing.md) | Development setup, testing expectations, PR process |
+| [Installation & Quick Start](./getting-started.md) | Community install, source builds, client snippets, worked e-commerce analysis |
+| [Function Reference](./functions/sessionize.md) | Complete reference for all 8 aggregate functions + `behavioral_version()` |
+| [Use Cases](./use-cases.md) | Five end-to-end real-world workflows with verified SQL and expected tables |
+| [SQL Cookbook](./cookbook.md) | 25+ copy-paste SQL recipes for funnels, sessions, cohorts, patterns, and Parquet |
+| [Quick Reference](./quick-reference.md) | One-page cheat sheet for signatures, modes, pattern syntax, NULLs, and limits |
+| [FAQ](./faq.md) | Installation, NULLs, timestamps, memory/scaling, known limitations, and integrations |
+| [Interactive Demo](https://tomtom215.github.io/duckdb-behavioral/demo.html) | Browser showcase of git-mining & product analytics queries with verified output |
+| [Engineering Overview](./engineering.md) | Systems design, testing pyramid, optimization methodology, and FFI architecture |
+| [Architecture](./internals/architecture.md) | Module layout, inline state sizing, pattern engine, and safe FFI views |
+| [Performance](./internals/performance.md) | Criterion baselines, end-to-end SQL benchmarks, complexity, and optimization log |
+| [ClickBench `hits` Benchmark](./internals/hits-benchmark.md) | Real-data 10M & 100M web-analytics benchmarks vs plain SQL and ClickHouse `26.12` |
+| [ClickHouse Compatibility](./internals/clickhouse-compatibility.md) | Syntax translation, semantic parity matrix, and five documented differences |
+| [CI/CD & Release Pipeline](./operations/ci-cd.md) | Workflow architecture, multi-version E2E matrix, and release automation |
+| [Security & Supply Chain](./operations/security.md) | Dependency policy, ABI enforcement, DoS hardening, and attestation verification |
+| [Benchmarking Methodology](./operations/benchmarking.md) | Reproducing Criterion, `bench-sql.sh`, and ClickBench `hits` measurements |
+| [Contributing](./contributing.md) | Local development setup, quality gates, and pull request checklist |
 
 ---
 
 ## Requirements
 
 - **DuckDB 1.3.2 or later** (built against 2.0.1 LTS; stable C API, so one binary serves every release CI checks: 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0, 2.0.1)
-- **Rust 1.88+** (MSRV) for building from source
+- **Rust 1.88+** (MSRV; `rust-toolchain.toml` pins `1.100.1`) and a C toolchain/linker (`gcc`, `clang`, or MSVC) for building from source
 - Python 3 and `make` for `make configure release` (stamps the metadata footer)
 
 ## Source Code

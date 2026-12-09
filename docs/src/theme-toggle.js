@@ -1,39 +1,36 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Tom F. (https://github.com/tomtom215/duckdb-behavioral)
+//
 // mdBook toolbar and content customization
 //
-// 1. Theme toggle: replaces multi-theme dropdown with light/dark toggle
-// 2. Print override: calls window.print() instead of navigating to print.html
-// 3. Table wrapping: wraps tables in scrollable containers for mobile
-//
-// Self-contained: sets localStorage and <html> class directly. Does not
-// depend on mdBook's internal theme list handlers or DOM structure.
+// 1. Theme toggle: replaces multi-theme dropdown with light/dark switch
+//    backed directly by <html class="..."> so first-visit OS dark mode
+//    (prefers-color-scheme: dark) and external theme changes stay in sync.
+// 2. Print override: calls window.print() instead of navigating to print.html.
+// 3. Table wrappers: wraps tables in keyboard-scrollable containers for mobile.
 
 (function () {
     'use strict';
 
-    // ── Theme toggle ───────────────────────────────────────────────────
-
     var LIGHT = 'light';
     var DARK = 'navy';
     var ALL_THEMES = ['light', 'rust', 'coal', 'navy', 'ayu'];
-    var lastToggle = 0;
-
-    function getCurrentTheme() {
-        try {
-            return localStorage.getItem('mdbook-theme') || LIGHT;
-        } catch (e) {
-            return LIGHT;
-        }
-    }
+    var DARK_THEMES = ['navy', 'coal', 'ayu'];
 
     function isDark() {
-        return getCurrentTheme() !== LIGHT;
+        var cl = document.documentElement.classList;
+        for (var i = 0; i < DARK_THEMES.length; i++) {
+            if (cl.contains(DARK_THEMES[i])) return true;
+        }
+        return false;
     }
 
-    function setTheme(theme) {
-        try {
-            localStorage.setItem('mdbook-theme', theme);
-        } catch (e) { /* localStorage unavailable (private browsing) */ }
-
+    function setTheme(theme, persist) {
+        if (persist) {
+            try {
+                localStorage.setItem('mdbook-theme', theme);
+            } catch (e) { /* localStorage unavailable (private browsing) */ }
+        }
         ALL_THEMES.forEach(function (t) {
             document.documentElement.classList.remove(t);
         });
@@ -55,59 +52,41 @@
         var original = document.getElementById('theme-toggle');
         if (!original) return;
 
-        // Clone to strip mdBook's built-in event listeners (popup toggle,
-        // aria-expanded management) that conflict with our toggle behavior.
+        // Clone to strip mdBook's built-in multi-theme popup listeners.
         var btn = original.cloneNode(true);
         original.parentNode.replaceChild(btn, original);
 
-        // Enforce light-or-navy only. If the user previously selected a
-        // theme we no longer expose (rust, coal, ayu), reset to light.
-        var current = getCurrentTheme();
-        if (current !== LIGHT && current !== DARK) {
-            setTheme(LIGHT);
+        // Normalize any unsupported stored theme (rust, coal, ayu) to light/navy
+        // without clobbering a first-visit prefers-color-scheme: dark class.
+        var cl = document.documentElement.classList;
+        if (!cl.contains(LIGHT) && !cl.contains(DARK)) {
+            setTheme(isDark() ? DARK : LIGHT, false);
         }
 
-        // ARIA: this is a binary toggle, not a menu trigger
         btn.removeAttribute('aria-haspopup');
         btn.removeAttribute('aria-expanded');
         btn.removeAttribute('aria-controls');
         btn.setAttribute('role', 'switch');
-
-        // iOS Safari: eliminate 300ms tap delay
         btn.style.touchAction = 'manipulation';
         btn.style.webkitTapHighlightColor = 'transparent';
 
         btn.addEventListener('click', function (e) {
             e.preventDefault();
             e.stopPropagation();
-
-            // Debounce: prevent double-fire from touch + click on mobile
-            var now = Date.now();
-            if (now - lastToggle < 300) return;
-            lastToggle = now;
-
-            setTheme(isDark() ? LIGHT : DARK);
+            setTheme(isDark() ? LIGHT : DARK, true);
             updateButton(btn);
-            updateLogos();
         });
 
         updateButton(btn);
 
-        // Sync icon if the theme class changes externally (e.g., a
-        // prefers-color-scheme media query handler in mdBook's own JS)
+        // Keep switch icon/ARIA synced if mdBook updates <html> class externally.
         new MutationObserver(function () {
             updateButton(btn);
-            updateLogos();
         }).observe(document.documentElement, {
             attributes: true,
             attributeFilter: ['class']
         });
     }
-
-    // ── Print button override ──────────────────────────────────────────
-    // mdBook's print button navigates to print.html, which auto-calls
-    // window.print(). Canceling then refreshing re-triggers the dialog.
-    // Override: call window.print() on the current page, no navigation.
 
     function setupPrintOverride() {
         var icon = document.getElementById('print-button');
@@ -121,58 +100,31 @@
             window.print();
         });
 
-        // Update accessibility to reflect new behavior
         link.setAttribute('title', 'Print this page');
         link.setAttribute('aria-label', 'Print this page');
     }
-
-    // ── Table wrappers ─────────────────────────────────────────────────
-    // Wrap tables in scrollable containers. This is more reliable than
-    // display:block on <table> because it preserves natural table layout
-    // while containing overflow in a dedicated scroll viewport.
 
     function wrapTables() {
         var tables = document.querySelectorAll('.content table');
         for (var i = 0; i < tables.length; i++) {
             var table = tables[i];
-            // Skip if already wrapped
             if (table.parentElement &&
                 table.parentElement.classList.contains('table-wrapper')) continue;
 
             var wrapper = document.createElement('div');
             wrapper.className = 'table-wrapper';
+            wrapper.setAttribute('tabindex', '0');
+            wrapper.setAttribute('role', 'region');
+            wrapper.setAttribute('aria-label', 'Scrollable data table');
             table.parentNode.insertBefore(wrapper, table);
             wrapper.appendChild(table);
         }
     }
 
-    // ── Logo theme switching ────────────────────────────────────────────
-    // Show light logo on light themes, dark logo on dark themes.
-    // CSS handles the display:block/none based on theme class, but we
-    // need to ensure the initial state is correct on page load.
-
-    function updateLogos() {
-        // CSS rules in custom.css handle the actual show/hide based on
-        // the theme class on <html>. This function just ensures the
-        // class is applied immediately on load (before CSS transitions).
-        var dark = isDark();
-        var lightLogos = document.querySelectorAll('.logo-light');
-        var darkLogos = document.querySelectorAll('.logo-dark');
-        for (var i = 0; i < lightLogos.length; i++) {
-            lightLogos[i].style.display = dark ? 'none' : 'block';
-        }
-        for (var j = 0; j < darkLogos.length; j++) {
-            darkLogos[j].style.display = dark ? 'block' : 'none';
-        }
-    }
-
-    // ── Initialization ─────────────────────────────────────────────────
-
     function init() {
         setupThemeToggle();
         setupPrintOverride();
         wrapTables();
-        updateLogos();
     }
 
     if (document.readyState === 'loading') {

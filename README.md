@@ -1,13 +1,19 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="duckdb-behavioral" width="600">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner.svg">
+    <img alt="duckdb-behavioral — Behavioral Analytics for DuckDB" src="assets/banner.svg" width="600">
+  </picture>
 </p>
 
 <p align="center">
-  <strong>Behavioral analytics functions for DuckDB, inspired by ClickHouse.</strong>
+  <strong>ClickHouse-compatible behavioral analytics for DuckDB — funnels, retention cohorts, sessions, event sequences, and user journeys in pure SQL.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/tomtom215/duckdb-behavioral/actions/workflows/ci.yml"><img src="https://github.com/tomtom215/duckdb-behavioral/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/tomtom215/duckdb-behavioral/releases/latest"><img src="https://img.shields.io/github/v/release/tomtom215/duckdb-behavioral?label=release&color=blue" alt="Latest Release"></a>
+  <a href="https://duckdb.org/community_extensions/extensions/behavioral.html"><img src="https://img.shields.io/badge/DuckDB-Community%20Extension-FFF000?logo=duckdb&logoColor=000" alt="DuckDB Community Extension"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://tomtom215.github.io/duckdb-behavioral/"><img src="https://img.shields.io/badge/docs-mdBook-blue.svg" alt="Documentation"></a>
 </p>
@@ -18,7 +24,8 @@
   <a href="#examples">Examples</a> &bull;
   <a href="#known-limitations">Limitations</a> &bull;
   <a href="#performance">Performance</a> &bull;
-  <a href="https://tomtom215.github.io/duckdb-behavioral/">Documentation</a>
+  <a href="https://tomtom215.github.io/duckdb-behavioral/">Documentation</a> &bull;
+  <a href="https://tomtom215.github.io/duckdb-behavioral/demo.html">Demo</a>
 </p>
 
 ---
@@ -76,7 +83,7 @@ the call, and `GROUP BY` is the normal way to use all but `sessionize`.
 | | |
 |---|---|
 | **Community channel** (`INSTALL behavioral FROM community`) | DuckDB 1.4.4 and later; Linux x86_64 and ARM64, macOS x86_64 and ARM64, Windows x86_64 |
-| **Build from source or a release archive** | DuckDB 1.3.2 and later; Linux and macOS. The Linux release archive needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9); the community build needs only 2.28. On an older system, build from source |
+| **Build from source or a release archive** | DuckDB 1.3.2 and later; Linux and macOS (GitHub Release archives cover `linux_amd64`, `linux_arm64`, `osx_amd64`, `osx_arm64`). The Linux release archive needs glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9); the community build needs only 2.28. On an older system, build from source |
 
 One binary serves every DuckDB release: it uses only DuckDB's stable C API
 (stamped `C_STRUCT`, C API v1.2.0), and CI loads the same build into DuckDB 1.3.2,
@@ -99,13 +106,13 @@ a C compiler and Python 3.
 | `sessionize` | `(TIMESTAMP, INTERVAL)` | `BIGINT` | Which session is each event in? Window function: a new session after an inactivity gap |
 | `retention` | `(BOOLEAN, BOOLEAN, ...)` | `BOOLEAN[]` | Who came back? Was condition *i* met, given condition 1? |
 | `window_funnel` | `(INTERVAL [, VARCHAR], TIMESTAMP, BOOLEAN, ...)` | `INTEGER` | How far did each user get through ordered steps within a time limit? Furthest step reached, with [6 combinable modes](https://tomtom215.github.io/duckdb-behavioral/functions/window-funnel.html) |
-| `window_funnel_events` | `(INTERVAL [, VARCHAR], TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]` | When did each of those steps happen? The best funnel chain's timestamps |
+| `window_funnel_events` | `(INTERVAL [, VARCHAR], TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]`\* | When did each of those steps happen? The best funnel chain's timestamps |
 | `sequence_match` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `BOOLEAN` | Did an [event pattern](https://tomtom215.github.io/duckdb-behavioral/functions/sequence-match.html) occur? |
 | `sequence_count` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `BIGINT` | How many times, without overlap? |
-| `sequence_match_events` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]` | When did each pattern step happen? |
+| `sequence_match_events` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]`\* | When did each pattern step happen? |
 | `sequence_next_node` | `(VARCHAR, VARCHAR, TIMESTAMP, VARCHAR, BOOLEAN, ...)` | `VARCHAR` | What did the user do right after (or before) a pattern? |
 
-Every `TIMESTAMP` argument natively accepts `TIMESTAMP`, `TIMESTAMPTZ`,
+\*Every `TIMESTAMP` argument natively accepts `TIMESTAMP`, `TIMESTAMPTZ`,
 `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` (all DuckDB 1.3.2+
 releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically at load time);
 `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` convert losslessly to microseconds
@@ -113,11 +120,11 @@ internally and return `TIMESTAMP[]` on `window_funnel_events` and
 `sequence_match_events` (preserving backward compatibility), while the other
 four return their matching list type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`,
 `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
-`behavioral_version()` returns the loaded version. `window_funnel` and
-`window_funnel_events` take 1 to 32 conditions, `retention` and the `sequence_*`
-pattern functions 2 to 32, and `sequence_next_node` a base condition plus 1 to
-32 event conditions (DuckDB's own error for a 33rd lists every overload; the
-limit is 32).
+[`behavioral_version()`](https://tomtom215.github.io/duckdb-behavioral/functions/behavioral-version.html)
+returns the loaded version. `window_funnel` and `window_funnel_events` take 1 to
+32 conditions, `retention` and the `sequence_*` pattern functions 2 to 32, and
+`sequence_next_node` a base condition plus 1 to 32 event conditions (DuckDB's
+own error for a 33rd lists every overload; the limit is 32).
 
 What to expect from all of them:
 
@@ -145,8 +152,8 @@ Reference pages, with edge cases per function:
 
 The examples share one table. The [SQL Cookbook](https://tomtom215.github.io/duckdb-behavioral/cookbook.html)
 and [Use Cases](https://tomtom215.github.io/duckdb-behavioral/use-cases.html)
-have many more, [`examples/`](examples/) holds runnable scripts, and a
-[static tour](https://tomtom215.github.io/duckdb-behavioral/demo.html) applies
+have many more, [`examples/`](examples/) holds runnable scripts, and an
+[interactive demo](https://tomtom215.github.io/duckdb-behavioral/demo.html) applies
 the functions to a git history.
 
 ```sql
@@ -271,12 +278,13 @@ GROUP BY user_id ORDER BY user_id;
 | 3 | [false, false, false] |
 
 Pattern syntax: `(?N)` an event satisfying condition *N*; `.` exactly one
-event; `.*` any number; `(?t>=S)`, `(?t<=S)`, `(?t>S)`, `(?t<S)`, `(?t==S)` a
-time constraint of *S* seconds between the neighbouring steps. Events that
-satisfy none of the passed conditions are dropped before matching, so with
-conditions for a view and a purchase only, a cart event between them is
-invisible and `(?1)(?2)` still matches (add a final always-true condition to
-make every row count; see [Which events count](https://tomtom215.github.io/duckdb-behavioral/functions/sequence-match.html#which-events-count)).
+event; `.*` any number; `(?t>=S)`, `(?t<=S)`, `(?t>S)`, `(?t<S)`, `(?t==S)`,
+and extension `(?t!=S)` for a time constraint of *S* seconds between
+neighbouring steps. Events that satisfy none of the passed conditions are
+dropped before matching, so with conditions for a view and a purchase only, a
+cart event between them is invisible and `(?1)(?2)` still matches (add a final
+always-true condition to make every row count; see
+[Which events count](https://tomtom215.github.io/duckdb-behavioral/functions/sequence-match.html#which-events-count)).
 
 From Python, Node.js, dbt, or files:
 
@@ -379,44 +387,67 @@ depend on thread count or row order.
 
 ## Performance
 
-Measured in [`PERF.md`](PERF.md) Session 24 on an Intel Core Ultra 7 155H (22
-logical CPUs), Linux x86_64, Rust 1.100.1, DuckDB v2.0.1 LTS (Cyanoptera),
-release build (`overflow-checks = true`).
+Measured on a **shared, noisy-neighbor CPU** (Intel Core Ultra 7 155H, 22
+logical CPUs, Linux x86_64, Rust 1.100.1, DuckDB v2.0.1 LTS, release build with
+`overflow-checks = true`). Because the host is a shared environment with
+background neighbors, compare only same-machine measurements and treat spreads
+as part of the signal.
 
-[`scripts/bench-sql.sh`](scripts/bench-sql.sh) builds 10 million rows in 100,000
-groups of 100 events and runs each query in a fresh `duckdb` process with 4
-threads (wall time in seconds, median [min-max] of 7 alternating runs; includes
-process startup, `LOAD`, DuckDB's scan and grouping):
+### Synthetic 10M-Row SQL Workload (`scripts/bench-sql.sh`)
 
-| Query | v0.11.0 | v0.12.0 | Speedup |
+10 million rows in 100,000 groups of 100 events; fresh `duckdb` process per
+query with `threads=4` (wall time in seconds, median [min-max] of 7 runs;
+includes process startup, `LOAD`, scan, and grouping; `v0.11.0` from
+[`PERF.md`](PERF.md) Session 24, `v0.12.0` final from Session 26):
+
+| Query | v0.11.0 | **v0.12.0 (final)** | Speedup |
 |---|---|---|---|
-| `window_funnel`, 3 steps | 0.586 [0.540-0.601] | 0.556 [0.530-0.587] | 1.05x |
-| `window_funnel_events` | 0.573 [0.545-0.591] | 0.530 [0.525-0.561] | 1.08x |
-| `sequence_count('(?1).*(?2).*(?3)')` | 0.600 [0.589-0.630] | 0.592 [0.568-0.603] | 1.01x |
-| `sequence_match_events('(?1).*(?2)')` | 0.586 [0.576-0.589] | 0.562 [0.544-0.576] | 1.04x |
-| `sequence_next_node` | 1.434 [1.319-1.756] | 0.875 [0.860-0.951] | 1.64x |
-| `retention`, 3 conditions | 0.167 [0.164-0.170] | 0.208 [0.206-0.221] | 0.80x* |
-| `sessionize` over `PARTITION BY u ORDER BY ts` | 0.833 [0.812-0.845] | 0.839 [0.835-0.859] | 0.99x |
-| `window_funnel` over one 10-million-row group | 0.239 [0.235-0.454] | 0.261 [0.258-0.273] | 0.92x* |
+| `window_funnel`, 3 steps | 0.586 [0.540-0.601] | **0.498 [0.484-0.529]** | **1.18x** |
+| `window_funnel_events` | 0.573 [0.545-0.591] | **0.527 [0.510-0.553]** | **1.09x** |
+| `sequence_count('(?1).*(?2).*(?3)')` | 0.600 [0.589-0.630] | **0.506 [0.480-0.525]** | **1.19x** |
+| `sequence_match_events('(?1).*(?2)')` | 0.586 [0.576-0.589] | **0.485 [0.468-0.527]** | **1.21x** |
+| `sequence_next_node` | 1.434 [1.319-1.756] | **0.771 [0.757-0.799]** | **1.86x** |
+| `retention`, 3 conditions | 0.167 [0.164-0.170] | 0.214 [0.206-0.217] | 0.78x\* |
+| `sessionize` over `PARTITION BY u ORDER BY ts` | 0.833 [0.812-0.845] | 0.851 [0.841-0.871] | 0.98x |
+| `window_funnel` over one 10M-row group | 0.239 [0.235-0.454] | 0.272 [0.261-1.620] | 0.88x\* |
 
-\*Each measurement starts a fresh `duckdb` process and runs `LOAD`: registering
-1,810 overloads on DuckDB 2.0.1 (vs 540 in v0.11.0) adds ~32 ms of one-time
-`LOAD` overhead (`100.4 ms` vs `68.3 ms` warm CLI+LOAD), which accounts for the
-difference on the two sub-300 ms queries (`retention` and the single-group
-`window_funnel`). `sequence_next_node` is 1.64x faster than v0.11.0 in Session 24
-(1.83x faster than pre-overhaul `v0.12-pre`) from 10-byte inline `StoredEvent`
-values and `SmallVec<[StoredEvent; 2]>`; Sessions 25–26 further reduced
-`window_funnel` to 0.498 s, `sequence_count` to 0.506 s, `sequence_match_events`
-to 0.485 s, and `sequence_next_node` to 0.771 s (7-run `scripts/bench-sql.sh` @
-4 threads; 1.21x–1.59x faster on `sequence_*` over ClickBench's 10M real rows /
-1.53M users) via a lock-free interned pattern table (`pattern_slot: u16`),
-thread-local pattern cache, pre-normalized `PreparedPattern`, zero-byte
-`seen_conditions` / `has_anchor` O(1) finalize short-circuits, read-only
-non-matching rows, O(N) `sequence_next_node` selection, and first-spill tuning —
-full tables and single-thread runs are in [`PERF.md`](PERF.md) Sessions 24–26. Compare only with numbers taken
-on one machine. The Criterion microbenchmarks of the Rust state functions
-(a billion `sessionize` updates at 845 Melem/s, 100 million events for the
-others, with 95% confidence intervals and history) are in [`PERF.md`](PERF.md).
+\*Each measurement launches a fresh `duckdb` process and runs `LOAD`:
+registering 1,810 overloads on DuckDB 2.0.1 (vs 540 in v0.11.0) adds ~32 ms of
+one-time `LOAD` registration time (`100.4 ms` vs `68.3 ms` warm CLI+`LOAD`),
+which fully accounts for the wall-time delta on the two sub-300 ms queries
+(`retention` and the single-group `window_funnel`).
+
+### Real-Data ClickBench `hits` (10M Rows, 1.53M Users) vs ClickHouse `v26.12.1`
+
+Same-machine warm in-memory comparison on the first 10 partitions of ClickBench
+`hits` (`hits_0..9.parquet`: 10,000,000 real web-analytics rows, 1,530,334
+distinct users, `threads=8`, median of 3 runs on the same shared,
+noisy-neighbor CPU — full `threads=4` & `threads=8` tables and the archived
+100M-row v0.11.0 run are in the
+[ClickBench `hits` Benchmark](https://tomtom215.github.io/duckdb-behavioral/internals/hits-benchmark.html)):
+
+| Query | DuckDB `v0.11.0` | **DuckDB `v0.12.0`** | `v0.12 / v0.11` | ClickHouse `v26.12.1` | `v0.12` vs CH |
+|---|---:|---:|---:|---:|---|
+| `scan_groupby` (engine floor) | 0.024 s | 0.024 s | 1.00x | 0.021 s | CH 1.16x |
+| `retention_7d` | 0.065 s | **0.054 s** | **1.20x** | 0.087 s | **DuckDB 1.62x faster** |
+| `window_funnel` | 0.146 s | **0.082 s** | **1.78x** | 0.077 s | CH 1.06x (near parity) |
+| `window_funnel_events` | 0.154 s | **0.080 s** | **1.93x** | *(no CH fn)* | — |
+| `sequence_match` (`(?t<=300)`) | 0.155 s | **0.089 s** | **1.74x** | 0.062 s | CH 1.44x |
+| `sequence_count` | 0.142 s | **0.082 s** | **1.73x** | 0.048 s | CH 1.69x |
+| `sequence_match_events` | 0.153 s | **0.080 s** | **1.91x** | 0.093 s | **DuckDB 1.16x faster** |
+| `sequence_next_node` | 0.740 s | **0.245 s** | **3.02x** | 0.155 s | CH 1.58x |
+| `window_funnel` (1 group, 10M rows) | 0.062 s | **0.070 s** | 0.89x | 0.120 s | **DuckDB 1.72x faster** |
+| `sequence_count` (1 group, 10M rows) | 0.058 s | **0.072 s** | 0.81x | `TOO_SLOW`\* | **DuckDB completes** |
+
+\*ClickHouse `26.12.1` hardcodes a 1,000,000-iteration cap inside
+`AggregateFunctionSequenceMatch` and aborts with `Code 160 (TOO_SLOW)` on
+10M-row single-group `sequenceCount('(?1).*(?2)')`; `duckdb-behavioral`'s O(n)
+fast path and O(s · n) general matcher have no iteration cap.
+
+Full Criterion.rs microbenchmarks (1 billion `sessionize` updates at 845
+Melem/s, 100 million events for the other state functions, with 95% confidence
+intervals) and all 26 optimization sessions are in [`PERF.md`](PERF.md) and
+[Performance](https://tomtom215.github.io/duckdb-behavioral/internals/performance.html).
 Reproduce with `cargo bench` and `scripts/bench-sql.sh <duckdb> <extension>`.
 
 ## ClickHouse parity
@@ -476,7 +507,7 @@ microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`,
 ```bash
 cargo test --lib                    # unit tests: no libduckdb, no C++ build
 DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features   # + loads the build into a real DuckDB
-./scripts/check.sh                  # everything CI runs that works offline
+./scripts/check.sh                  # local CI quality gates
 make configure release test_release # the extension, as the community CI builds it
 ```
 
@@ -494,8 +525,11 @@ applies it to SQL signatures.
 [Use Cases](https://tomtom215.github.io/duckdb-behavioral/use-cases.html) ·
 [SQL Cookbook](https://tomtom215.github.io/duckdb-behavioral/cookbook.html) ·
 [Quick Reference](https://tomtom215.github.io/duckdb-behavioral/quick-reference.html) ·
+[FAQ](https://tomtom215.github.io/duckdb-behavioral/faq.html) ·
+[Interactive Demo](https://tomtom215.github.io/duckdb-behavioral/demo.html) ·
 [Engineering Overview](https://tomtom215.github.io/duckdb-behavioral/engineering.html) ·
 [Performance](https://tomtom215.github.io/duckdb-behavioral/internals/performance.html) ·
+[ClickBench `hits` Benchmark](https://tomtom215.github.io/duckdb-behavioral/internals/hits-benchmark.html) ·
 [ClickHouse Compatibility](https://tomtom215.github.io/duckdb-behavioral/internals/clickhouse-compatibility.html)
 
 ## Project status

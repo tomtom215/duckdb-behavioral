@@ -103,6 +103,10 @@ for doc in CURRENT_DOCS:
         for m in re.finditer(r"\b(\d{3})\s+unit", line):
             if int(m.group(1)) != unit:
                 problem(f"{where}: says {m.group(1)} unit tests, the source has {unit}")
+        for m in re.finditer(r"Unit Tests\s*\((\d{3})\)|\(now\s+(\d{3})\)", line):
+            shown = int(m.group(1) or m.group(2))
+            if shown != unit:
+                problem(f"{where}: says {shown} unit tests, the source has {unit}")
         for m in re.finditer(r"\b(\d+)\s+(?:in-process )?integration", line):
             if int(m.group(1)) != integration:
                 problem(
@@ -114,10 +118,11 @@ for doc in CURRENT_DOCS:
             m = re.search(rf"\|\s*{label}\s*\|\s*(\d+)", line)
             if m and int(m.group(1)) != expected:
                 problem(f"{where}: says {m.group(1)} {kind} tests, the source has {expected}")
-        for m in re.finditer(r"\b(\d+)\s+(?:property|proptest)\s+tests", line):
-            if int(m.group(1)) != property_tests:
+        for m in re.finditer(r"\b(\d+)\s+(?:property|proptest)\s+tests|\((\d+)\s+proptest\)", line):
+            shown = int(m.group(1) or m.group(2))
+            if shown != property_tests:
                 problem(
-                    f"{where}: says {m.group(1)} property tests, "
+                    f"{where}: says {shown} property tests, "
                     f"the source has {property_tests}"
                 )
         for m in re.finditer(r"\b(\d+)\s+directives", line):

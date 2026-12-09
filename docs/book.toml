@@ -1,6 +1,6 @@
 [book]
 title = "duckdb-behavioral"
-description = "Behavioral Analytics Functions for DuckDB — Sessions, Funnels, Retention, Pattern Matching"
+description = "High-performance ClickHouse-compatible behavioral analytics extension for DuckDB — sessionization, retention, conversion funnels, event pattern matching, and next-node flow analysis in pure Rust."
 authors = ["Tom F."]
 language = "en"
 src = "src"
@@ -15,6 +15,7 @@ command = "mdbook-mermaid"
 editable = false
 
 [output.html]
+site-url = "/duckdb-behavioral/"
 default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/tomtom215/duckdb-behavioral"

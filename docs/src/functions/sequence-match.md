@@ -18,8 +18,9 @@ sequence_match(pattern VARCHAR, timestamp TIMESTAMP,
 | `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
-**Returns:** `BOOLEAN` -- `true` if the event stream contains a subsequence
-matching the pattern, `false` otherwise.
+**Returns:** `BOOLEAN` (nullable) -- `true` if the event stream contains a subsequence
+matching the pattern, `false` otherwise, or `NULL` for an empty group, an
+all-`NULL`-timestamp group, or a group with no non-`NULL` pattern.
 
 ## Usage
 
@@ -48,7 +49,13 @@ Patterns are composed of the following elements:
 | `(?t>N)` | Time constraint: more than N seconds since the last `(?N)` or `.` event |
 | `(?t<N)` | Time constraint: less than N seconds since the last `(?N)` or `.` event |
 | `(?t==N)` | Time constraint: exactly N seconds since the last `(?N)` or `.` event |
-| `(?t!=N)` | Time constraint: not exactly N seconds since the last `(?N)` or `.` event |
+| `(?t!=N)` | _Extension operator._ Time constraint: not exactly N seconds since the last `(?N)` or `.` event |
+
+ASCII whitespace between pattern steps is ignored, `N` in `(?t op N)` must be
+in `0..=9223372036854775807` (`0..=i64::MAX`), consecutive time constraints are
+allowed, and each `(?N)` or `.` consumes one distinct event (one event cannot
+fill two steps). `'.*'` alone matches any group with at least one non-`NULL`
+timestamp, even if no condition fires.
 
 ### Pattern Examples
 
@@ -113,7 +120,7 @@ more condition that is always true:
 Events sort by `(timestamp, conditions)` before matching, so results are
 deterministic regardless of thread count or physical row order.
 
-## Errors
+## Errors & NULL Handling
 
 A malformed pattern aborts the query with the parser's position-annotated
 message instead of silently returning `NULL`:
@@ -122,25 +129,29 @@ message instead of silently returning `NULL`:
 sequence_match: invalid sequence pattern '(?1)(?': pattern error at position 6: ...
 ```
 
-So do a condition number above the number of conditions passed
-(`condition (?3) is out of range; 2 conditions were passed (valid range: (?1)..=(?2))`)
-and a time constraint with no `(?N)` or `.` before it (`time constraint must
-follow an event condition`). Long invalid pattern strings are truncated at 60
-UTF-8 characters in error output.
+The following inputs also raise descriptive SQL errors:
 
-A pattern of more than 1024 steps or more than 64 KiB of raw pattern text is
-rejected; consecutive `.*` count once. Condition indices must be in `1..=32`.
+- **Empty or whitespace-only pattern** — rejected as `empty pattern`.
+- **Out-of-range condition** — `condition (?3) is out of range; 2 conditions were passed (valid range: (?1)..=(?2))`. Condition indices must be in `1..=32`.
+- **Leading time constraint** — `time constraint must follow an event condition` (no `(?N)` or `.` before it).
+- **Time constraint overflow** — `N > i64::MAX` (`9223372036854775807`).
+- **Pattern size limits** — more than 1,024 steps (consecutive `.*` collapse into one) or more than 64 KiB of raw pattern text.
+- **Conflicting per-group pattern** — `... the pattern argument must be the same for every row of a group` (long invalid patterns are truncated at 60 UTF-8 characters).
+- **Coarse timestamp overflow** — finite `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` values outside signed 64-bit microseconds.
+- **Invalid UTF-8** — non-UTF-8 bytes in the pattern argument.
+- **Out of memory** — `sequence_match: out of memory while collecting events for one group`.
 
-A `NULL` pattern yields a `NULL` result (lenient), matching SQL aggregate
-conventions, as does a group with no rows or only rows whose timestamp is
-`NULL`.
+**`NULL` and empty input:**
 
-The `pattern` argument must be the same for every row of a group (normally a
-literal). A group with two different non-`NULL` values is an error, whatever
-the row order (`... the pattern argument must be the same for every row of a
-group`). `NULL` values are ignored.
+- A group with no rows, only `NULL`-timestamp rows, or no non-`NULL` pattern
+  returns `NULL`.
+- Rows with a `NULL` pattern still contribute their events if another row in
+  the group supplies a valid pattern.
+- Non-`NULL` patterns on `NULL`-timestamp rows are still validated and recorded
+  for the group (malformed or conflicting patterns cannot slip past).
+- `NULL` boolean conditions count as `false`.
 
-### Timestamp types
+## Timestamp Types
 
 `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
@@ -165,27 +176,33 @@ probed dynamically at load time) are all accepted via native overloads:
 
 | Operation | Complexity |
 |---|---|
-| Update | O(1) amortized (event append) |
-| Combine | O(m) where m = events in other state |
-| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns and bit-parallel Shift-And O(n · ceil(k / 64)) for adjacent conditions (k <= 1024), otherwise O(s · n) worst-case with normalized gaps and monotonic two-pointer gate cursors |
-| Space | O(n) -- all collected events |
+| Update | O(1) amortized (read-only on non-matching rows; lock-free `u16` pattern interning) |
+| Combine | O(m) where m = stored events in other state |
+| Finalize | O(1) when `seen_conditions` / `min_events` proves no match; otherwise O(n log n) sort (O(n) if presorted), then O(n) for wildcard-separated patterns and bit-parallel Shift-And O(n · ceil(k / 64)) for adjacent conditions (`k <= 1024`), or O(s · n) worst-case with normalized gaps and monotonic two-pointer gate cursors |
+| Space | O(n) stored matching events (`SequenceState` = 72 B, inline `FfiState` = 80 B for `<= 2` events) + O(n) bytes (`n / 4` rolling bitsets + `4 * n` `u32` index) during finalize |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 
-Patterns outside the fast paths first normalize redundant gap gates and then
-match in two passes: a backward pass using monotonic two-pointer gate cursors
-marks, for each `(?N)` or `.` step, the events from which the rest of the
-pattern can still complete; a forward walk then takes the earliest such event
-at each step. This returns the same match as a lazy backtracking search
-would find first, in O(s · n) worst-case time without any quadratic or
-`O(s · n log n)` blowup. Through v0.9.1 the extension used that search, and a
-group that did not match could take seconds (8.3–9.1 s for
-`(?1).*(?t<5)(?2).*(?3)` at 32,000 events). For `sequence_match`, finalize
-keeps only two rolling bitsets (`n / 4` bytes) plus a compact `u32` index table
-(`4 * n` bytes) regardless of pattern length; `sequence_count` and
-`sequence_match_events` keep one bit per event per `(?N)`/`.` step. Patterns
-are capped at 1024 steps (64 KiB raw input), and an allocation that fails
-raises an `out of memory` error instead of crashing.
+Short patterns (`<= 128 B`, up to 256 per process) intern once into a lock-free
+process-wide table (`PreparedPattern` with pre-normalized gaps and
+`required_mask`), storing only a copyable `pattern_slot: u16` on
+`SequenceState` (zero cross-core `Arc` atomic refcount contention; longer or
+overflow patterns fall back to an 8-slot thread-local `Arc` MRU cache).
+Impossible groups short-circuit in O(1) via `seen_conditions` without sorting.
+
+Patterns outside the fast paths run a backward feasibility pass using monotonic
+two-pointer gate cursors to mark, for each `(?N)` or `.` step, the events from
+which the rest of the pattern can still complete. `sequence_match` checks
+reachability directly using only two rolling bitsets (`n / 4` bytes) plus a
+compact `u32` index table (`4 * n` bytes) regardless of pattern length;
+`sequence_count` and `sequence_match_events` keep one bit per event per
+`(?N)`/`.` step and follow with a greedy forward walk. This produces the exact
+same match a lazy backtracking search finds first, in O(s · n) worst-case time
+with no iteration cap or quadratic blowup. Through v0.9.1 the extension used
+backtracking search, where a non-matching group could take seconds (8.3–9.1 s
+for `(?1).*(?t<5)(?2).*(?3)` at 32,000 events). Patterns are capped at 1,024
+steps (64 KiB raw input), and allocation failure raises an `out of memory` SQL
+error instead of aborting.
 
 ## See Also
 

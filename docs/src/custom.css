@@ -10,14 +10,12 @@
 }
 
 /* ── Monospace font stack ─────────────────────────────────────────────
- * JetBrains Mono for code readability, with progressive fallbacks.
- * Loaded via Google Fonts in book.toml additional-css or browser cache.
+ * System-installed developer monospace fonts with progressive fallbacks
+ * (zero third-party render-blocking font requests).
  */
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&display=swap');
-
 code, kbd, pre, samp {
     font-family: "JetBrains Mono", "Fira Code", "Cascadia Code",
-                 "SF Mono", "Consolas", "Liberation Mono", monospace;
+                 "SF Mono", ui-monospace, "Consolas", "Liberation Mono", monospace;
     font-size: 0.875em;
 }
 
@@ -170,14 +168,8 @@ table tbody tr:hover {
     background-color: rgba(128, 128, 128, 0.08) !important;
 }
 
-/* Performance numbers emphasis — prevent wrapping in data cells */
+/* Prevent short code identifiers inside tables from wrapping mid-token */
 table td code {
-    white-space: nowrap;
-}
-
-/* Prevent benchmark function names from wrapping mid-name */
-table td:first-child,
-table th:first-child {
     white-space: nowrap;
 }
 
@@ -387,42 +379,46 @@ blockquote {
 /* Edge label backgrounds: light gray for dark themes */
 .navy .mermaid .edgeLabel rect,
 .navy .mermaid .edgeLabel .label-container,
+.navy .mermaid .edgeLabel foreignObject div,
 .coal .mermaid .edgeLabel rect,
-.coal .mermaid .edgeLabel .label-container {
+.coal .mermaid .edgeLabel .label-container,
+.coal .mermaid .edgeLabel foreignObject div {
     fill: #e8e8e8 !important;
-    opacity: 0.95 !important;
+    background-color: #e8e8e8 !important;
+    opacity: 0.96 !important;
+    border-radius: 3px;
 }
 
-/* Edges and arrows: slightly lighter for dark backgrounds */
+/* Edges, state transitions, and arrows: >= 6:1 WCAG contrast on navy/coal */
 .navy .mermaid .edgePath path,
 .navy .mermaid .flowchart-link,
+.navy .mermaid path.transition,
 .coal .mermaid .edgePath path,
-.coal .mermaid .flowchart-link {
-    stroke: #666666 !important;
+.coal .mermaid .flowchart-link,
+.coal .mermaid path.transition {
+    stroke: #94a3b8 !important;
 }
 
 .navy .mermaid marker path,
-.coal .mermaid marker path {
-    fill: #666666 !important;
+.navy .mermaid defs marker path,
+.coal .mermaid marker path,
+.coal .mermaid defs marker path {
+    fill: #94a3b8 !important;
+    stroke: #94a3b8 !important;
 }
 
-/* Cluster/subgraph borders: lighter for dark themes */
+/* State diagram transition labels on dark backgrounds */
+.navy .mermaid .transition text,
+.navy .mermaid .stateLabel text,
+.coal .mermaid .transition text,
+.coal .mermaid .stateLabel text {
+    fill: #e6edf3 !important;
+}
+
+/* Cluster/subgraph borders: high-contrast slate on dark themes */
 .navy .mermaid .cluster rect,
 .coal .mermaid .cluster rect {
-    stroke: #666666 !important;
-}
-
-/* ── Mermaid diagram responsive layout ─────────────────────────────── */
-.mermaid {
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    max-width: 100%;
-}
-
-/* Desktop: scale diagrams to fit container width */
-.mermaid svg {
-    max-width: 100%;
-    height: auto;
+    stroke: #94a3b8 !important;
 }
 
 /* ── Mobile responsiveness ───────────────────────────────────────────
@@ -511,9 +507,9 @@ blockquote {
         font-size: 0.88em;
     }
 
-    /* Allow long inline code to break */
-    code {
-        word-break: break-all;
+    /* Allow long inline code to wrap cleanly without mangling <pre><code> blocks */
+    :not(pre) > code {
+        overflow-wrap: anywhere;
     }
 
     /* Reduce heading margins */
@@ -573,32 +569,6 @@ blockquote {
     }
 }
 
-/* ── Admonition / Callout Styling ───────────────────────────────────
- * Styled blockquotes that start with specific markers create visual
- * callout boxes for tips, warnings, and notes.
- */
-
-/* Tip callout (green accent) */
-blockquote.tip,
-blockquote[data-type="tip"] {
-    border-left-color: #28a745;
-    background-color: rgba(40, 167, 69, 0.08);
-}
-
-/* Warning callout (amber accent) */
-blockquote.warning,
-blockquote[data-type="warning"] {
-    border-left-color: #d29922;
-    background-color: rgba(210, 153, 34, 0.08);
-}
-
-/* Info callout (blue accent) */
-blockquote.info,
-blockquote[data-type="info"] {
-    border-left-color: #0969da;
-    background-color: rgba(9, 105, 218, 0.08);
-}
-
 /* ── Focus/highlight animation for linked headings ───────────────── */
 .content main h2:target,
 .content main h3:target,
@@ -614,6 +584,18 @@ blockquote[data-type="info"] {
 /* ── Smooth scrolling for anchor links ───────────────────────────── */
 html {
     scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html {
+        scroll-behavior: auto;
+    }
+
+    .content main h2:target,
+    .content main h3:target,
+    .content main h4:target {
+        animation: none;
+    }
 }
 
 /* ── Copy button polish for code blocks ──────────────────────────── */
@@ -650,7 +632,6 @@ kbd {
     border: 1px solid #d0d7de;
     border-bottom-width: 2px;
     border-radius: 6px;
-    font-family: inherit;
 }
 
 .navy kbd,
@@ -658,38 +639,6 @@ kbd {
     color: #e6edf3;
     background-color: #30363d;
     border-color: #484f58;
-}
-
-/* ── Badge styling ───────────────────────────────────────────────────
- * Inline status badges used in documentation tables and descriptions.
- */
-.badge {
-    display: inline-block;
-    padding: 0.15em 0.5em;
-    font-size: 0.8em;
-    font-weight: 600;
-    border-radius: 4px;
-    white-space: nowrap;
-}
-
-.badge-complete {
-    color: white;
-    background-color: #27ae60;
-}
-
-.badge-window {
-    color: white;
-    background-color: #2980b9;
-}
-
-.badge-aggregate {
-    color: white;
-    background-color: #8e44ad;
-}
-
-.badge-new {
-    color: white;
-    background-color: #e67e22;
 }
 
 /* ── Header badge row (shields.io style badges on intro page) ──────── */
@@ -723,19 +672,36 @@ kbd {
         display: none !important;
     }
 
+    /* Reset dark themes to ink-saving light colors when printing */
+    html,
+    body,
+    .page-wrapper {
+        background: #ffffff !important;
+        color: #1a1a1a !important;
+    }
+
     /* Full-width content */
     .content main {
         max-width: none;
         overflow-x: visible;
     }
 
-    /* Tables: show all columns, no scroll container */
+    /* Tables: show all columns, repeat headers across pages */
     table,
     .table-wrapper table {
         display: table;
         width: auto;
         overflow-x: visible;
         font-size: 9pt;
+    }
+
+    thead {
+        display: table-header-group;
+    }
+
+    tr, .mermaid {
+        break-inside: avoid;
+        page-break-inside: avoid;
     }
 
     .table-wrapper {
@@ -746,10 +712,5 @@ kbd {
     .mermaid svg {
         max-width: 100% !important;
         height: auto !important;
-    }
-
-    /* Avoid page breaks inside tables and diagrams */
-    table, .mermaid {
-        page-break-inside: avoid;
     }
 }

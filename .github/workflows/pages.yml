@@ -11,12 +11,14 @@ on:
     paths:
       - "docs/**"
       - "demo/**"
+      - "scripts/generate-seo.py"
       - ".github/workflows/pages.yml"
   pull_request:
     branches: [main]
     paths:
       - "docs/**"
       - "demo/**"
+      - "scripts/generate-seo.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -48,10 +50,11 @@ jobs:
       - name: Build book
         run: mdbook build docs
 
-      - name: Copy demo to book output
+      - name: Copy demo and generate SEO metadata
         run: |
           test -d docs/book || { echo "::error::docs/book not found: mdbook build failed"; exit 1; }
           cp demo/index.html docs/book/demo.html
+          python3 -I scripts/generate-seo.py docs/book
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name != 'pull_request'
