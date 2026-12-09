@@ -18,7 +18,7 @@ extension:
 
 repo:
   github: tomtom215/duckdb-behavioral
-  ref: 69f96cb7d30a79f3634dcbeb899f25f093a287a1
+  ref: 5eca0b14f91b9e9989a0146a06b8a2a7faaee2fa
 
 docs:
   hello_world: |
