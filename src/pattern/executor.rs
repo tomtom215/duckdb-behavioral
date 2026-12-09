@@ -400,8 +400,9 @@ impl<'a> Matcher<'a> {
     fn elapsed(&self, anchor: usize, p: usize) -> i64 {
         let gap_us = self.events[p]
             .timestamp_us
-            .wrapping_sub(self.events[anchor].timestamp_us) as u64;
-        (gap_us / MICROS_PER_SECOND as u64) as i64
+            .wrapping_sub(self.events[anchor].timestamp_us)
+            .cast_unsigned();
+        (gap_us / MICROS_PER_SECOND.cast_unsigned()).cast_signed()
     }
 
     /// First position in `[lo, n)` whose elapsed time from `anchor` fails `pred`
@@ -414,8 +415,8 @@ impl<'a> Matcher<'a> {
         let len = self.len();
         let anchor_us = self.events[anchor].timestamp_us;
         let holds = |e: &Event| {
-            let gap_us = e.timestamp_us.wrapping_sub(anchor_us) as u64;
-            pred((gap_us / MICROS_PER_SECOND as u64) as i64)
+            let gap_us = e.timestamp_us.wrapping_sub(anchor_us).cast_unsigned();
+            pred((gap_us / MICROS_PER_SECOND.cast_unsigned()).cast_signed())
         };
         if lo >= len || !holds(&self.events[lo]) {
             return lo;

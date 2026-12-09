@@ -157,14 +157,28 @@ for doc in CURRENT_DOCS:
             if shown != cargo_version:
                 problem(f"{rel(doc)}:{number}: example uses version {shown}, Cargo.toml has {cargo_version}")
 
-# The two exact pins are repeated in prose and tables (SECURITY.md, the
+# The dependency versions are repeated in prose and tables (SECURITY.md, the
 # engineering and architecture pages, CLAUDE.md). A mention of an older release
 # as history ("since quack-rs 0.14.0") is allowed; every other mention must be
-# the pin.
+# the current requirement in Cargo.toml.
 cargo_toml = read(ROOT / "Cargo.toml")
+
+
+def cargo_dep_version(dep: str) -> str:
+    m = re.search(
+        rf'^{re.escape(dep)}\s*=\s*(?:"=?(\d+\.\d+\.\d+)"|\{{[^}}]*?version\s*=\s*"=?(\d+\.\d+\.\d+)")',
+        cargo_toml,
+        re.M,
+    )
+    if m is None:
+        sys.exit(f"{dep} version not found in Cargo.toml")
+    return m.group(1) or m.group(2)
+
+
 PINS = {
-    "quack-rs": re.search(r'^quack-rs\s*=\s*"=?(\d+\.\d+\.\d+)"', cargo_toml, re.M).group(1),
-    "libduckdb-sys": re.search(r'^libduckdb-sys\s*=.*?version\s*=\s*"=?(\d+\.\d+\.\d+)"', cargo_toml, re.M).group(1),
+    "quack-rs": cargo_dep_version("quack-rs"),
+    "quack-rs-tools": cargo_dep_version("quack-rs-tools"),
+    "libduckdb-sys": cargo_dep_version("libduckdb-sys"),
 }
 PIN_MENTION = {
     name: re.compile(
@@ -178,7 +192,7 @@ for doc in CURRENT_DOCS + [ROOT / "src/ffi/mod.rs"]:
         for name, pattern in PIN_MENTION.items():
             for m in pattern.finditer(line):
                 if m.group(1) != PINS[name]:
-                    problem(f"{rel(doc)}:{number}: says {name} {m.group(1)}, Cargo.toml pins {PINS[name]}")
+                    problem(f"{rel(doc)}:{number}: says {name} {m.group(1)}, Cargo.toml has {PINS[name]}")
 
 # The fuzz crate depends on the root crate by path, so its detached lockfile
 # records this crate's version and the pinned quack-rs and libduckdb-sys. CI runs

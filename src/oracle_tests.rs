@@ -52,7 +52,7 @@ impl Rng {
         if n == 0 {
             0
         } else {
-            (self.next() % n as u64) as usize
+            usize::try_from(self.next() % n as u64).unwrap()
         }
     }
 
@@ -95,7 +95,10 @@ struct RefChain {
 /// `FunnelMode::STRICT_DEDUPLICATION` (SQL `'strict_deduplication'`); `increase` is either
 /// of the two increasing-timestamp flags, which behave alike.
 #[derive(Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)] // one bool per mode switch, by design
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one boolean field per independent FunnelMode switch in the reference oracle"
+)]
 struct Flags {
     dedup: bool,
     order: bool,
@@ -265,7 +268,7 @@ proptest! {
         let path = state.finalize_events();
 
         let (want, top) = funnel_reference(&events, steps, window, Flags::from_bits(mode));
-        prop_assert_eq!(reached, want as i64);
+        prop_assert_eq!(reached, i64::try_from(want).unwrap());
         prop_assert_eq!(path.len(), want);
         if want > 0 {
             let latest_entry = top.iter().map(|c| c.first).max().unwrap();
@@ -482,33 +485,40 @@ fn next_node_reference(
         .map(|&(ts, v, base_condition, conditions)| (ts, values[v], base_condition, conditions))
         .collect();
     sorted.sort();
-    let len = sorted.len() as i64;
+    let len = sorted.len();
     let anchor = match base {
         Base::Head => (len > 0 && sorted[0].2).then_some(0),
-        Base::Tail => (len > 0 && sorted[len as usize - 1].2).then(|| len - 1),
-        Base::FirstMatch => {
-            (0..len).find(|&i| sorted[i as usize].2 && sorted[i as usize].3 & 1 == 1)
-        }
+        Base::Tail => (len > 0 && sorted[len - 1].2).then(|| len - 1),
+        Base::FirstMatch => (0..len).find(|&i| sorted[i].2 && sorted[i].3 & 1 == 1),
         Base::LastMatch => (0..len)
             .rev()
-            .find(|&i| sorted[i as usize].2 && sorted[i as usize].3 & 1 == 1),
+            .find(|&i| sorted[i].2 && sorted[i].3 & 1 == 1),
     }?;
-    let step = if direction == Direction::Forward {
-        1
-    } else {
-        -1
-    };
-    for k in 0..i64::from(steps) {
-        let pos = anchor + step * k;
-        if pos < 0 || pos >= len || sorted[pos as usize].3 >> k & 1 == 0 {
-            return None;
+    let steps_usize = steps as usize;
+    match direction {
+        Direction::Forward => {
+            for k in 0..steps_usize {
+                let pos = anchor + k;
+                if pos >= len || (sorted[pos].3 >> k) & 1 == 0 {
+                    return None;
+                }
+            }
+            let next = anchor + steps_usize;
+            (next < len)
+                .then(|| sorted[next].1.map(str::to_owned))
+                .flatten()
+        }
+        Direction::Backward => {
+            for k in 0..steps_usize {
+                let pos = anchor.checked_sub(k)?;
+                if (sorted[pos].3 >> k) & 1 == 0 {
+                    return None;
+                }
+            }
+            let next = anchor.checked_sub(steps_usize)?;
+            sorted[next].1.map(str::to_owned)
         }
     }
-    let next = anchor + step * i64::from(steps);
-    if next < 0 || next >= len {
-        return None;
-    }
-    sorted[next as usize].1.map(str::to_owned)
 }
 
 proptest! {
@@ -600,7 +610,13 @@ proptest! {
         let mut rng = Rng(seed);
         let mut rows: Vec<(i64, i64)> = rows.into_iter().map(|(t, gap)| (t * 500_000, gap)).collect();
         rows.sort_by_key(|row| row.0);
-        let want = 1 + (1..rows.len()).filter(|&i| rows[i].0 - rows[i - 1].0 > rows[i].1).count() as i64;
+        let want = 1
+            + i64::try_from(
+                (1..rows.len())
+                    .filter(|&i| rows[i].0 - rows[i - 1].0 > rows[i].1)
+                    .count(),
+            )
+            .unwrap();
 
         let feed = |range: std::ops::Range<usize>| {
             let mut state = SessionizeBoundaryState::new();

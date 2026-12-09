@@ -189,7 +189,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     /// Mirrors the FFI combine: `target` is the left segment, `source` the right.
     fn ffi_combine(src: &SessionizeBoundaryState, tgt: &mut SessionizeBoundaryState) {

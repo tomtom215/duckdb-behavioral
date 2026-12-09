@@ -116,7 +116,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
 mod tests {
     use super::*;
     use crate::common::event::Event;
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn test_sequence_events_empty_pattern() {

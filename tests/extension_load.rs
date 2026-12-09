@@ -15,8 +15,8 @@
 //! while the unit suite was green (see `CLAUDE.md`, "E2E testing is
 //! non-negotiable").
 //!
-//! `quack_rs::testing::InMemoryDb::open_unsigned()` (new in quack-rs 0.14.0)
-//! closes that gap *inside `cargo test`*: it opens an in-memory `DuckDB` with
+//! `quack_rs_tools::testing::InMemoryDb::open_unsigned()` closes that gap
+//! *inside `cargo test`*: it opens an in-memory `DuckDB` with
 //! `allow_unsigned_extensions` enabled, so we can `LOAD` the locally-built
 //! (and therefore unsigned) artifact and assert on real query output — no
 //! external `duckdb` CLI required. This is the same end-to-end path a user hits
@@ -25,8 +25,8 @@
 //! # How it works
 //!
 //! 1. Build the release `cdylib` (`cargo build --release --lib`), once.
-//! 2. Append the `DuckDB` extension metadata footer to the raw shared library,
-//!    producing a `.duckdb_extension` (mirrors `append_extension_metadata.py`).
+//! 2. Append the `DuckDB` extension metadata footer to the raw shared library
+//!    via `quack_rs_tools::append_metadata`, producing a `.duckdb_extension`.
 //! 3. Open `InMemoryDb::open_unsigned()` and `LOAD` the artifact with the
 //!    metadata checks left on.
 //! 4. Run SQL covering all eight aggregate functions and assert on the results — the same
@@ -36,7 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use quack_rs::testing::InMemoryDb;
+use quack_rs_tools::append_metadata::{self, cli, output};
+use quack_rs_tools::testing::InMemoryDb;
 
 /// Minimum `DuckDB` C API version the extension declares (the `-dv` metadata
 /// field). For the stable `C_STRUCT` ABI this is the C API version quack-rs
@@ -50,18 +51,6 @@ const EXTENSION_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// the stable prefix of `duckdb_ext_api_v1`, so it is not pinned to one
 /// `DuckDB` release (`C_STRUCT_UNSTABLE` would be).
 const ABI_TYPE: &str = "C_STRUCT";
-
-/// The `DuckDB` platform string for the host target. `DuckDB` refuses to load
-/// an extension whose platform differs from its own, and the test does not
-/// relax that check.
-const fn duckdb_platform() -> &'static str {
-    match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
-        (true, true) => "osx_arm64",
-        (true, false) => "osx_amd64",
-        (false, true) => "linux_arm64",
-        (false, false) => "linux_amd64",
-    }
-}
 
 /// Builds the release `cdylib` (no-op if already current) and returns its path.
 fn build_release_cdylib() -> PathBuf {
@@ -78,9 +67,11 @@ fn build_release_cdylib() -> PathBuf {
 
     let target_dir =
         std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| format!("{manifest_dir}/target"));
-    // `[lib] name = "behavioral"` → `libbehavioral.{so,dylib}`.
+    // `[lib] name = "behavioral"` → `libbehavioral.{so,dylib}` or `behavioral.dll`.
     let lib_file = if cfg!(target_os = "macos") {
         "libbehavioral.dylib"
+    } else if cfg!(target_os = "windows") {
+        "behavioral.dll"
     } else {
         "libbehavioral.so"
     };
@@ -93,73 +84,60 @@ fn build_release_cdylib() -> PathBuf {
     path
 }
 
-/// Encodes a metadata field as a 32-byte, NUL-padded ASCII block.
-fn padded_field(value: &str) -> [u8; 32] {
-    assert!(
-        value.len() <= 32,
-        "metadata field {value:?} exceeds 32 bytes"
-    );
-    let mut field = [0u8; 32];
-    field[..value.len()].copy_from_slice(value.as_bytes());
-    field
-}
-
-/// Appends the `DuckDB` extension metadata footer to `raw_lib`, writing the
-/// resulting `.duckdb_extension` to `out`.
-///
-/// This is a byte-for-byte port of `extension-ci-tools`'
-/// `append_extension_metadata.py`: a WebAssembly custom-section header
-/// (`duckdb_signature`), eight 32-byte fields written FIELD8→FIELD1, and a
-/// 256-byte zero-filled signature slot.
-fn append_metadata(raw_lib: &Path, out: &Path) {
-    let mut bytes = std::fs::read(raw_lib).expect("read raw cdylib");
-
-    // ── start signature (Wasm custom section so Wasm binaries stay valid) ──
-    bytes.push(0x00); // custom section id
-    bytes.push(147); // LEB128 low byte of 531 (1 + 16 + 2 + 8*32 + 256)
-    bytes.push(4); // LEB128 high byte of 531
-    bytes.push(16); // length of the section name
-    bytes.extend_from_slice(b"duckdb_signature"); // 16-byte section name
-    bytes.push(128); // LEB128 low byte of 512
-    bytes.push(4); // LEB128 high byte of 512
-
-    // ── eight 32-byte fields, written FIELD8 (last) → FIELD1 (first) ──
-    bytes.extend_from_slice(&padded_field("")); // FIELD8 (unused)
-    bytes.extend_from_slice(&padded_field("")); // FIELD7 (unused)
-    bytes.extend_from_slice(&padded_field("")); // FIELD6 (unused)
-    bytes.extend_from_slice(&padded_field(ABI_TYPE)); // FIELD5 abi_type
-    bytes.extend_from_slice(&padded_field(EXTENSION_VERSION)); // FIELD4 ext version
-    bytes.extend_from_slice(&padded_field(DUCKDB_VERSION)); // FIELD3 duckdb version
-    bytes.extend_from_slice(&padded_field(duckdb_platform())); // FIELD2 platform
-    bytes.extend_from_slice(&padded_field("4")); // FIELD1 header signature
-
-    // ── 256-byte signature slot (unsigned → all zeroes) ──
-    bytes.extend_from_slice(&[0u8; 256]);
-
-    std::fs::write(out, &bytes).expect("write .duckdb_extension");
+/// Stamps `raw_lib` with a `DuckDB` extension metadata footer via
+/// [`quack_rs_tools::append_metadata`].
+fn stamp_extension(raw_lib: &Path, out: &Path) -> Vec<u8> {
+    let platform = cli::host_platform().expect("host target must be a supported DuckDB platform");
+    let raw_bytes = output::read_input(raw_lib).expect("read raw cdylib");
+    let args = cli::Args {
+        input: raw_lib.to_path_buf(),
+        output: out.to_path_buf(),
+        abi_type: ABI_TYPE.to_string(),
+        extension_version: EXTENSION_VERSION.to_string(),
+        duckdb_version: DUCKDB_VERSION.to_string(),
+        platform: platform.to_string(),
+        dump: false,
+        replace: false,
+        wasm: false,
+        warnings: Vec::new(),
+    };
+    let (stamped, _) = append_metadata::stamp(raw_bytes, &args).expect("stamp extension metadata");
+    stamped
 }
 
 /// Builds + signs the extension once per test process and returns its path.
 ///
 /// `cargo nextest` runs each test in its own process, so several may sign
-/// concurrently. Each writes a private temporary file and renames it over one
-/// shared name: the content is identical, a rename is atomic, and a process
-/// that already loaded the previous file keeps its own inode. (A per-pid file
-/// name instead left one 600 kB file behind per test process, per run.)
+/// concurrently. If the shared file already holds identical bytes we reuse it;
+/// otherwise we write atomically via `quack_rs_tools::append_metadata::output`.
+/// On Windows, if another process already has the shared file mapped, we reuse
+/// it when identical or fall back to a per-PID file so parallel tests never
+/// race on `LoadLibrary` locks.
 fn extension_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let raw = build_release_cdylib();
-        let tmp = raw.with_file_name(format!(
-            "behavioral.test.{}.duckdb_extension.tmp",
-            std::process::id()
-        ));
-        append_metadata(&raw, &tmp);
         // DuckDB derives the init symbol from the file name up to the first
-        // dot, so the shared name must start with the extension name.
+        // dot, so the file name must start with the extension name.
         let out = raw.with_file_name("behavioral.test.duckdb_extension");
-        std::fs::rename(&tmp, &out).expect("publish signed test extension");
-        out
+        let stamped = stamp_extension(&raw, &out);
+        if std::fs::read(&out).ok().as_deref() == Some(stamped.as_slice()) {
+            return out;
+        }
+        match output::write_atomically(&out, &stamped) {
+            Ok(()) => out,
+            Err(_) if std::fs::read(&out).ok().as_deref() == Some(stamped.as_slice()) => out,
+            Err(err) => {
+                let fallback = raw.with_file_name(format!(
+                    "behavioral.test.{}.duckdb_extension",
+                    std::process::id()
+                ));
+                output::write_atomically(&fallback, &stamped).unwrap_or_else(|fallback_err| {
+                    panic!("publish signed test extension failed ({err}; fallback: {fallback_err})")
+                });
+                fallback
+            }
+        }
     })
     .as_path()
 }
@@ -1100,7 +1078,7 @@ fn release_profile_keeps_panic_guards_effective() {
             .find(|(k, _)| *k == key)
             .map_or("", |(_, v)| *v)
     };
-    let check = quack_rs::validate::validate_release_profile(
+    let check = quack_rs_tools::validate::validate_release_profile(
         get("panic"),
         get("lto"),
         get("opt-level"),
@@ -1108,6 +1086,7 @@ fn release_profile_keeps_panic_guards_effective() {
     )
     .unwrap_or_else(|e| panic!("[profile.release] rejected: {e}"));
     assert!(check.is_fully_optimized(), "{check:?}");
+    assert_eq!(get("overflow-checks"), "true");
 }
 
 /// A NULL window skips that row, like a NULL timestamp, for both funnel

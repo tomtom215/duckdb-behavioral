@@ -390,7 +390,10 @@ impl<T: AggregateState> States<T> {
     /// holds no `T`, as for [`States::get`]. Rows of one group repeat a pointer, so the borrow is
     /// tied to `&mut self`: two references to one state cannot coexist.
     // `&mut self` is the point: it stops two `&mut T` to one state coexisting.
-    #[allow(clippy::needless_pass_by_ref_mut)]
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "exclusive &mut self borrow prevents aliasing two &mut T to the same state"
+    )]
     #[inline]
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         let handle = self.handle(i);
@@ -421,7 +424,10 @@ impl<T: AggregateState> States<T> {
     /// If both pointers are the same state, which `DuckDB` never does and
     /// which would make the two references alias.
     // `&mut Self` for the target ties the returned `&mut T` to a unique borrow.
-    #[allow(clippy::needless_pass_by_ref_mut)]
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "exclusive &mut Self borrow ties the returned &mut T to a unique borrow"
+    )]
     pub fn pair<'a>(
         source: &'a Self,
         target: &'a mut Self,
@@ -443,17 +449,17 @@ impl<T: AggregateState> States<T> {
 // ── Result vectors ───────────────────────────────────────────────────────
 
 /// Marker for a `BOOLEAN` result vector.
-pub enum BoolKind {}
+pub struct BoolKind;
 /// Marker for an `INTEGER` result vector.
-pub enum I32Kind {}
+pub struct I32Kind;
 /// Marker for a `BIGINT` result vector.
-pub enum I64Kind {}
+pub struct I64Kind;
 /// Marker for a `VARCHAR` result vector.
-pub enum VarcharKind {}
+pub struct VarcharKind;
 /// Marker for a `LIST(BOOLEAN)` result vector.
-pub enum BoolListKind {}
+pub struct BoolListKind;
 /// Marker for a `LIST(TIMESTAMP)` or `LIST(TIMESTAMPTZ)` result vector.
-pub enum TimestampListKind {}
+pub struct TimestampListKind;
 
 /// The result vector of a finalize callback, which writes `count` rows
 /// starting at `offset`. `K` is the vector's type, so only writes that fit it

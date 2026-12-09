@@ -66,8 +66,8 @@ fn time_gate(
         // No previous match timestamp; vacuously satisfied.
         return (true, false);
     };
-    let elapsed_us = event_ts.wrapping_sub(prev_ts) as u64;
-    let elapsed_seconds = (elapsed_us / MICROS_PER_SECOND as u64) as i64;
+    let elapsed_us = event_ts.wrapping_sub(prev_ts).cast_unsigned();
+    let elapsed_seconds = (elapsed_us / MICROS_PER_SECOND.cast_unsigned()).cast_signed();
     let satisfied = op.evaluate(elapsed_seconds, threshold_seconds);
     // Elapsed time is non-decreasing over later events, so skipping is only
     // useful while the gate can still (or again) hold: always for >=, >, != ;

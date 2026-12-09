@@ -367,7 +367,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
 mod tests {
     use super::*;
     use crate::sequence_next_node::{Base, Direction, NextNodeEvent};
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
     use std::sync::Arc;
 
     #[test]

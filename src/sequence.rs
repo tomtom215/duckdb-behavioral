@@ -166,7 +166,7 @@ impl SequenceState {
     ///
     /// Returns `PatternError` if the pattern string is invalid.
     pub fn finalize_count(&mut self) -> Result<i64, PatternError> {
-        Ok(self.execute(true)?.count as i64)
+        Ok(i64::try_from(self.execute(true)?.count).unwrap_or(i64::MAX))
     }
 
     /// Executes `sequence_match_events` — returns timestamps of matched `(?N)` steps.
@@ -806,7 +806,7 @@ mod proptests {
 
             for i in 0..num_events {
                 let bitmask = 1u32 << (i % 2);
-                let event = Event::new(i as i64, bitmask);
+                let event = Event::new(i64::try_from(i).unwrap(), bitmask);
                 match_state.update(event);
                 count_state.update(event);
             }
@@ -828,7 +828,7 @@ mod proptests {
             let mut state = SequenceState::new();
             state.set_pattern("(?1)");
             for i in 0..num_events {
-                state.update(Event::new(i as i64, 0u32)); // all conditions false
+                state.update(Event::new(i64::try_from(i).unwrap(), 0u32)); // all conditions false
             }
             // `update` drops events no `(?N)` step can use, so none are kept
             // and nothing can match.
@@ -849,7 +849,7 @@ mod proptests {
             state.set_pattern(&pattern);
             for i in 0..num_events {
                 let bitmask = 1u32 << cond_idx;
-                state.update(Event::new(i as i64, bitmask));
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask));
             }
             // Should match since all events satisfy the condition
             let matched = state.finalize_match().unwrap();
@@ -884,7 +884,7 @@ mod proptests {
             let mut state = SequenceState::new();
             state.set_pattern("(?32)");
             for i in 0..num_events {
-                state.update(Event::new(i as i64, 1u32)); // only bit 0
+                state.update(Event::new(i64::try_from(i).unwrap(), 1u32)); // only bit 0
             }
             let matched = state.finalize_match().unwrap();
             prop_assert!(!matched);

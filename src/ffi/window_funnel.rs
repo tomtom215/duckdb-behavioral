@@ -377,7 +377,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
     };
     for i in 0..out.count() {
         match states.get_mut(i) {
-            Some(state) => out.write(i, state.finalize() as i32),
+            Some(state) => out.write(i, i32::try_from(state.finalize()).unwrap_or(i32::MAX)),
             None => out.set_null(i),
         }
     }
@@ -444,7 +444,7 @@ mod tests {
         assert!(target.window_set);
         assert_eq!(target.window_size_us, 0);
     }
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn test_funnel_combine_window_size_propagation() {

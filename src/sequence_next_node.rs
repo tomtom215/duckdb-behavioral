@@ -299,7 +299,10 @@ impl SequenceNextNodeState {
     ///
     /// If the state cannot grow; the aggregate uses [`try_push`](Self::try_push)
     /// and reports that as a SQL error instead.
-    #[allow(clippy::needless_pass_by_value)] // the owned row is the convenient form for callers
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "taking owned NextNodeEvent is the established public convenience API"
+    )]
     pub fn update(&mut self, event: NextNodeEvent) {
         self.try_push(
             event.timestamp_us,
@@ -1775,29 +1778,30 @@ mod proptests {
 
             for i in 0..num_prefix_events {
                 state.update(NextNodeEvent {
-                    timestamp_us: i as i64,
+                    timestamp_us: i64::try_from(i).unwrap(),
                     value: Some(Arc::from(format!("prefix_{i}").as_str())),
                     base_condition: false,
                     conditions: 0,
                 });
             }
 
+            let prefix_ts = i64::try_from(num_prefix_events).unwrap();
             state.update(NextNodeEvent {
-                timestamp_us: num_prefix_events as i64,
+                timestamp_us: prefix_ts,
                 value: Some(Arc::from("start")),
                 base_condition: true,
                 conditions: 1, // event1
             });
 
             state.update(NextNodeEvent {
-                timestamp_us: (num_prefix_events as i64 + 1),
+                timestamp_us: prefix_ts + 1,
                 value: Some(Arc::from("matched")),
                 base_condition: false,
                 conditions: 2, // event2 (consecutive with event1)
             });
 
             state.update(NextNodeEvent {
-                timestamp_us: (num_prefix_events as i64 + 2),
+                timestamp_us: prefix_ts + 2,
                 value: Some(Arc::from("result")),
                 base_condition: false,
                 conditions: 0,
@@ -1818,7 +1822,7 @@ mod proptests {
 
             for i in 0..num_events {
                 state.update(NextNodeEvent {
-                    timestamp_us: i as i64,
+                    timestamp_us: i64::try_from(i).unwrap(),
                     value: Some(Arc::from(format!("evt_{i}").as_str())),
                     base_condition: false, // no base condition satisfied
                     conditions: 1,

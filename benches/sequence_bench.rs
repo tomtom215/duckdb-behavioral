@@ -6,7 +6,11 @@
 //! Measures update + finalize throughput at multiple input sizes.
 //! Tests both simple patterns (`sequence_match`) and counting patterns
 //! (`sequence_count`) to validate matcher scaling behavior.
-#![allow(missing_docs, clippy::cast_possible_truncation)]
+#![allow(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    reason = "Criterion benchmark harness uses small benchmark sizes"
+)]
 
 use behavioral::common::event::Event;
 use behavioral::sequence::SequenceState;
@@ -22,7 +26,7 @@ fn make_sequence_events(num_events: usize, num_conditions: usize) -> Vec<Event> 
             } else {
                 0u32
             };
-            Event::new((i as i64) * 1_000_000, bitmask)
+            Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask)
         })
         .collect()
 }
@@ -104,7 +108,7 @@ fn bench_sequence_combine(c: &mut Criterion) {
                     let mut s = SequenceState::new();
                     s.set_pattern("(?1)(?2)");
                     let bitmask = 1u32 << (i % 2);
-                    s.update(Event::new((i as i64) * 1_000_000, bitmask));
+                    s.update(Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask));
                     s
                 })
                 .collect();
@@ -138,7 +142,7 @@ fn bench_sequence_time_constraint(c: &mut Criterion) {
                         1 => 0b010,
                         _ => 0b100,
                     };
-                    Event::new(i as i64 * 1_000_000, bitmask)
+                    Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask)
                 })
                 .collect();
             b.iter(|| {

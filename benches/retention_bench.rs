@@ -8,7 +8,7 @@
 //! up to 1 billion elements without memory constraints.
 //!
 //! Uses Criterion with 100+ samples and 95% confidence intervals.
-#![allow(missing_docs)]
+#![allow(missing_docs, reason = "Criterion benchmark harness")]
 
 use behavioral::retention::RetentionState;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -47,7 +47,7 @@ fn bench_retention_combine(c: &mut Criterion) {
     // pre-allocate all states in a Vec. At 1B states this requires ~8GB
     // plus Criterion iteration overhead. Capped at 100M for stability.
     for &n in &[
-        100,
+        100_usize,
         1_000,
         10_000,
         100_000,
@@ -55,7 +55,7 @@ fn bench_retention_combine(c: &mut Criterion) {
         10_000_000,
         100_000_000,
     ] {
-        group.throughput(Throughput::Elements(n as u64));
+        group.throughput(Throughput::Elements(u64::try_from(n).unwrap()));
         if n >= 100_000_000 {
             group.sample_size(10);
             group.measurement_time(std::time::Duration::from_secs(60));

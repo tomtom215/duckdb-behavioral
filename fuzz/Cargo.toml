@@ -8,6 +8,7 @@
 [package]
 name = "behavioral-fuzz"
 version = "0.0.0"
+license = "MIT"
 publish = false
 edition = "2024"
 

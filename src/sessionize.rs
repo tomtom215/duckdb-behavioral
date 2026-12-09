@@ -120,7 +120,9 @@ impl SessionizeBoundaryState {
                 // naive subtraction. Feeding unordered timestamps (plain
                 // GROUP BY misuse) yields unspecified boundary counts —
                 // session IDs are only meaningful over ordered frames.
-                if timestamp_us.wrapping_sub(prev) as u64 > self.threshold_us as u64 {
+                if timestamp_us.wrapping_sub(prev).cast_unsigned()
+                    > u64::try_from(self.threshold_us).unwrap_or(0)
+                {
                     self.boundaries += 1;
                 }
                 if timestamp_us > prev {
@@ -159,8 +161,8 @@ impl SessionizeBoundaryState {
                     // frame order, so the gap is non-negative), judged by the
                     // threshold of the row that starts the right segment.
                     i64::from(
-                        other_first.wrapping_sub(self_last) as u64
-                            > other.first_threshold_us as u64,
+                        other_first.wrapping_sub(self_last).cast_unsigned()
+                            > u64::try_from(other.first_threshold_us).unwrap_or(0),
                     )
                 });
 

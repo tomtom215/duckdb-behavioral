@@ -373,7 +373,7 @@ mod tests {
         );
         assert!(quoted.ends_with("(200 bytes)"), "{quoted}");
     }
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn test_sequence_combine_preserves_events() {

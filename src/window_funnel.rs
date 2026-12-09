@@ -367,7 +367,7 @@ impl<P: PathStore> Scan<P> {
     /// timestamps, fits in `u64`; `wrapping_sub` reinterpreted as `u64` is
     /// exactly that gap.
     const fn in_window(&self, ts: i64, first: i64) -> bool {
-        ts.wrapping_sub(first) as u64 <= self.window
+        ts.wrapping_sub(first).cast_unsigned() <= self.window
     }
 
     fn offer(&mut self, level: usize, chain: &Chain<P>) {
@@ -821,7 +821,7 @@ impl WindowFunnelState {
     /// Computes the number of funnel steps reached (0..=`num_conditions`).
     #[must_use]
     pub fn finalize(&mut self) -> i64 {
-        self.evaluate::<NoPath>().0 as i64
+        i64::try_from(self.evaluate::<NoPath>().0).unwrap_or(0)
     }
 
     /// Computes the step timestamps of the chain that reached the most steps.
@@ -869,7 +869,7 @@ impl WindowFunnelState {
             levels: [Level::EMPTY; MAX_STEPS],
             dirty: 0,
             first_event: false,
-            window: self.window_size_us as u64,
+            window: u64::try_from(self.window_size_us).unwrap_or(0),
             steps,
             mode,
             strict_increase: mode.has(FunnelMode::STRICT_INCREASE)
@@ -1042,9 +1042,9 @@ mod tests {
         for i in 0..n {
             let mut conds = vec![false; n];
             conds[i] = true;
-            state.update(make_event((i as i64) * 1_000_000, &conds), n);
+            state.update(make_event(i64::try_from(i).unwrap() * 1_000_000, &conds), n);
         }
-        assert_eq!(state.finalize(), n as i64);
+        assert_eq!(state.finalize(), i64::try_from(n).unwrap());
     }
 
     // --- StrictOrder mode tests ---
@@ -1974,11 +1974,11 @@ mod proptests {
             state.window_size_us = i64::MAX;
             for i in 0..num_events {
                 let bitmask = 1u32 << (i % num_conditions);
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
             prop_assert!(result >= 0);
-            prop_assert!(result <= num_conditions as i64);
+            prop_assert!(result <= i64::try_from(num_conditions).unwrap());
         }
 
         #[test]
@@ -2000,10 +2000,10 @@ mod proptests {
             state.window_size_us = window_us;
             for i in 0..num_conditions {
                 let bitmask = 1u32 << i;
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
-            prop_assert_eq!(result, num_conditions as i64);
+            prop_assert_eq!(result, i64::try_from(num_conditions).unwrap());
         }
 
         // --- 32-condition property tests ---
@@ -2017,11 +2017,11 @@ mod proptests {
             state.window_size_us = i64::MAX;
             for i in 0..num_events {
                 let bitmask = 1u32 << (i % num_conditions);
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
             prop_assert!(result >= 0);
-            prop_assert!(result <= num_conditions as i64);
+            prop_assert!(result <= i64::try_from(num_conditions).unwrap());
         }
 
         #[test]
@@ -2033,10 +2033,10 @@ mod proptests {
             state.window_size_us = i64::MAX;
             for i in 0..num_conditions {
                 let bitmask = 1u32 << i;
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
-            prop_assert_eq!(result, num_conditions as i64);
+            prop_assert_eq!(result, i64::try_from(num_conditions).unwrap());
         }
 
     }
@@ -2255,7 +2255,7 @@ mod finalize_events_tests {
             let steps = a.finalize();
             let timestamps = b.finalize_events();
             assert_eq!(
-                timestamps.len() as i64,
+                i64::try_from(timestamps.len()).unwrap(),
                 steps,
                 "scenario {idx}: length must equal finalize() step count"
             );

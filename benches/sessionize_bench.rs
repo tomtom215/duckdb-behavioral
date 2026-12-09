@@ -8,7 +8,7 @@
 //! elements without memory constraints.
 //!
 //! Uses Criterion with 100+ samples and 95% confidence intervals.
-#![allow(missing_docs)]
+#![allow(missing_docs, reason = "Criterion benchmark harness")]
 
 use behavioral::sessionize::SessionizeBoundaryState;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -18,7 +18,7 @@ fn bench_sessionize_update(c: &mut Criterion) {
     let mut group = c.benchmark_group("sessionize_update");
 
     for &n in &[
-        100,
+        100_u32,
         1_000,
         10_000,
         100_000,
@@ -27,7 +27,7 @@ fn bench_sessionize_update(c: &mut Criterion) {
         100_000_000,
         1_000_000_000,
     ] {
-        group.throughput(Throughput::Elements(n as u64));
+        group.throughput(Throughput::Elements(u64::from(n)));
         if n >= 100_000_000 {
             group.sample_size(10);
             group.measurement_time(std::time::Duration::from_secs(30));
@@ -60,7 +60,7 @@ fn bench_sessionize_combine(c: &mut Criterion) {
     // benchmarks pre-allocate all states in a Vec. At 1B states this requires
     // ~32GB which exceeds available RAM. Capped at 100M (3.2GB).
     for &n in &[
-        100,
+        100_u32,
         1_000,
         10_000,
         100_000,
@@ -68,7 +68,7 @@ fn bench_sessionize_combine(c: &mut Criterion) {
         10_000_000,
         100_000_000,
     ] {
-        group.throughput(Throughput::Elements(n as u64));
+        group.throughput(Throughput::Elements(u64::from(n)));
         if n >= 100_000_000 {
             group.sample_size(10);
             group.measurement_time(std::time::Duration::from_secs(30));
