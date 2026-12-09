@@ -33,7 +33,7 @@ use std::sync::Arc;
 use crate::common::event::{Event, sort_events};
 use crate::common::timestamp::TimestampUnit;
 use crate::pattern::executor::{
-    MatchResult, execute_pattern_events_with_unit, execute_pattern_with_unit,
+    MatchResult, PreparedPattern, execute_prepared_events_into, execute_prepared_with_unit,
 };
 use crate::pattern::parser::{CompiledPattern, PatternError, parse_pattern};
 
@@ -51,10 +51,10 @@ pub struct SequenceState {
     /// Pattern string. Shared (`Arc`) by every state of a query that received
     /// it from the same chunk, so a group costs no allocation for it.
     pub pattern_str: Option<Arc<str>>,
-    /// Cached compiled pattern (set with the pattern by
-    /// [`set_compiled_pattern`](Self::set_compiled_pattern), or compiled on
-    /// first use in finalize).
-    compiled_pattern: Option<Arc<CompiledPattern>>,
+    /// Cached pre-normalized pattern (set with the pattern by
+    /// [`set_compiled_pattern`](Self::set_compiled_pattern) or FFI, or compiled
+    /// on first use in finalize).
+    prepared_pattern: Option<Arc<PreparedPattern>>,
     /// Whether this state observed at least one row with a non-`NULL`
     /// timestamp (even if all boolean conditions on that row were false).
     /// Allows the FFI layer to validate & record patterns on `NULL`-timestamp
@@ -74,7 +74,7 @@ impl SequenceState {
         Self {
             events: smallvec::SmallVec::new_const(),
             pattern_str: None,
-            compiled_pattern: None,
+            prepared_pattern: None,
             has_valid_row: false,
             timestamp_unit: TimestampUnit::Micros,
         }
@@ -92,15 +92,31 @@ impl SequenceState {
     pub fn set_compiled_pattern(&mut self, pattern: &Arc<str>, compiled: &Arc<CompiledPattern>) {
         if self.pattern_str.is_none() {
             self.pattern_str = Some(Arc::clone(pattern));
-            self.compiled_pattern = Some(Arc::clone(compiled));
+            self.prepared_pattern = Some(Arc::new(PreparedPattern::new(compiled)));
         }
     }
 
-    /// Replaces the pattern with an equal one (same text) shared elsewhere.
-    pub(crate) fn replace_pattern(&mut self, pattern: &Arc<str>, compiled: &Arc<CompiledPattern>) {
-        debug_assert_eq!(self.pattern_str.as_deref(), Some(&**pattern));
-        self.pattern_str = Some(Arc::clone(pattern));
-        self.compiled_pattern = Some(Arc::clone(compiled));
+    /// Sets the pattern string together with a shared pre-normalized plan.
+    /// Ignored if a pattern is already set.
+    #[inline]
+    pub(crate) fn set_prepared_pattern(
+        &mut self,
+        pattern: &Arc<str>,
+        prepared: &Arc<PreparedPattern>,
+    ) {
+        if self.pattern_str.is_none() {
+            self.pattern_str = Some(Arc::clone(pattern));
+            self.prepared_pattern = Some(Arc::clone(prepared));
+        }
+    }
+
+    /// Populates `prepared_pattern` if missing without replacing `pattern_str`
+    /// (avoiding unnecessary atomic refcount churn when the text already matches).
+    #[inline]
+    pub(crate) fn ensure_prepared_pattern(&mut self, prepared: &Arc<PreparedPattern>) {
+        if self.prepared_pattern.is_none() {
+            self.prepared_pattern = Some(Arc::clone(prepared));
+        }
     }
 
     /// Adds an event to the state.
@@ -123,15 +139,15 @@ impl SequenceState {
         let mut events = smallvec::SmallVec::with_capacity(self.events.len() + other.events.len());
         events.extend_from_slice(&self.events);
         events.extend_from_slice(&other.events);
-        let (pattern_str, compiled_pattern) = if self.pattern_str.is_some() {
-            (self.pattern_str.clone(), self.compiled_pattern.clone())
+        let (pattern_str, prepared_pattern) = if self.pattern_str.is_some() {
+            (self.pattern_str.clone(), self.prepared_pattern.clone())
         } else {
-            (other.pattern_str.clone(), other.compiled_pattern.clone())
+            (other.pattern_str.clone(), other.prepared_pattern.clone())
         };
         Self {
             events,
             pattern_str,
-            compiled_pattern,
+            prepared_pattern,
             has_valid_row: self.has_valid_row || other.has_valid_row,
             timestamp_unit: self.timestamp_unit.combine(other.timestamp_unit),
         }
@@ -155,24 +171,34 @@ impl SequenceState {
         self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
         if self.pattern_str.is_none() {
             self.pattern_str.clone_from(&other.pattern_str);
-            self.compiled_pattern.clone_from(&other.compiled_pattern);
+            self.prepared_pattern.clone_from(&other.prepared_pattern);
+        } else if self.prepared_pattern.is_none() {
+            self.prepared_pattern.clone_from(&other.prepared_pattern);
         }
+    }
+
+    /// Ensures `prepared_pattern` is compiled from `pattern_str`.
+    fn prepare(&mut self) -> Result<&PreparedPattern, PatternError> {
+        if self.prepared_pattern.is_none() {
+            let pattern_str = self.pattern_str.as_deref().unwrap_or("");
+            let compiled = parse_pattern(pattern_str)?;
+            self.prepared_pattern = Some(Arc::new(PreparedPattern::new(&compiled)));
+        }
+        Ok(self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above"))
     }
 
     /// Compiles the pattern and executes it against the sorted event stream.
     fn execute(&mut self, count_all: bool) -> Result<MatchResult, PatternError> {
         sort_events(&mut self.events);
-
-        if self.compiled_pattern.is_none() {
-            let pattern_str = self.pattern_str.as_deref().unwrap_or("");
-            self.compiled_pattern = Some(Arc::new(parse_pattern(pattern_str)?));
-        }
-
-        let pattern = self
-            .compiled_pattern
-            .as_ref()
-            .expect("compiled_pattern was set on the line above");
-        execute_pattern_with_unit(pattern, &self.events, count_all, self.timestamp_unit)
+        self.prepare()?;
+        let prepared = self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above");
+        execute_prepared_with_unit(prepared, &self.events, count_all, self.timestamp_unit)
     }
 
     /// Executes `sequence_match` — returns true if the pattern matches.
@@ -193,6 +219,18 @@ impl SequenceState {
         Ok(i64::try_from(self.execute(true)?.count).unwrap_or(i64::MAX))
     }
 
+    /// Executes `sequence_match_events`, writing matched step timestamps into
+    /// `out` so the FFI finalize loop can reuse one buffer across all groups.
+    pub(crate) fn finalize_events_into(&mut self, out: &mut Vec<i64>) -> Result<(), PatternError> {
+        sort_events(&mut self.events);
+        self.prepare()?;
+        let prepared = self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above");
+        execute_prepared_events_into(prepared, &self.events, self.timestamp_unit, out)
+    }
+
     /// Executes `sequence_match_events` — returns timestamps of matched `(?N)` steps.
     ///
     /// Returns a vector of timestamps, one per `(?N)` condition step in the pattern.
@@ -203,18 +241,9 @@ impl SequenceState {
     ///
     /// Returns `PatternError` if the pattern string is invalid.
     pub fn finalize_events(&mut self) -> Result<Vec<i64>, PatternError> {
-        sort_events(&mut self.events);
-
-        if self.compiled_pattern.is_none() {
-            let pattern_str = self.pattern_str.as_deref().unwrap_or("");
-            self.compiled_pattern = Some(Arc::new(parse_pattern(pattern_str)?));
-        }
-
-        let pattern = self
-            .compiled_pattern
-            .as_ref()
-            .expect("compiled_pattern was set on the line above");
-        execute_pattern_events_with_unit(pattern, &self.events, self.timestamp_unit)
+        let mut out = Vec::new();
+        self.finalize_events_into(&mut out)?;
+        Ok(out)
     }
 }
 
@@ -485,17 +514,17 @@ mod tests {
         b.update(make_event(200, &[false, true]));
 
         a.combine_in_place(&b);
-        // a already had a pattern, so its compiled form is kept (dropping it
+        // a already had a pattern, so its prepared form is kept (dropping it
         // would still give the right answer, but recompile for no reason).
-        assert!(a.compiled_pattern.is_some());
+        assert!(a.prepared_pattern.is_some());
         assert!(a.finalize_match().unwrap());
 
-        // API-1: `combine` preserves `compiled_pattern` just like `combine_in_place`.
+        // API-1: `combine` preserves `prepared_pattern` just like `combine_in_place`.
         let combined = a.combine(&b);
-        assert!(combined.compiled_pattern.is_some());
+        assert!(combined.prepared_pattern.is_some());
         let empty = SequenceState::new();
         let from_other = empty.combine(&a);
-        assert!(from_other.compiled_pattern.is_some());
+        assert!(from_other.prepared_pattern.is_some());
         assert!(from_other.has_valid_row);
     }
 

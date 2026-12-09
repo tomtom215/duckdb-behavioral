@@ -166,7 +166,7 @@ probed dynamically at load time) are all accepted via native overloads:
 |---|---|
 | Update | O(1) amortized (inline for `<= 10 B` values; appends external bytes for `> 10 B` values) |
 | Combine | O(m) where m = events (plus external value bytes for `> 10 B` values) in the other state |
-| Finalize | O(n log n) sort (O(n) when the events arrive ordered), then an O(n) scan for the anchor and an O(k) chain check, where n = events, k = event conditions |
+| Finalize | O(n) anchor scan and top-K selection under `(timestamp, value, base_condition, conditions)` (read-only zero-swap stack scan for `k <= 4`; in-place partition + `select_nth_unstable_by` + O(k log k) sort for `5 <= k <= 32`), plus O(k) chain check, where n = events, k = event conditions |
 | Space | O(n) -- one 24-byte `StoredEvent` per event (`<= 10 B` strings inline), plus external value bytes only for `> 10 B` values |
 
 Note: Unlike the other event-collecting functions, which store a 16-byte `Copy`

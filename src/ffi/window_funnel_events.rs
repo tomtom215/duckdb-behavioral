@@ -230,9 +230,13 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
             info, source, result, count, offset,
         )
     };
+    let mut buf = Vec::new();
     for i in 0..out.count() {
         match states.get_mut(i) {
-            Some(state) => out.push(i, &state.finalize_events()),
+            Some(state) => {
+                state.finalize_events_into(&mut buf);
+                out.push(i, &buf);
+            }
             None => out.set_null(i),
         }
     }

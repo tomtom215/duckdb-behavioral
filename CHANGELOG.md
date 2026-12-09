@@ -159,16 +159,34 @@ Windows testing, and `fuzz/` `cargo-deny` auditing.
   - `sequence_match_events` runs lightweight forward reachability first,
     avoiding multi-level feasibility allocation when no chain (or only step 0)
     is reached.
+  - `sequence_*` uses an 8-slot thread-local MRU pattern cache (`<= 1,024 B`
+    patterns) so repeated chunks reuse the same `Arc` pointers (`Arc::ptr_eq`
+    hits in 1 cycle with zero per-row atomic refcount replacement), stores a
+    pre-normalized `PreparedPattern` on `SequenceState` (same 80 B `FfiState`),
+    keeps `Matcher` scratch buffers (`Bits`, `NextTrue::U32`, `levels`,
+    `StepCursor`) stack-inline via `SmallVec` for `<= 63` filtered events, and
+    reuses a single `Vec<i64>` buffer across finalize rows in
+    `window_funnel_events` and `sequence_match_events` (`1.14x–1.29x` faster on
+    10M-row / 100k-group in-memory SQL at 4 threads).
   - `sequence_next_node` stores `<= 10 B` UTF-8 values directly inline inside
     its 24-byte `Copy` `StoredEvent` record (spilling only `> 10 B` values to
     its per-state `String` buffer with adjacent deduplication), keeps the first
     2 events inline in `SmallVec<[StoredEvent; 2]>` (`SequenceNextNodeState` =
-    96 B, `FfiState` = 104 B), emits zero-copy `finalize_str()` (feeding
-    `quack-rs 0.21.0` inline `<= 12 B` `write_varchar`), and batches updates
-    with `states.run_end`. Measured on DuckDB 2.0.1 LTS: `1.434 s → 0.875 s`
-    (`1.64x` vs v0.11.0 / `1.83x` vs `v0.12-pre`) on 10M rows in 100k groups,
-    `3.42x` on 1M tiny 2-row groups (`0.978 s → 0.286 s`), and `+45.50 MB →
-    +0.00 MB/query` `LIMIT 10` RSS leak on 1–2 event `<= 10 B` groups.
+    96 B, `FfiState` = 104 B), replaces full `O(N log N)` sorting in
+    `finalize_str()` with `O(N)` anchor + top-K selection across all 6 valid
+    `(Direction, Base)` pairs (read-only zero-swap stack scan for `k <= 4`;
+    partition + `select_nth_unstable_by` for `k > 4`), emits zero-copy
+    `finalize_str()` (feeding `quack-rs 0.21.0` inline `<= 12 B`
+    `write_varchar`), and batches updates with `states.run_end`. First-spill
+    growth jumps directly to 8 slots (`window_funnel` / `sequence_*`) or 16
+    slots (`sequence_next_node`) with exact `+1` OOM fallback. Measured on
+    DuckDB 2.0.1 LTS (`scripts/bench-sql.sh`, 10M rows in 100k groups, 4
+    threads): `sequence_next_node` drops from `1.434 s` (`v0.11.0`) / `1.605 s`
+    (`v0.12-pre`) to `0.787 s` (`0.875 s` in Session 24), `sequence_count` to
+    `0.533 s`, `sequence_match_events` to `0.500 s`, 1M tiny 2-row
+    `sequence_next_node` groups improve `3.42x` (`0.978 s → 0.286 s`), and
+    `LIMIT 10` RSS leak on 1–2 event `<= 10 B` groups drops `+45.50 MB →
+    +0.00 MB/query`.
   - Enabled `smallvec`'s `union` feature and packed `SessionizeBoundaryState`
     (`has_valid_ts: bool`, `Copy`) from 64 B to 48 B (`FfiState` = 56 B, single
     64-byte cache line). All five `FfiState<T>` layouts live inline inside

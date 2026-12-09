@@ -256,9 +256,10 @@ impl StoredEvent {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SequenceNextNodeState {
-    /// Collected events. Sorted by `(timestamp, value, ..)` in finalize.
-    /// The first two live inline so tiny 1–2 event groups (and short `<= 10 B`
-    /// values) make zero heap allocations and leak nothing on `LIMIT`.
+    /// Collected events, queried in O(N) by `(timestamp, value, base_condition,
+    /// conditions)` in finalize. The first two live inline so tiny 1–2 event
+    /// groups (and short `<= 10 B` values) make zero heap allocations and leak
+    /// nothing on `LIMIT`.
     events: smallvec::SmallVec<[StoredEvent; 2]>,
     /// The events' values, back to back (valid UTF-8, see the module docs).
     values: String,
@@ -379,12 +380,24 @@ impl SequenceNextNodeState {
     }
 
     /// Cold allocation path for growing `self.events` by at least 1 slot.
+    ///
+    /// Jumps straight to 16 slots (384 B) on the first heap spill from inline
+    /// storage to skip `2 -> 4 -> 8 -> 16` realloc churn across parallel
+    /// partial states, falling back to `+1` under extreme memory pressure.
     #[cold]
     #[inline(never)]
     fn reserve_one_event(&mut self) -> Result<(), StoreError> {
-        self.events
-            .try_reserve(1)
-            .map_err(|_| StoreError::OutOfMemory)
+        let want = if self.events.spilled() {
+            1
+        } else {
+            16usize.saturating_sub(self.events.len()).max(1)
+        };
+        if self.events.try_reserve(want).is_err()
+            && (want == 1 || self.events.try_reserve(1).is_err())
+        {
+            return Err(StoreError::OutOfMemory);
+        }
+        Ok(())
     }
 
     /// Cold allocation path for growing `self.values` to fit `len` bytes.
@@ -600,20 +613,44 @@ impl SequenceNextNodeState {
     /// (forward) / before (backward) the chain. If the anchor's chain does not
     /// match, the result is `None` — there is no retry at other anchors.
     ///
+    /// Uses O(N) anchor and top-K selection under the total order
+    /// `(timestamp, value, base_condition, conditions)` instead of a full
+    /// O(N log N) sort, with a read-only zero-swap fast path for `num_steps <= 4`.
+    ///
     /// Returns `None` if no match is found or no adjacent event exists.
     pub fn finalize_str(&mut self) -> Option<&str> {
-        if self.events.is_empty() || self.num_steps == 0 {
+        let k = self.num_steps;
+        let n = self.events.len();
+        if k == 0 || k > crate::common::event::MAX_EVENT_CONDITIONS || n <= k {
             return None;
         }
 
-        // Sort events by (timestamp, value)
-        self.sort_events();
-
         let direction = self.direction.unwrap_or(Direction::Forward);
         let base = self.base.unwrap_or(Base::FirstMatch);
+        if matches!(
+            (direction, base),
+            (Direction::Forward, Base::Tail) | (Direction::Backward, Base::Head)
+        ) {
+            return None;
+        }
 
-        let base_idx = self.base_index(base)?;
-        self.next_node_str(base_idx, direction)
+        let anchor_idx = self.find_anchor_index(base)?;
+        let anchor = self.events[anchor_idx];
+        // The anchor itself must satisfy both `base_condition` and step 0
+        // (`event1`). For `FirstMatch`/`LastMatch` this already holds; for
+        // `Head`/`Tail` checking here rejects non-matching groups in one O(N)
+        // read-only pass with zero swaps.
+        if !anchor.base_condition || (anchor.conditions & 1 == 0) {
+            return None;
+        }
+
+        if k <= 4 {
+            let next_idx = self.select_small_chain(anchor_idx, direction, base, k)?;
+            return self.value_of(&self.events[next_idx]);
+        }
+
+        let next_idx = self.select_large_chain(anchor_idx, direction, base, k)?;
+        self.value_of(&self.events[next_idx])
     }
 
     /// Executes the sequence matching and returns the next node's value as an
@@ -623,8 +660,7 @@ impl SequenceNextNodeState {
         self.finalize_str().map(str::to_owned)
     }
 
-    /// Sorts events by `(timestamp, value, base_condition, conditions)`
-    /// ascending, with presorted detection.
+    /// Total ordering on stored events: `(timestamp, value, base_condition, conditions)`.
     ///
     /// `ClickHouse` stable-sorts by `(timestamp, value)` and leaves events
     /// equal on both in arrival order, so its result can change with row
@@ -632,44 +668,299 @@ impl SequenceNextNodeState {
     /// the order total, so the result never depends on arrival order. `None`
     /// values order before all strings, and strings by their bytes (which is
     /// `str` order).
-    fn sort_events(&mut self) {
-        let Self { events, values, .. } = self;
-        // Compare `timestamp_us` first and touch `values` only on timestamp
-        // ties: in typical event streams >99% of comparisons differ on
-        // timestamp, avoiding bounds checks and string loads during both the
-        // presorted check and `sort_unstable_by`.
-        let cmp = |a: &StoredEvent, b: &StoredEvent| -> std::cmp::Ordering {
-            a.timestamp_us.cmp(&b.timestamp_us).then_with(|| {
-                let val_ord =
-                    if a.is_external() && b.is_external() && a.payload[0..8] == b.payload[0..8] {
-                        std::cmp::Ordering::Equal
-                    } else {
-                        a.value_bytes(values).cmp(&b.value_bytes(values))
-                    };
-                val_ord
-                    .then_with(|| a.base_condition.cmp(&b.base_condition))
-                    .then_with(|| a.conditions.cmp(&b.conditions))
-            })
-        };
-        if events
-            .windows(2)
-            .all(|w| w[0].timestamp_us < w[1].timestamp_us || cmp(&w[0], &w[1]).is_le())
-        {
-            return;
-        }
-        events.sort_unstable_by(cmp);
+    #[inline]
+    fn cmp_events(a: &StoredEvent, b: &StoredEvent, values: &str) -> std::cmp::Ordering {
+        a.timestamp_us.cmp(&b.timestamp_us).then_with(|| {
+            let val_ord =
+                if a.is_external() && b.is_external() && a.payload[0..8] == b.payload[0..8] {
+                    std::cmp::Ordering::Equal
+                } else {
+                    a.value_bytes(values).cmp(&b.value_bytes(values))
+                };
+            val_ord
+                .then_with(|| a.base_condition.cmp(&b.base_condition))
+                .then_with(|| a.conditions.cmp(&b.conditions))
+        })
     }
 
-    /// Selects the base (anchor) index, mirroring `ClickHouse`'s
-    /// `getBaseIndex`:
-    ///
-    /// - `head` / `tail`: the literal first/last event in sorted order, which
-    ///   must itself satisfy the base condition — otherwise no match.
-    /// - `first_match` / `last_match`: the first/last event satisfying both
-    ///   the base condition **and** `event1`.
-    fn base_index(&self, base: Base) -> Option<usize> {
-        let n = self.events.len();
+    /// Finds the anchor index in one read-only O(N) scan under [`Self::cmp_events`].
+    fn find_anchor_index(&self, base: Base) -> Option<usize> {
+        let events = &self.events;
+        let values = &self.values;
         match base {
+            Base::Head => {
+                let mut best = 0usize;
+                for (i, ev) in events.iter().enumerate().skip(1) {
+                    let cur = &events[best];
+                    if ev.timestamp_us < cur.timestamp_us
+                        || (ev.timestamp_us == cur.timestamp_us
+                            && Self::cmp_events(ev, cur, values).is_lt())
+                    {
+                        best = i;
+                    }
+                }
+                Some(best)
+            }
+            Base::Tail => {
+                let mut best = 0usize;
+                for (i, ev) in events.iter().enumerate().skip(1) {
+                    let cur = &events[best];
+                    if ev.timestamp_us > cur.timestamp_us
+                        || (ev.timestamp_us == cur.timestamp_us
+                            && Self::cmp_events(ev, cur, values).is_gt())
+                    {
+                        best = i;
+                    }
+                }
+                Some(best)
+            }
+            Base::FirstMatch => {
+                let mut best: Option<usize> = None;
+                for (i, ev) in events.iter().enumerate() {
+                    if !ev.base_condition || (ev.conditions & 1 == 0) {
+                        continue;
+                    }
+                    match best {
+                        None => best = Some(i),
+                        Some(b) => {
+                            let cur = &events[b];
+                            if ev.timestamp_us < cur.timestamp_us
+                                || (ev.timestamp_us == cur.timestamp_us
+                                    && Self::cmp_events(ev, cur, values).is_lt())
+                            {
+                                best = Some(i);
+                            }
+                        }
+                    }
+                }
+                best
+            }
+            Base::LastMatch => {
+                let mut best: Option<usize> = None;
+                for (i, ev) in events.iter().enumerate() {
+                    if !ev.base_condition || (ev.conditions & 1 == 0) {
+                        continue;
+                    }
+                    match best {
+                        None => best = Some(i),
+                        Some(b) => {
+                            let cur = &events[b];
+                            if ev.timestamp_us > cur.timestamp_us
+                                || (ev.timestamp_us == cur.timestamp_us
+                                    && Self::cmp_events(ev, cur, values).is_gt())
+                            {
+                                best = Some(i);
+                            }
+                        }
+                    }
+                }
+                best
+            }
+        }
+    }
+
+    /// Whether `ev` (at `i != anchor_idx`) lies on the target side of `anchor`
+    /// in sorted order, accounting for exact tie placement (`FirstMatch` picks
+    /// the first copy of a tied anchor; `LastMatch` picks the last copy).
+    #[inline]
+    fn is_on_target_side(
+        ev: &StoredEvent,
+        anchor: &StoredEvent,
+        values: &str,
+        direction: Direction,
+        base: Base,
+    ) -> bool {
+        match (direction, base) {
+            (Direction::Forward, Base::Head) | (Direction::Backward, Base::Tail) => true,
+            (Direction::Forward, Base::FirstMatch) => {
+                ev.timestamp_us > anchor.timestamp_us
+                    || (ev.timestamp_us == anchor.timestamp_us
+                        && Self::cmp_events(ev, anchor, values).is_ge())
+            }
+            (Direction::Forward, Base::LastMatch) => {
+                ev.timestamp_us > anchor.timestamp_us
+                    || (ev.timestamp_us == anchor.timestamp_us
+                        && Self::cmp_events(ev, anchor, values).is_gt())
+            }
+            (Direction::Backward, Base::LastMatch) => {
+                ev.timestamp_us < anchor.timestamp_us
+                    || (ev.timestamp_us == anchor.timestamp_us
+                        && Self::cmp_events(ev, anchor, values).is_le())
+            }
+            (Direction::Backward, Base::FirstMatch) => {
+                ev.timestamp_us < anchor.timestamp_us
+                    || (ev.timestamp_us == anchor.timestamp_us
+                        && Self::cmp_events(ev, anchor, values).is_lt())
+            }
+            _ => false,
+        }
+    }
+
+    /// Read-only O(N) top-K selection for `k <= 4` (`best` fits in registers /
+    /// L1 stack, performing zero writes to `self.events`).
+    fn select_small_chain(
+        &self,
+        anchor_idx: usize,
+        direction: Direction,
+        base: Base,
+        k: usize,
+    ) -> Option<usize> {
+        let events = &self.events;
+        let values = &self.values;
+        let anchor = events[anchor_idx];
+        let mut best = [0usize; 4];
+        let mut found = 0usize;
+
+        match direction {
+            Direction::Forward => {
+                for (i, ev) in events.iter().enumerate() {
+                    if i == anchor_idx
+                        || !Self::is_on_target_side(ev, &anchor, values, direction, base)
+                    {
+                        continue;
+                    }
+                    if found == k {
+                        let worst = &events[best[k - 1]];
+                        if ev.timestamp_us > worst.timestamp_us
+                            || (ev.timestamp_us == worst.timestamp_us
+                                && !Self::cmp_events(ev, worst, values).is_lt())
+                        {
+                            continue;
+                        }
+                    }
+                    let mut pos = if found < k {
+                        let p = found;
+                        found += 1;
+                        p
+                    } else {
+                        k - 1
+                    };
+                    while pos > 0 && Self::cmp_events(ev, &events[best[pos - 1]], values).is_lt() {
+                        best[pos] = best[pos - 1];
+                        pos -= 1;
+                    }
+                    best[pos] = i;
+                }
+            }
+            Direction::Backward => {
+                for (i, ev) in events.iter().enumerate() {
+                    if i == anchor_idx
+                        || !Self::is_on_target_side(ev, &anchor, values, direction, base)
+                    {
+                        continue;
+                    }
+                    if found == k {
+                        let worst = &events[best[k - 1]];
+                        if ev.timestamp_us < worst.timestamp_us
+                            || (ev.timestamp_us == worst.timestamp_us
+                                && !Self::cmp_events(ev, worst, values).is_gt())
+                        {
+                            continue;
+                        }
+                    }
+                    let mut pos = if found < k {
+                        let p = found;
+                        found += 1;
+                        p
+                    } else {
+                        k - 1
+                    };
+                    while pos > 0 && Self::cmp_events(ev, &events[best[pos - 1]], values).is_gt() {
+                        best[pos] = best[pos - 1];
+                        pos -= 1;
+                    }
+                    best[pos] = i;
+                }
+            }
+        }
+
+        if found < k {
+            return None;
+        }
+        for step in 1..k {
+            if (events[best[step - 1]].conditions >> step) & 1 == 0 {
+                return None;
+            }
+        }
+        Some(best[k - 1])
+    }
+
+    /// General O(N) partition + `select_nth_unstable_by` path for `k > 4`.
+    fn select_large_chain(
+        &mut self,
+        anchor_idx: usize,
+        direction: Direction,
+        base: Base,
+        k: usize,
+    ) -> Option<usize> {
+        let n = self.events.len();
+        self.events.swap(0, anchor_idx);
+        let anchor = self.events[0];
+        let values = &self.values;
+
+        let mut write = 1usize;
+        for read in 1..n {
+            if Self::is_on_target_side(&self.events[read], &anchor, values, direction, base) {
+                if write != read {
+                    self.events.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        let m = write - 1;
+        if m < k {
+            return None;
+        }
+
+        let candidates = &mut self.events[1..=m];
+        match direction {
+            Direction::Forward => {
+                if m > k {
+                    candidates.select_nth_unstable_by(k - 1, |a, b| Self::cmp_events(a, b, values));
+                }
+                candidates[..k].sort_unstable_by(|a, b| Self::cmp_events(a, b, values));
+                for step in 1..k {
+                    if (candidates[step - 1].conditions >> step) & 1 == 0 {
+                        return None;
+                    }
+                }
+                Some(k)
+            }
+            Direction::Backward => {
+                let split = m - k;
+                if split > 0 {
+                    candidates.select_nth_unstable_by(split, |a, b| Self::cmp_events(a, b, values));
+                }
+                candidates[split..].sort_unstable_by(|a, b| Self::cmp_events(a, b, values));
+                for step in 1..k {
+                    if (candidates[m - step].conditions >> step) & 1 == 0 {
+                        return None;
+                    }
+                }
+                Some(1 + split)
+            }
+        }
+    }
+    /// Sorts events in-place by [`Self::cmp_events`] (test-only oracle helper).
+    #[cfg(test)]
+    fn sort_events(&mut self) {
+        let Self { events, values, .. } = self;
+        events.sort_unstable_by(|a, b| Self::cmp_events(a, b, values));
+    }
+
+    /// Reference full-sort implementation of [`Self::finalize_str`] used to
+    /// verify the O(N) selection paths across all `(Direction, Base)` pairs.
+    #[cfg(test)]
+    fn finalize_str_reference_sort(&mut self) -> Option<&str> {
+        let max_cond = crate::common::event::MAX_EVENT_CONDITIONS;
+        if self.events.is_empty() || self.num_steps == 0 || self.num_steps > max_cond {
+            return None;
+        }
+        self.sort_events();
+        let direction = self.direction.unwrap_or(Direction::Forward);
+        let base = self.base.unwrap_or(Base::FirstMatch);
+        let n = self.events.len();
+        let base_idx = match base {
             Base::Head => self.events[0].base_condition.then_some(0),
             Base::Tail => self.events[n - 1].base_condition.then_some(n - 1),
             Base::FirstMatch => (0..n)
@@ -677,42 +968,23 @@ impl SequenceNextNodeState {
             Base::LastMatch => (0..n)
                 .rev()
                 .find(|&i| self.events[i].base_condition && self.events[i].conditions & 1 != 0),
-        }
-    }
-
-    /// Matches the event chain at consecutive positions and returns the
-    /// adjacent node's value as a zero-copy borrow, mirroring `ClickHouse`'s
-    /// `getNextNodeIndex`: `eventK` must hold at position `base + k` (forward)
-    /// or `base - k` (backward); on a full match the value at
-    /// `base ± num_steps` is returned, or `None` when the chain runs past
-    /// either end.
-    fn next_node_str(&self, base_idx: usize, direction: Direction) -> Option<&str> {
-        let n = self.events.len();
-        let max_cond = crate::common::event::MAX_EVENT_CONDITIONS;
-        if self.num_steps > max_cond {
-            return None;
-        }
+        }?;
         match direction {
             Direction::Forward => {
                 for step in 0..self.num_steps {
                     let pos = base_idx + step;
-                    if step >= max_cond
-                        || pos >= n
-                        || (self.events[pos].conditions >> step) & 1 == 0
-                    {
+                    if pos >= n || (self.events[pos].conditions >> step) & 1 == 0 {
                         return None;
                     }
                 }
                 let next = base_idx + self.num_steps;
-                if next < n {
-                    self.value_of(&self.events[next])
-                } else {
-                    None
-                }
+                (next < n)
+                    .then(|| self.value_of(&self.events[next]))
+                    .flatten()
             }
             Direction::Backward => {
                 for step in 0..self.num_steps {
-                    if step >= max_cond || step > base_idx {
+                    if step > base_idx {
                         return None;
                     }
                     let pos = base_idx - step;
@@ -720,11 +992,9 @@ impl SequenceNextNodeState {
                         return None;
                     }
                 }
-                if base_idx >= self.num_steps {
-                    self.value_of(&self.events[base_idx - self.num_steps])
-                } else {
-                    None
-                }
+                (base_idx >= self.num_steps)
+                    .then(|| self.value_of(&self.events[base_idx - self.num_steps]))
+                    .flatten()
             }
         }
     }
@@ -2181,6 +2451,66 @@ mod proptests {
             }
 
             prop_assert!(state.finalize().is_none());
+        }
+
+        /// Differential oracle: O(N) anchor + top-K selection (both the
+        /// read-only `k <= 4` stack path and the `k > 4` partition +
+        /// `select_nth_unstable_by` path) must match the full-sort reference
+        /// identically across all 8 `(Direction, Base)` pairs, heavy timestamp
+        /// ties, duplicate identical events, NULL / inline / external strings,
+        /// and repeated `finalize_str()` calls.
+        #[test]
+        fn linear_selection_matches_full_sort_reference(
+            dir_idx in 0usize..2,
+            base_idx in 0usize..4,
+            num_steps in 1usize..=8,
+            rows in prop::collection::vec(
+                (
+                    -3i64..=3,             // heavy timestamp collisions
+                    0u8..7,                // NULL, inline (<= 10 B), and external (> 10 B)
+                    any::<bool>(),         // base_condition
+                    0u32..=255u32,         // 8 condition bits
+                ),
+                0..24,
+            ),
+        ) {
+            const VALUES: [Option<&str>; 7] = [
+                None,
+                Some("a"),
+                Some("b"),
+                Some("0123456789"),
+                Some("external_value_alpha"),
+                Some("external_value_beta"),
+                Some("external_value_alpha"), // intentional duplicate external value
+            ];
+            let direction = if dir_idx == 0 {
+                Direction::Forward
+            } else {
+                Direction::Backward
+            };
+            let base = match base_idx {
+                0 => Base::Head,
+                1 => Base::Tail,
+                2 => Base::FirstMatch,
+                _ => Base::LastMatch,
+            };
+
+            let mut fast = SequenceNextNodeState::new();
+            fast.direction = Some(direction);
+            fast.base = Some(base);
+            fast.num_steps = num_steps;
+            for (ts, val_idx, base_cond, conds) in rows {
+                fast.try_push(ts, VALUES[usize::from(val_idx)], base_cond, conds)
+                    .unwrap();
+            }
+            let mut reference = fast.clone();
+
+            let expected = reference.finalize_str_reference_sort().map(str::to_owned);
+            let actual_first = fast.finalize_str().map(str::to_owned);
+            let actual_second = fast.finalize_str().map(str::to_owned);
+
+            prop_assert_eq!(&actual_first, &expected);
+            prop_assert_eq!(&actual_second, &expected);
         }
     }
 }

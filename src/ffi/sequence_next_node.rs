@@ -257,8 +257,11 @@ fn push_run_events(
     fast_conds: Option<&FastConditions<'_>>,
     nullable_conds: Option<&ConditionCols<'_>>,
 ) -> Result<(), Cow<'static, str>> {
-    // Pre-reserve the whole run when timestamps are non-NULL.
+    // Pre-reserve multi-row runs in one shot when timestamps are non-NULL;
+    // single-row runs (the common case for unordered GROUP BY) rely directly on
+    // `try_push`'s single capacity check instead of checking twice per row.
     if ts_slice.is_some()
+        && run.len() > 1
         && let Err(error) = state.try_reserve_events(run.len())
     {
         return Err(Cow::Borrowed(store_error_static(error)));
@@ -272,12 +275,9 @@ fn push_run_events(
                         "sequence_next_node: event value is not valid UTF-8",
                     ));
                 };
-                if let Err(error) = state.try_push_reserved(
-                    ts_slice[i],
-                    Some(value),
-                    base_slice[i] != 0,
-                    fast.mask(i),
-                ) {
+                if let Err(error) =
+                    state.try_push(ts_slice[i], Some(value), base_slice[i] != 0, fast.mask(i))
+                {
                     return Err(Cow::Borrowed(store_error_static(error)));
                 }
             }
@@ -289,7 +289,7 @@ fn push_run_events(
                     ));
                 };
                 if let Err(error) =
-                    state.try_push_reserved(ts_slice[i], value, base_slice[i] != 0, fast.mask(i))
+                    state.try_push(ts_slice[i], value, base_slice[i] != 0, fast.mask(i))
                 {
                     return Err(Cow::Borrowed(store_error_static(error)));
                 }

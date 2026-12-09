@@ -33,6 +33,7 @@ reproducible via `cargo bench`.
 - [Session 22: Same-Machine Check After the Audit, and the `strict_once` Cliff](#session-22-same-machine-check-after-the-audit-and-the-strict_once-cliff)
 - [Session 23: Same-Machine Check of quack-rs 0.20.0 and the 1.99.1 Toolchain](#session-23-same-machine-check-of-quack-rs-0200-and-the-1991-toolchain)
 - [Session 24: v0.12.0 Inline StoredEvent, SmallVec/union, Compact States, and DuckDB 2.0.1 Baseline](#session-24-v0120-inline-storedevent-smallvecunion-compact-states-and-duckdb-201-baseline)
+- [Session 25: v0.12.0 Thread-Local Pattern Cache, PreparedPattern, O(N) `sequence_next_node` Selection, and First-Spill Tuning](#session-25-v0120-thread-local-pattern-cache-preparedpattern-on-sequence_next_node-selection-and-first-spill-tuning)
 - [Current Baseline](#current-baseline)
   - [Sessionize](#sessionize)
   - [Retention](#retention)
@@ -103,7 +104,7 @@ cargo bench -- sequence_match
 | `sequence_match` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n) feasibility pass + greedy walk | O(n) — collected events, plus O(n) bytes (`2` rolling bitsets + `u32` index) while finalizing |
 | `sequence_count` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n) feasibility pass + greedy walk | O(n) — collected events, plus O(n·s) bits + O(n) `i32` scratch while finalizing |
 | `sequence_match_events` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n) feasibility pass + greedy walk | O(n) — collected events, plus O(n·s) bits + O(n) `i32` scratch while finalizing |
-| `sequence_next_node` | O(1) amortized (inline for `<= 10 B`; plus external bytes for `> 10 B`) | O(m) append, external ranges rebased | O(n log n) sort + O(n) anchor scan + O(k) chain check | O(n) — 24-byte `StoredEvent` (`<= 10 B` inline) + byte buffer for `> 10 B` values |
+| `sequence_next_node` | O(1) amortized (inline for `<= 10 B`; plus external bytes for `> 10 B`) | O(m) append, external ranges rebased | O(n) anchor scan + top-K selection (zero-swap for `k <= 4`; partition + `select_nth_unstable_by` + O(k log k) for `5 <= k <= 32`) + O(k) chain check | O(n) — 24-byte `StoredEvent` (`<= 10 B` inline) + byte buffer for `> 10 B` values |
 
 Where n = events, m = events in other state, k = conditions (up to 32), s = pattern steps.
 
@@ -1293,6 +1294,105 @@ time delta on the two fastest queries (`retention` and the single 10M-row
   Packing `first_ts`/`last_ts` + `has_valid_ts` into 48 B (`56 B` `FfiState`,
   `Copy`) puts the entire state inside one 64-byte cache line instead of
   straddling two lines during segment-tree combines.
+
+## Session 25: v0.12.0 Thread-Local Pattern Cache, PreparedPattern, O(N) `sequence_next_node` Selection, and First-Spill Tuning
+
+### Environment
+
+Same machine and toolchain as Session 24 (Intel Core Ultra 7 155H, Linux
+x86_64, Rust `1.100.1`, DuckDB `v2.0.1 LTS`, release profile with
+`overflow-checks = true`).
+
+### Root Causes & Pure-Safe-Rust Changes Measured
+
+Profiling against ClickHouse `v26.12.1` and DuckDB built-in `GROUP BY`
+baselines (`count(ts)`, `list(ts)`, `list(page)`) revealed four concrete
+extension bottlenecks (all resolved in 100% safe Rust with zero new `unsafe`):
+
+1. **Per-chunk `Arc` thrashing in `src/ffi/sequence.rs`:**
+   `parse_uniform_pattern` re-parsed the SQL literal pattern and allocated a
+   fresh `(Arc<str>, Arc<CompiledPattern>)` on every 2,048-row chunk (~4,883
+   times per 10M rows), causing `Arc::ptr_eq` to miss across chunks and
+   `replace_pattern` to run ~40M atomic RMWs per 10M rows on unordered 100k
+   groups (`~214 ms` / ~28% of single-thread `sequence_count` runtime).
+   Replaced with an 8-slot per-thread MRU cache (`thread_local!`, capped at
+   `<= 1,024 B` patterns) so `Arc::ptr_eq` hits in 1 cycle with zero cross-core
+   refcount contention, stopped replacing `pattern_str` on equal text, and
+   added an `Arc::ptr_eq` fast path to `combine_impl`.
+2. **Per-group `Plan::new` & `Matcher` scratch allocations + `*_events` result
+   `Vec` reuse:** Replaced `SequenceState`'s private `Option<Arc<CompiledPattern>>`
+   with `Option<Arc<PreparedPattern>>` (0 extra bytes, `FfiState` stays 80 B),
+   pre-classifying fast paths and pre-normalizing `Plan` once per pattern;
+   moved `Matcher`'s hot scratch buffers (`Bits`, `NextTrue::U32`, `levels`,
+   `StepCursor`) onto OOM-checked stack-inline `SmallVec`s (eliminating ~12
+   heap alloc/frees per group for `<= 63` filtered events); and hoisted a
+   reusable `Vec<i64>` buffer outside the finalize loops of
+   `window_funnel_events` and `sequence_match_events`.
+3. **O(N) anchor + top-K selection in `SequenceNextNodeState::finalize_str`:**
+   Replaced the unconditional `O(N log N)` full sort across all 100 events per
+   group with an `O(N)` anchor scan + top-K selection under the same total
+   order `(timestamp, value, base_condition, conditions)` across all 6 valid
+   `(Direction, Base)` pairs: a read-only zero-swap stack scan for `k <= 4`,
+   and in-place partition + `select_nth_unstable_by` + `O(k log k)` sort for
+   `5 <= k <= 32`. Also removed the redundant double capacity check on
+   single-row runs in `src/ffi/sequence_next_node.rs`.
+4. **First-spill capacity jump (`B8`):** On the first heap spill from inline
+   `SmallVec<[T; 2]>`, jump straight to 8 slots (128 B) in `window_funnel` /
+   `sequence_*` and 16 slots (384 B) in `sequence_next_node` (with exact `+1`
+   OOM fallback), skipping `2 → 4 → 8 → 16` realloc churn across parallel
+   partial states without increasing struct sizes or tiny-group memory.
+
+### Interleaved A/B Results (`ev.parquet`, 10M rows / 100k groups, in-memory)
+
+Median of 3 interleaved rounds (`ae90b28` [Session 24] vs Session 25 final),
+DuckDB `v2.0.1 LTS`, `EXACT` result parity across all queries:
+
+| Query | `t=4` S24 (`ae90b28`) | `t=4` S25 | `t=4` Speedup | `t=8` S24 (`ae90b28`) | `t=8` S25 | `t=8` Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `window_funnel` (default) | 0.427 s | 0.395 s | **1.08x** | 0.325 s | 0.311 s | **1.05x** |
+| `window_funnel_events` | 0.406 s | 0.357 s | **1.14x** | 0.328 s | 0.291 s | **1.13x** |
+| `window_funnel` (`strict_order`) | 0.541 s | 0.527 s | **1.03x** | 0.479 s | 0.455 s | **1.05x** |
+| `sequence_match('(?1).*(?2).*(?3)')` | 0.433 s | 0.359 s | **1.21x** | 0.366 s | 0.353 s | **1.04x** |
+| `sequence_count('(?1).*(?2).*(?3)')` | 0.471 s | 0.365 s | **1.29x** | 0.355 s | 0.307 s | **1.16x** |
+| `sequence_count` (`(?t<=600)`) | 0.458 s | 0.387 s | **1.18x** | 0.361 s | 0.324 s | **1.11x** |
+| `sequence_match_events` | 0.451 s | 0.361 s | **1.25x** | 0.351 s | 0.305 s | **1.15x** |
+| `sequence_next_node` (`head`) | 0.699 s | 0.616 s | **1.13x** | 0.577 s | 0.488 s | **1.18x** |
+| `sequence_next_node` (`first_match`) | 0.693 s | 0.558 s | **1.24x** | 0.556 s | 0.464 s | **1.20x** |
+
+### Fresh-Process SQL Timings (`scripts/bench-sql.sh`, 7 reps, `threads=4`)
+
+| Query | S25 median [min-max] | vs Session 24 (`ae90b28`) |
+|---|---|---|
+| `window_funnel`, 100k groups | 0.528 [0.524-0.570] | 0.556 → 0.528 s |
+| `window_funnel_events`, 100k groups | 0.543 [0.534-0.561] | 0.530 → 0.543 s |
+| `sequence_count`, 100k groups | **0.533 [0.517-0.554]** | 0.592 → 0.533 s (**1.11x**) |
+| `sequence_match_events`, 100k groups | **0.500 [0.480-0.524]** | 0.562 → 0.500 s (**1.12x**) |
+| `sequence_next_node`, 100k groups | **0.787 [0.759-0.790]** | 0.875 → 0.787 s (**1.11x**; **1.82x** vs v0.11.0) |
+| `retention`, 100k groups | 0.255 [0.219-0.316] | unchanged code |
+| `sessionize`, `OVER (PARTITION BY u ORDER BY ts)` | 0.976 [0.888-1.171] | unchanged code |
+| `window_funnel`, one 10M-row group | 0.273 [0.266-0.276] | unchanged code |
+
+### Negative Result #6: `SmallVec<[Event; 4]>` (Rejected)
+
+Widening `WindowFunnelState::events` and `SequenceState::events` from
+`SmallVec<[Event; 2]>` to `SmallVec<[Event; 4]>` (`FfiState` +32 B: `72 → 104 B`
+and `80 → 112 B`) was A/B-tested against `SmallVec<[Event; 2]>` + first-spill
+jump:
+
+| Workload | `SmallVec<[Event; 2]>` + first-spill jump | `SmallVec<[Event; 4]>` + first-spill jump | Verdict |
+|---|---|---|---|
+| 1M tiny 2-row groups (`t=4`), `window_funnel` | 0.064 s | 0.070 s (**-9% slower**) | Regressed |
+| 1M tiny 2-row groups (`t=4`), `sequence_count` | 0.125 s | 0.139 s (**-11% slower**) | Regressed |
+| 1M tiny 2-row groups (`t=4`), MaxRSS | **374.1 MB** (vs 372.8 MB baseline) | **447.0 MB (+72.9 MB / +19.5%)** | Regressed |
+| `wf_strict_order` (`t=1`, 10M / 100k groups) | 0.799 s | 0.904 s (**-13% slower**) | Regressed |
+| Filtered `wf_default` / `seq_count` (`t=8`) | 0.292–0.341 s | 0.245–0.248 s (+12–16% faster) | Only isolated win |
+
+**Conclusion:** Rejected. The `+32 B` per hash-table slot increased tiny-group
+RAM by `+19.5%` and hurt cache density on single-thread and tiny-group
+workloads. Keeping `SmallVec<[Event; 2]>` with the first-spill jump (`2 → 8`
+for filtered `Event` states, `2 → 16` for all-rows `StoredEvent` states)
+captured the allocation win with zero struct bloat and zero tiny-group penalty
+(`374.1 MB` MaxRSS, `0.064 s` / `0.125 s` / `0.078 s`).
 
 ## Current Baseline
 

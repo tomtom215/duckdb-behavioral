@@ -170,13 +170,33 @@ quack_rs::aggregate_update_callback!(state_update_with_mode_ms, |info, input, st
     update_impl(call, true, TimestampInputKind::Millis, "window_funnel");
 });
 
+/// Cold allocation path for growing `events` on spill/capacity exhaustion.
+///
+/// Jumps straight to 8 slots (128 B) on the first heap spill from inline
+/// storage to eliminate `2 -> 4 -> 8` realloc churn across parallel partial
+/// states without over-allocating sparse filtered groups, falling back to `+1`
+/// under extreme memory pressure.
+#[cold]
+#[inline(never)]
+fn grow_events(events: &mut smallvec::SmallVec<[Event; 2]>) -> Result<(), ()> {
+    let want = if events.spilled() {
+        1
+    } else {
+        8usize.saturating_sub(events.len()).max(1)
+    };
+    if events.try_reserve(want).is_err() && (want == 1 || events.try_reserve(1).is_err()) {
+        return Err(());
+    }
+    Ok(())
+}
+
 /// Pushes one event fallibly without prematurely spilling `SmallVec<[Event; 2]>`
-/// on non-matching rows (`len == capacity` grows geometrically only when a 3rd
-/// matching event is actually stored).
+/// on non-matching rows (`len == capacity` grows only when a 3rd matching event
+/// is actually stored).
 #[inline]
 fn try_push_event(events: &mut smallvec::SmallVec<[Event; 2]>, event: Event) -> Result<(), ()> {
     if events.len() == events.capacity() {
-        events.try_reserve(1).map_err(|_| ())?;
+        grow_events(events)?;
     }
     events.push(event);
     Ok(())

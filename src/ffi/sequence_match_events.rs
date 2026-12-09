@@ -141,19 +141,20 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
             info, source, result, count, offset,
         )
     };
+    let mut buf = Vec::new();
     for i in 0..out.count() {
         let Some(state) = states.get_mut(i) else {
             out.set_null(i);
             continue;
         };
-        // Short-circuit NULL patterns before `finalize_events()` so we never
+        // Short-circuit NULL patterns before `finalize_events_into()` so we never
         // waste an O(n log n) event sort only to return an empty list.
         if state.pattern_str.is_none() {
             out.push(i, &[]);
             continue;
         }
-        match state.finalize_events() {
-            Ok(ts) => out.push(i, &ts),
+        match state.finalize_events_into(&mut buf) {
+            Ok(()) => out.push(i, &buf),
             Err(e) => {
                 if e.position == PatternError::NO_POSITION {
                     info.set_error(out_of_memory_static("sequence_match_events"));

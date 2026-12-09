@@ -207,10 +207,10 @@ cargo build --release
 # installed are skipped): ./scripts/check.sh   (--quick skips docs and the
 # stable-API check)
 
-# Unit tests (603): nothing to install, no libduckdb.
+# Unit tests (607): nothing to install, no libduckdb.
 cargo test --lib
 
-# All tests (603 unit + 44 integration + 1 doc-test). The integration tests
+# All tests (607 unit + 44 integration + 1 doc-test). The integration tests
 # (`tests/extension_load.rs`, feature `e2e`) LOAD the release library into a
 # real DuckDB, which needs a libduckdb to link. DUCKDB_DOWNLOAD_LIB=1 makes
 # libduckdb-sys download a prebuilt one (cached in target/duckdb-download/)
@@ -379,7 +379,7 @@ Every change MUST meet these requirements:
 ### Current Metrics
 
 - **Zero clippy warnings** with pedantic, nursery, and cargo lint groups enabled
-- **603 unit tests** covering all functions, edge cases, combine associativity,
+- **607 unit tests** covering all functions, edge cases, combine associativity,
   property-based testing (proptest), mutation-testing-guided coverage,
   ClickHouse mode combinations, pure-Rust `MockRegistrar` registration
   verification, `FfiState<T>` 64-bit inline layout assertions, `validity_words`
@@ -604,7 +604,7 @@ Tests are organized as `#[cfg(test)] mod tests` within each module.
 - **Edge cases**: Threshold boundaries, NULL handling, empty inputs
 - **Combine correctness**: Empty combine, boundary detection, associativity,
   config propagation via `AggregateTestHarness`
-- **Property-based tests**: 44 proptest tests verifying algebraic properties
+- **Property-based tests**: 45 proptest tests verifying algebraic properties
   (associativity, commutativity, identity, idempotency, monotonicity),
   including tests at the 32-condition limit, a brute-force check of the
   `strict_once` matching, nanosecond-unit funnel oracle parity, and 3
@@ -639,7 +639,7 @@ Tests are organized as `#[cfg(test)] mod tests` within each module.
   and range rebasing in the byte arena
 
 Run with `cargo test --lib` (unit tests) or `DUCKDB_DOWNLOAD_LIB=1 cargo test
---all-features` (everything). The 603 unit tests take a few
+--all-features` (everything). The 607 unit tests take a few
 seconds (the doc-test about 1 s). The 44 in-process integration tests add
 20–35 s when the release `cdylib` must be rebuilt (they build and `LOAD` it)
 and about 5 s once it is cached. CI runs the same tests with

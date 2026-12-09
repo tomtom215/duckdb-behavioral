@@ -233,7 +233,7 @@ trait PathStore: Copy + std::fmt::Debug {
     fn start(ts: i64) -> Self;
     /// Records that steps `from..=to` were reached at `ts`.
     fn set(&mut self, from: usize, to: usize, ts: i64);
-    fn steps(&self, reached: usize) -> Vec<i64>;
+    fn write_steps(&self, reached: usize, out: &mut Vec<i64>);
 }
 
 /// Records nothing.
@@ -245,8 +245,8 @@ impl PathStore for NoPath {
         Self
     }
     fn set(&mut self, _from: usize, _to: usize, _ts: i64) {}
-    fn steps(&self, _reached: usize) -> Vec<i64> {
-        Vec::new()
+    fn write_steps(&self, _reached: usize, out: &mut Vec<i64>) {
+        out.clear();
     }
 }
 
@@ -266,8 +266,9 @@ impl<const N: usize> PathStore for StepPath<N> {
             *step = ts;
         }
     }
-    fn steps(&self, reached: usize) -> Vec<i64> {
-        self.0[..reached].to_vec()
+    fn write_steps(&self, reached: usize, out: &mut Vec<i64>) {
+        out.clear();
+        out.extend_from_slice(&self.0[..reached]);
     }
 }
 
@@ -1051,6 +1052,20 @@ impl WindowFunnelState {
         i64::try_from(reached).unwrap_or(0)
     }
 
+    /// Writes the winning chain's step timestamps into `out` (reusing its
+    /// capacity across groups in the FFI finalize loop).
+    pub(crate) fn finalize_events_into(&mut self, out: &mut Vec<i64>) {
+        out.clear();
+        let steps = self.num_conditions.min(MAX_STEPS);
+        match steps {
+            0 => {}
+            1..=4 => self.evaluate_events_into::<4>(out),
+            5..=8 => self.evaluate_events_into::<8>(out),
+            9..=16 => self.evaluate_events_into::<16>(out),
+            _ => self.evaluate_events_into::<MAX_STEPS>(out),
+        }
+    }
+
     /// Computes the step timestamps of the chain that reached the most steps.
     ///
     /// Returns one timestamp per step reached, so the length always equals
@@ -1063,20 +1078,14 @@ impl WindowFunnelState {
     /// entry condition matches.
     #[must_use]
     pub fn finalize_events(&mut self) -> Vec<i64> {
-        let steps = self.num_conditions.min(MAX_STEPS);
-        match steps {
-            0 => Vec::new(),
-            1..=4 => self.evaluate_events::<4>(),
-            5..=8 => self.evaluate_events::<8>(),
-            9..=16 => self.evaluate_events::<16>(),
-            _ => self.evaluate_events::<MAX_STEPS>(),
-        }
+        let mut out = Vec::new();
+        self.finalize_events_into(&mut out);
+        out
     }
 
-    fn evaluate_events<const N: usize>(&mut self) -> Vec<i64> {
-        match self.evaluate::<StepPath<N>, N>() {
-            (reached, Some(chain)) => chain.path.steps(reached),
-            (_, None) => Vec::new(),
+    fn evaluate_events_into<const N: usize>(&mut self, out: &mut Vec<i64>) {
+        if let (reached, Some(chain)) = self.evaluate::<StepPath<N>, N>() {
+            chain.path.write_steps(reached, out);
         }
     }
 
@@ -3337,5 +3346,35 @@ mod matcher_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn finalize_events_into_reuses_and_clears_buffer() {
+        let mut full = WindowFunnelState::new();
+        full.window_size_us = 10_000_000;
+        full.update(Event::new(1_000_000, 0b001), 3);
+        full.update(Event::new(2_000_000, 0b010), 3);
+        full.update(Event::new(3_000_000, 0b100), 3);
+
+        let mut empty = WindowFunnelState::new();
+        empty.window_size_us = 10_000_000;
+        empty.num_conditions = 3;
+
+        let mut partial = WindowFunnelState::new();
+        partial.window_size_us = 10_000_000;
+        partial.update(Event::new(5_000_000, 0b001), 3);
+
+        let mut buf = Vec::new();
+        full.finalize_events_into(&mut buf);
+        assert_eq!(buf, vec![1_000_000, 2_000_000, 3_000_000]);
+        let cap = buf.capacity();
+
+        empty.finalize_events_into(&mut buf);
+        assert_eq!(buf, Vec::<i64>::new());
+        assert_eq!(buf.capacity(), cap);
+
+        partial.finalize_events_into(&mut buf);
+        assert_eq!(buf, vec![5_000_000]);
+        assert_eq!(buf.capacity(), cap);
     }
 }

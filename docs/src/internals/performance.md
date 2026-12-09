@@ -99,18 +99,20 @@ CLI+LOAD: `100.4 ms` vs `81.8 ms` / `68.3 ms`), which accounts for the delta on
 | `sequence_match` | O(1) | O(m) | O(n*s) | O(n) |
 | `sequence_count` | O(1) | O(m) | O(n*s) | O(n) |
 | `sequence_match_events` | O(1) | O(m) | O(n*s) | O(n) |
-| `sequence_next_node` | O(1) | O(m) | O(n log n) | O(n) |
+| `sequence_next_node` | O(1) | O(m) | O(n) | O(n) |
 
 Where n = events, m = events in other state, k = conditions (up to 32),
-s = pattern steps. Finalize of every event-collecting function starts by
-sorting its events: O(n log n), or O(n) when they already arrive in order,
-which DuckDB often provides. For `sequence_next_node` the sort dominates: the
-anchor scan is O(n) and the chain check O(k).
+s = pattern steps. Finalize of `window_funnel` and `sequence_*` starts by
+sorting collected events: O(n log n), or O(n) when they already arrive in
+order, which DuckDB often provides. `sequence_next_node` uses O(n) anchor
+and top-K selection (zero-swap stack scan for `k <= 4`; partition +
+`select_nth_unstable_by` + O(k log k) sort for `5 <= k <= 32`) instead of
+sorting all `n` events.
 
 ## Optimization History
 
 `PERF.md` records the optimization sessions (numbered from Session 1 to
-Session 24) that produced the current performance profile. Each
+Session 25) that produced the current performance profile. Each
 optimization below was measured independently with before/after Criterion data
 and non-overlapping confidence intervals (except where noted as negative results).
 
@@ -325,6 +327,32 @@ Rust 1.100.1, DuckDB v2.0.1 LTS (7 alternating reps per build):
   same-timestamp burst from `0.856 s` to `0.444 s` (`1.93x`); selecting
   `Vec<i32>` for `DeltaBuf` below `i32::MAX` events halves `sequence_*`
   difference-array peak scratch memory (`80 MB → 40 MB` at 10M events).
+
+### Session 25 (v0.12.0): thread-local pattern cache, `PreparedPattern`, O(N) `sequence_next_node` selection, and first-spill tuning
+
+Follow-up profiling on DuckDB v2.0.1 LTS (`PERF.md` Session 25, 100% safe Rust):
+
+- **Thread-local pattern cache & `PreparedPattern`**: Replaced per-chunk `Arc`
+  re-parsing and `replace_pattern` atomic RMW churn in `src/ffi/sequence.rs`
+  with an 8-slot per-thread MRU cache (`<= 1,024 B` patterns) and pre-normalized
+  `PreparedPattern` (same 80 B `FfiState`), plus stack-inline `SmallVec`
+  scratch buffers inside `Matcher` and reusable finalize `Vec<i64>` buffers in
+  `window_funnel_events` and `sequence_match_events`. On the 10M-row / 100k-group
+  in-memory workload (`t=4`), `sequence_count` improved `1.29x` (`0.471 → 0.365 s`),
+  `sequence_match_events` `1.25x` (`0.451 → 0.361 s`), `sequence_match` `1.21x`
+  (`0.433 → 0.359 s`), `sequence_count` with `(?t<=600)` `1.18x` (`0.458 → 0.387 s`),
+  and `window_funnel_events` `1.14x` (`0.406 → 0.357 s`).
+- **O(N) `sequence_next_node` anchor + top-K selection & first-spill tuning**:
+  Replaced `finalize_str`'s full `O(N log N)` sort with an `O(N)` anchor scan +
+  top-K selection across all 6 valid `(Direction, Base)` pairs (read-only
+  zero-swap stack scan for `k <= 4`; partition + `select_nth_unstable_by` for
+  `k > 4`) and jumped first heap spills straight to 8 slots (`window_funnel` /
+  `sequence_*`) or 16 slots (`sequence_next_node`), bringing `sequence_next_node`
+  down further to `0.787 s` in `scripts/bench-sql.sh` (`t=4`, median of 7 runs;
+  `1.13x–1.24x` over Session 24 on in-memory `head` / `first_match`, `1.18x–1.20x`
+  at `t=8`). Widening `SmallVec<[Event; 2]>` to `[Event; 4]` was rejected as a
+  documented negative result (`+72.9 MB` MaxRSS and `-8% to -13%` on tiny groups
+  and single-thread `strict_order`).
 
 ## Benchmark Inventory
 

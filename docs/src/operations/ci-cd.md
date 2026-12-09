@@ -23,7 +23,7 @@ to `main` is never cancelled by a later one; a pull request's superseded run is.
 |-----|---------|------|
 | **fmt** | Formatting verification | `cargo fmt --all -- --check` |
 | **clippy** | Zero-warning lint enforcement, including the unsafe-code lints; also type-checks every target, benchmarks included | `cargo clippy --all-targets --all-features -- -D warnings` |
-| **test** | 603 unit tests + 44 in-process integration tests, then the doc-test, on Linux, macOS, and Windows (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
+| **test** | 607 unit tests + 44 in-process integration tests, then the doc-test, on Linux, macOS, and Windows (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
 | **doc** | Documentation builds without warnings | `cargo doc --no-deps --document-private-items` with `-Dwarnings` |
 | **msrv** | Minimum Supported Rust Version (1.88) | the `setup-rust` action with `toolchain: "1.88"`, then `cargo check --all-targets --all-features` |
 | **cross-check** | The library compiles for platforms CI does not execute: DuckDB-WASM (not shipped), Windows x86_64 (served by the community channel), macOS x86_64 and Linux ARM64 (built, not run, by the release workflow) | `cargo check --target <target> --lib` for `wasm32-unknown-emscripten`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` |
@@ -160,8 +160,8 @@ DuckDB release the bindings target; review those pull requests against
 ./scripts/check.sh
 
 # Or one at a time
-cargo test --lib --locked                                  # 603 unit tests, no libduckdb
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 603 unit + 44 integration + 1 doc-test
+cargo test --lib --locked                                  # 607 unit tests, no libduckdb
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 607 unit + 44 integration + 1 doc-test
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --all -- --check
 RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items --locked
