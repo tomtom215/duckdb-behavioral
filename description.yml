@@ -67,7 +67,7 @@ docs:
     - **Verified parity & safety**: Differentially tested against ClickHouse 26.10 / 26.12 (57.6M sequence results + ClickBench 10M-row parity), deterministic parallel tie-breaking, descriptive SQL errors (no aborts on OOM or bad inputs), zero `unsafe` outside the FFI boundary, and CI-verified under Miri, ASan/LSan, and 4 `cargo-fuzz` targets.
 
     Full documentation, SQL cookbook, and ClickHouse parity reference:
-    [tomtom215.github.io/duckdb-behavioral](https://tomtom215.github.io/duckdb-behavioral/).
+    [duckdb-behavioral.com](https://duckdb-behavioral.com/).
 
     ### Pre-2.0 DuckDB Note (`duckdb/duckdb#26109`)
 

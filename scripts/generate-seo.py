@@ -16,7 +16,7 @@ import html
 import sys
 from pathlib import Path
 
-BASE_URL = "https://tomtom215.github.io/duckdb-behavioral"
+BASE_URL = "https://duckdb-behavioral.com"
 NOINDEX_FILES = {"print.html", "404.html", "toc.html"}
 
 
@@ -97,7 +97,8 @@ def main() -> int:
         [
             "User-agent: *",
             "Allow: /",
-            "Disallow: /duckdb-behavioral/print.html",
+            "Disallow: /print.html",
+            "Disallow: /toc.html",
             "",
             f"Sitemap: {BASE_URL}/sitemap.xml",
             "",

@@ -11,7 +11,7 @@ authors = ["Tom F <tomtom215@users.noreply.github.com>"]
 description = "Behavioral analytics functions for DuckDB: sessionize, retention, funnels, sequence matching"
 license = "MIT"
 repository = "https://github.com/tomtom215/duckdb-behavioral"
-documentation = "https://tomtom215.github.io/duckdb-behavioral"
+documentation = "https://duckdb-behavioral.com"
 keywords = ["duckdb", "analytics", "funnel", "retention", "behavioral"]
 categories = ["database", "science"]
 # A DuckDB loadable extension: distributed as a `.duckdb_extension` binary

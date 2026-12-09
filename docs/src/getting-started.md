@@ -604,7 +604,7 @@ For a detailed discussion of the architecture, see
   analytics tasks and Parquet queries
 - **[Quick Reference](./quick-reference.md)** — one-page cheat sheet for
   signatures, pattern syntax, NULL behavior, and limits
-- **[Interactive Demo](https://tomtom215.github.io/duckdb-behavioral/demo.html)** —
+- **[Interactive Demo](https://duckdb-behavioral.com/demo.html)** —
   git-mining and product analytics showcase with verified results
 - **[FAQ](./faq.md)** — answers on loading, timestamps, NULLs, scaling, and
   known limitations

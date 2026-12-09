@@ -15,7 +15,7 @@ command = "mdbook-mermaid"
 editable = false
 
 [output.html]
-site-url = "/duckdb-behavioral/"
+site-url = "/"
 default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/tomtom215/duckdb-behavioral"

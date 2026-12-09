@@ -20,9 +20,9 @@ LOAD 'behavioral';
 
 ## What I've Checked
 
-- [ ] [Getting Started](https://tomtom215.github.io/duckdb-behavioral/getting-started.html)
-- [ ] [FAQ](https://tomtom215.github.io/duckdb-behavioral/faq.html)
-- [ ] [Function Reference](https://tomtom215.github.io/duckdb-behavioral/functions/sessionize.html)
+- [ ] [Getting Started](https://duckdb-behavioral.com/getting-started.html)
+- [ ] [FAQ](https://duckdb-behavioral.com/faq.html)
+- [ ] [Function Reference](https://duckdb-behavioral.com/functions/sessionize.html)
 - [ ] Existing issues
 
 ## Environment
