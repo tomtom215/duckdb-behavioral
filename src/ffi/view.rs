@@ -47,7 +47,7 @@ use libduckdb_sys::{
 use quack_rs::aggregate::{AggregateFunctionInfo, AggregateState, FfiState};
 use quack_rs::interval::DuckInterval;
 use quack_rs::vector::complex::ListVector;
-use quack_rs::vector::{VectorReader, VectorWriter};
+use quack_rs::vector::{ListBuilder, VectorReader, VectorWriter};
 use std::marker::PhantomData;
 
 /// Converts a `DuckDB` count to `usize`. Chunk sizes and state counts are at
@@ -74,6 +74,7 @@ impl Chunk {
     /// running, and neither the `Chunk` nor any column taken from it may be
     /// used after that callback returns.
     pub unsafe fn from_raw(raw: duckdb_data_chunk) -> Self {
+        assert!(!raw.is_null(), "DuckDB passed a null input chunk");
         // SAFETY: `raw` is a live chunk (this function's contract).
         let rows = unsafe { duckdb_data_chunk_get_size(raw) };
         // SAFETY: as above.
@@ -158,8 +159,9 @@ impl Chunk {
         let vector = self.vector(col);
         // SAFETY: `vector` is a live `VARCHAR` vector (this function's
         // contract); its data buffer holds one 16-byte `duckdb_string_t` per
-        // row.
-        let slots = unsafe { duckdb_vector_get_data(vector) }.cast::<[u8; 16]>();
+        // row. Stored as `*const u8` so `Varchars::slot` only reads
+        // initialized bytes (avoiding 32-bit padding UB).
+        let slots = unsafe { duckdb_vector_get_data(vector) }.cast::<u8>();
         Varchars { reader, slots }
     }
 
@@ -264,29 +266,61 @@ impl Intervals {
     }
 }
 
+/// Copies only the initialized bytes of one 16-byte `duckdb_string_t` slot
+/// into a zero-initialized `[u8; 16]`.
+///
+/// For inline strings (`len <= 12`), only `4 + len` bytes are guaranteed to be
+/// initialized. For pointer-format strings (`len > 12`), only
+/// `8 + size_of::<*const u8>()` bytes are initialized (on 32-bit `wasm32`,
+/// bytes 12..16 are uninitialized padding in `duckdb_string_t`).
+///
+/// # Safety
+///
+/// `base` must be non-null and point to a live, non-NULL 16-byte
+/// `duckdb_string_t` slot whose length field and active payload are
+/// initialized.
+#[inline]
+unsafe fn read_string_slot(base: *const u8) -> [u8; 16] {
+    // SAFETY: caller guarantees bytes 0..4 hold the native-endian `u32` length.
+    let len = unsafe { core::ptr::read_unaligned(base.cast::<u32>()) };
+    let init_len = if len <= 12 {
+        4 + usize::try_from(len).unwrap_or(0)
+    } else {
+        8 + core::mem::size_of::<*const u8>()
+    };
+    let mut out = [0u8; 16];
+    // SAFETY: `init_len <= 16` (`4 + 12 == 16`, `8 + 8 == 16` on 64-bit,
+    // `8 + 4 == 12` on 32-bit), `base` is readable for `init_len` initialized
+    // bytes per caller's contract, and `out` is a distinct stack buffer.
+    unsafe { core::ptr::copy_nonoverlapping(base, out.as_mut_ptr(), init_len) };
+    out
+}
+
 /// A `VARCHAR` input column.
 pub struct Varchars {
     reader: VectorReader,
-    /// The column's `duckdb_string_t` array, for [`Varchars::slot`].
-    slots: *const [u8; 16],
+    /// Base pointer to the column's 16-byte `duckdb_string_t` array, for
+    /// [`Varchars::slot`].
+    slots: *const u8,
 }
 
 impl Varchars {
-    /// The string at row `i`, or `None` for `NULL`.
+    /// The string at row `i`, or `None` for `NULL`, returning `Err` if the
+    /// underlying bytes are not valid UTF-8.
     #[inline]
-    pub fn get(&self, i: usize) -> Option<&str> {
+    pub fn try_get(&self, i: usize) -> Result<Option<&str>, core::str::Utf8Error> {
         if !is_valid(&self.reader, i) {
-            return None;
+            return Ok(None);
         }
         // SAFETY: `i` is in range and row `i` is non-NULL (checked above);
         // the column is `VARCHAR` (constructor contract), and a non-NULL
         // string's bytes live as long as the chunk, which outlives `&self`.
-        Some(unsafe { self.reader.read_str(i) })
+        unsafe { self.reader.try_read_str(i) }.map(Some)
     }
 
-    /// The raw 16-byte `duckdb_string_t` slot of row `i`, or `None` for `NULL`:
-    /// the length plus either the whole string (at most 12 bytes) or a prefix
-    /// and a pointer.
+    /// The normalized 16-byte `duckdb_string_t` slot of row `i`, or `None` for
+    /// `NULL`: the length plus either the inline bytes (zero-padded to 16) or
+    /// the prefix and pointer (zero-padded on 32-bit targets).
     ///
     /// Within one chunk, equal slots imply equal strings, because equal
     /// slots have equal lengths and equal bytes or point at the same bytes.
@@ -296,15 +330,19 @@ impl Varchars {
     /// never read.
     #[inline]
     pub fn slot(&self, i: usize) -> Option<[u8; 16]> {
-        if !is_valid(&self.reader, i) {
+        if !is_valid(&self.reader, i) || self.slots.is_null() {
             return None;
         }
-        let slot = self.slots.wrapping_add(i);
-        // SAFETY: `slots` is the data buffer of a live `VARCHAR` vector with
-        // one 16-byte slot per row, `i < row_count` and row `i` is non-NULL
-        // (checked above), so `wrapping_add` stayed inside the buffer and the
-        // slot is initialised; `[u8; 16]` has alignment 1.
-        Some(unsafe { *slot })
+        let byte_offset = i
+            .checked_mul(16)
+            .expect("VARCHAR slot byte offset overflow");
+        // SAFETY: `slots` is the non-null data buffer of a live `VARCHAR`
+        // vector with one 16-byte slot per row, and `i < row_count` (checked
+        // above), so `byte_offset` lies inside the buffer.
+        let base = unsafe { self.slots.add(byte_offset) };
+        // SAFETY: row `i` is non-NULL (checked above), so the slot's length
+        // and active payload bytes are initialized.
+        Some(unsafe { read_string_slot(base) })
     }
 }
 
@@ -313,8 +351,7 @@ impl Varchars {
 ///
 /// The registered overloads pass at most 32 conditions (the width of the
 /// mask, `common::event::MAX_EVENT_CONDITIONS`); more would shift past the
-/// mask and, in a release build, wrap silently, so tests (debug builds)
-/// assert it.
+/// mask, so tests (debug builds) assert it and the loop caps at 32.
 #[inline]
 pub fn condition_mask(conditions: &[Bools], row: usize) -> u32 {
     debug_assert!(
@@ -322,10 +359,13 @@ pub fn condition_mask(conditions: &[Bools], row: usize) -> u32 {
         "{} conditions do not fit a 32-bit mask",
         conditions.len()
     );
-    let mut mask = 0;
-    for (bit, condition) in conditions.iter().enumerate() {
-        if condition.is_true(row) {
-            mask |= 1 << bit;
+    let mut mask = 0u32;
+    for (bit, condition) in conditions.iter().take(u32::BITS as usize).enumerate() {
+        if condition.is_true(row)
+            && let Ok(shift) = u32::try_from(bit)
+            && let Some(flag) = 1u32.checked_shl(shift)
+        {
+            mask |= flag;
         }
     }
     mask
@@ -351,9 +391,14 @@ impl<T: AggregateState> States<T> {
     /// callback (every overload registers it through `ffi_state::<T>()`), and
     /// the `States` must not be used after the callback returns.
     pub unsafe fn from_raw(ptr: *mut duckdb_aggregate_state, len: idx_t) -> Self {
+        let len = to_usize(len);
+        assert!(
+            len == 0 || !ptr.is_null(),
+            "DuckDB passed a null state array with non-zero length {len}"
+        );
         Self {
             ptr: ptr.cast_const(),
-            len: to_usize(len),
+            len,
             _state: PhantomData,
         }
     }
@@ -465,7 +510,6 @@ pub struct TimestampListKind;
 /// starting at `offset`. `K` is the vector's type, so only writes that fit it
 /// compile.
 pub struct Output<K> {
-    raw: duckdb_vector,
     writer: VectorWriter,
     offset: usize,
     count: usize,
@@ -482,13 +526,18 @@ impl<K> Output<K> {
     /// names (the overload's registered return type), and the `Output` must
     /// not be used after the callback returns.
     pub unsafe fn from_raw(raw: duckdb_vector, count: idx_t, offset: idx_t) -> Self {
+        let count = to_usize(count);
+        let offset = to_usize(offset);
+        assert!(
+            count == 0 || !raw.is_null(),
+            "DuckDB passed a null result vector with non-zero count {count}"
+        );
         // SAFETY: `raw` is a live result vector (this function's contract).
         let writer = unsafe { VectorWriter::new(raw) };
         Self {
-            raw,
             writer,
-            offset: to_usize(offset),
-            count: to_usize(count),
+            offset,
+            count,
             _kind: PhantomData,
         }
     }
@@ -504,7 +553,9 @@ impl<K> Output<K> {
             "result row {i} out of range of {}",
             self.count
         );
-        self.offset + i
+        self.offset
+            .checked_add(i)
+            .expect("result row index overflow")
     }
 
     /// Sets result row `i` to `NULL`.
@@ -561,61 +612,165 @@ impl Output<VarcharKind> {
 /// The largest list child size this module will ask `DuckDB` to reserve.
 /// `duckdb_list_vector_reserve` throws a C++ exception above `DuckDB`'s
 /// `MAX_VECTOR_SIZE`, and unwinding that through Rust frames is undefined
-/// behaviour; this bound is far below it and far above any real output (at
-/// most 1,024 entries per row, 2,048 rows per vector).
+/// behaviour; [`ListBuilder::with_element_limit`] caps the reservation here
+/// and surfaces overflow cleanly through [`ListOutput::finish`].
 const MAX_LIST_CHILD: usize = 1 << 28;
 
-/// Shared by both list kinds: appends `values` as the list of row `i`.
-fn push_list<K, V: Copy>(
-    out: &mut Output<K>,
-    i: usize,
-    values: &[V],
-    write: impl Fn(&mut VectorWriter, usize, V),
-) {
-    let idx = out.idx(i);
-    // SAFETY: the vector is a live `LIST` vector (constructor contract).
-    let start = unsafe { ListVector::get_size(out.raw) };
-    let end = start + values.len();
-    assert!(
-        end <= MAX_LIST_CHILD,
-        "list result of {end} child values is too large"
-    );
-    // SAFETY: as above; `end <= MAX_LIST_CHILD` keeps the reservation below
-    // the size at which DuckDB throws.
-    unsafe { ListVector::reserve(out.raw, end) };
-    // SAFETY: as above.
-    let mut child = unsafe { ListVector::child_writer(out.raw) };
-    for (j, &value) in values.iter().enumerate() {
-        write(&mut child, start + j, value);
-    }
-    // SAFETY: as above; the child has room for `end` values (reserved above).
-    unsafe { ListVector::set_size(out.raw, end) };
-    // SAFETY: as above; `idx` is in range and the entry covers values just
-    // written.
-    unsafe { ListVector::set_entry(out.raw, idx, start as u64, values.len() as u64) };
+/// Result vector of a `finalize` callback returning `LIST(T)`, backed by
+/// `quack-rs`'s [`ListBuilder`] for checked capacity limits, geometric child
+/// growth, cached child writer, empty-list fast path, and bulk slice copies.
+pub struct ListOutput<K> {
+    raw: duckdb_vector,
+    parent_writer: VectorWriter,
+    builder: ListBuilder,
+    offset: usize,
+    count: usize,
+    _kind: PhantomData<K>,
 }
 
-impl Output<TimestampListKind> {
+impl<K> ListOutput<K> {
+    /// Wraps the `LIST` result vector of the running `finalize` callback.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid `LIST` result vector with room for
+    /// `offset + count` rows and child element type matching `K`, and this
+    /// `ListOutput` must not outlive the callback.
+    pub unsafe fn from_raw(raw: duckdb_vector, count: idx_t, offset: idx_t) -> Self {
+        let count = to_usize(count);
+        let offset = to_usize(offset);
+        assert!(
+            count == 0 || !raw.is_null(),
+            "DuckDB passed a null list result vector with non-zero count {count}"
+        );
+        // SAFETY: `raw` is a live `LIST` result vector (this function's contract).
+        let parent_writer = unsafe { VectorWriter::new(raw) };
+        // SAFETY: `raw` is a live `LIST` result vector (this function's contract).
+        let builder = unsafe { ListBuilder::new(raw) }.with_element_limit(MAX_LIST_CHILD);
+        Self {
+            raw,
+            parent_writer,
+            builder,
+            offset,
+            count,
+            _kind: PhantomData,
+        }
+    }
+
+    /// Number of rows to write.
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    fn idx(&self, i: usize) -> usize {
+        assert!(
+            i < self.count,
+            "result row {i} out of range of {}",
+            self.count
+        );
+        self.offset
+            .checked_add(i)
+            .expect("list result row index overflow")
+    }
+
+    /// Sets result row `i` to `NULL` and clears its `{offset, length}` entry
+    /// so stale metadata from reused `DuckDB` output vectors cannot linger.
+    pub fn set_null(&mut self, i: usize) {
+        let idx = self.idx(i);
+        // SAFETY: `raw` is a live `LIST` vector and `idx < offset + count`.
+        unsafe { ListVector::set_entry(self.raw, idx, 0, 0) };
+        // SAFETY: `idx < offset + count`, which the vector has room for.
+        unsafe { self.parent_writer.set_null(idx) };
+    }
+
+    /// Commits the child vector size and reports any element-limit overflow as
+    /// a SQL error on `info`.
+    pub fn finish(self, info: &AggregateFunctionInfo) {
+        if self.count == 0 {
+            return;
+        }
+        // SAFETY: every row pushed through `push` wrote all elements it promised.
+        if let Err(err) = unsafe { self.builder.try_finish() } {
+            info.set_error(err.as_str());
+        }
+    }
+}
+
+impl ListOutput<TimestampListKind> {
     /// Sets result row `i` to the list of `micros` (microseconds since the
-    /// Unix epoch); an empty slice gives an empty list.
+    /// Unix epoch); an empty slice writes an empty list without touching the
+    /// child writer.
     pub fn push(&mut self, i: usize, micros: &[i64]) {
-        push_list(self, i, micros, |child, at, value| {
-            // SAFETY: `at` is below the reserved child size and the child is
-            // a timestamp vector (constructor contract).
-            unsafe { child.write_i64(at, value) };
-        });
+        let idx = self.idx(i);
+        let write = |child: &mut VectorWriter, base: usize| {
+            let end = base
+                .checked_add(micros.len())
+                .expect("list child index overflow");
+            // SAFETY: `ListBuilder::push_row` reserved at least `end`
+            // `i64` elements in the flat child vector.
+            let dst = unsafe { child.as_mut_slice::<i64>(end) };
+            dst[base..end].copy_from_slice(micros);
+        };
+        // SAFETY: `idx` is in bounds of the parent vector, and the child holds
+        // `i64` timestamps (`TIMESTAMP` or `TIMESTAMPTZ`).
+        unsafe { self.builder.push_row(idx, micros.len(), write) };
     }
 }
 
-impl Output<BoolListKind> {
-    /// Sets result row `i` to the list of `values`; an empty slice gives an
-    /// empty list.
+impl ListOutput<BoolListKind> {
+    /// Sets result row `i` to the list of `values`; an empty slice writes an
+    /// empty list without touching the child writer.
     pub fn push(&mut self, i: usize, values: &[bool]) {
-        push_list(self, i, values, |child, at, value| {
-            // SAFETY: `at` is below the reserved child size and the child is
-            // a `BOOLEAN` vector (constructor contract).
-            unsafe { child.write_bool(at, value) };
-        });
+        let idx = self.idx(i);
+        let write = |child: &mut VectorWriter, base: usize| {
+            let end = base
+                .checked_add(values.len())
+                .expect("list child index overflow");
+            // SAFETY: `ListBuilder::push_row` reserved at least `end`
+            // 1-byte `BOOLEAN` elements in the flat child vector.
+            let dst = unsafe { child.as_mut_slice::<u8>(end) };
+            for (slot, &v) in dst[base..end].iter_mut().zip(values) {
+                *slot = u8::from(v);
+            }
+        };
+        // SAFETY: `idx` is in bounds of the parent vector, and the child holds
+        // 1-byte `BOOLEAN` elements.
+        unsafe { self.builder.push_row(idx, values.len(), write) };
+    }
+}
+
+/// Everything a `LIST`-returning aggregate `finalize` callback receives.
+pub struct FinalizeList<T: AggregateState, K> {
+    /// Reports errors back to `DuckDB`.
+    pub info: AggregateFunctionInfo,
+    /// The states to read; `states[i]` produces result row `i`.
+    pub states: States<T>,
+    /// The `LIST` result vector.
+    pub out: ListOutput<K>,
+}
+
+impl<T: AggregateState, K> FinalizeList<T, K> {
+    /// Wraps the arguments of a `LIST`-returning `finalize` callback.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as [`Finalize::from_raw`], with `result` a `LIST` vector
+    /// whose element type matches `K`.
+    pub unsafe fn from_raw(
+        info: duckdb_function_info,
+        source: *mut duckdb_aggregate_state,
+        result: duckdb_vector,
+        count: idx_t,
+        offset: idx_t,
+    ) -> Self {
+        // SAFETY: `info` is the running callback's handle (contract).
+        let info = unsafe { AggregateFunctionInfo::new(info) };
+        // SAFETY: `source` holds `count` initialised pointers (contract).
+        let states = unsafe { States::from_raw(source, count) };
+        // SAFETY: `result` is a `LIST` vector of element type `K` with room
+        // for `offset + count` rows (contract).
+        let out = unsafe { ListOutput::from_raw(result, count, offset) };
+        Self { info, states, out }
     }
 }
 
@@ -734,5 +889,91 @@ impl<T: AggregateState, K> Finalize<T, K> {
         // `offset + count` rows (contract).
         let out = unsafe { Output::from_raw(result, count, offset) };
         Self { info, states, out }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::MaybeUninit;
+
+    /// Verifies `read_string_slot` never reads uninitialized trailing bytes on
+    /// short inline strings (`len < 12`) — Miri immediately catches any uninit
+    /// read here.
+    #[test]
+    fn read_string_slot_inline_leaves_uninit_tail_untouched() {
+        let mut raw = MaybeUninit::<[u8; 16]>::uninit();
+        let ptr = raw.as_mut_ptr().cast::<u8>();
+        let len: u32 = 3;
+        // SAFETY: `raw` is a valid 16-byte stack allocation; initialize bytes 0..4 (`len`).
+        unsafe {
+            core::ptr::copy_nonoverlapping(len.to_ne_bytes().as_ptr(), ptr, 4);
+        }
+        // SAFETY: bytes 4..7 lie inside the same 16-byte stack allocation.
+        let inline_ptr = unsafe { ptr.add(4) };
+        // SAFETY: `inline_ptr` points to 3 writable bytes in `raw`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(b"abc".as_ptr(), inline_ptr, 3);
+        }
+        // SAFETY: bytes 0..7 are initialized matching an inline len=3 slot.
+        let slot = unsafe { read_string_slot(ptr.cast_const()) };
+        assert_eq!(&slot[..4], &len.to_ne_bytes());
+        assert_eq!(&slot[4..7], b"abc");
+        assert_eq!(&slot[7..], &[0u8; 9]);
+    }
+
+    /// Verifies `read_string_slot` reads only `8 + size_of::<*const u8>()`
+    /// bytes for pointer-format strings (`len > 12`), leaving any 32-bit
+    /// trailing padding (bytes 12..16) uninitialized and unread.
+    #[test]
+    fn read_string_slot_pointer_leaves_padding_untouched() {
+        let mut raw = MaybeUninit::<[u8; 16]>::uninit();
+        let ptr = raw.as_mut_ptr().cast::<u8>();
+        let len: u32 = 20;
+        let payload = b"01234567890123456789";
+        let payload_ptr = payload.as_ptr();
+        // SAFETY: `raw` is a valid 16-byte stack allocation; initialize bytes 0..4 (`len`).
+        unsafe {
+            core::ptr::copy_nonoverlapping(len.to_ne_bytes().as_ptr(), ptr, 4);
+        }
+        // SAFETY: bytes 4..8 lie inside the same 16-byte stack allocation.
+        let prefix_ptr = unsafe { ptr.add(4) };
+        // SAFETY: `prefix_ptr` points to 4 writable bytes in `raw`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(b"0123".as_ptr(), prefix_ptr, 4);
+        }
+        // SAFETY: bytes 8..8+ptr_size lie inside the same 16-byte stack allocation.
+        let data_ptr = unsafe { ptr.add(8) };
+        // SAFETY: `data_ptr` points to `size_of::<*const u8>()` writable bytes in `raw`.
+        unsafe {
+            core::ptr::write_unaligned(data_ptr.cast::<*const u8>(), payload_ptr);
+        }
+        // SAFETY: bytes 0..8+size_of::<*const u8>() are initialized matching a
+        // pointer-format slot (`len = 20 > 12`).
+        let slot = unsafe { read_string_slot(ptr.cast_const()) };
+        assert_eq!(&slot[..4], &len.to_ne_bytes());
+        assert_eq!(&slot[4..8], b"0123");
+        let ptr_end = 8 + core::mem::size_of::<*const u8>();
+        // SAFETY: byte offset 8 lies inside the 16-byte `slot`.
+        let slot_ptr = unsafe { slot.as_ptr().add(8) };
+        // SAFETY: `slot[8..ptr_end]` holds the copied pointer bytes.
+        let roundtrip = unsafe { core::ptr::read_unaligned(slot_ptr.cast::<*const u8>()) };
+        assert_eq!(roundtrip, payload_ptr);
+        assert!(slot[ptr_end..].iter().all(|&b| b == 0));
+    }
+
+    /// Verifies `read_string_slot` handles an empty (`len == 0`) inline string
+    /// with bytes 4..16 completely uninitialized.
+    #[test]
+    fn read_string_slot_empty_inline() {
+        let mut raw = MaybeUninit::<[u8; 16]>::uninit();
+        let ptr = raw.as_mut_ptr().cast::<u8>();
+        // SAFETY: `raw` is a valid 16-byte stack allocation; initialize only len=0.
+        unsafe {
+            core::ptr::copy_nonoverlapping(0u32.to_ne_bytes().as_ptr(), ptr, 4);
+        }
+        // SAFETY: bytes 0..4 are initialized with len = 0.
+        let slot = unsafe { read_string_slot(ptr.cast_const()) };
+        assert_eq!(slot, [0u8; 16]);
     }
 }

@@ -8,7 +8,7 @@
 //! and [`quack_rs::vector::VectorReader`] for safe vector reading.
 
 use super::view::{BoolKind, Combine, Finalize, I64Kind, States, Update, condition_mask};
-use crate::common::config::{conflict_message, out_of_memory_message};
+use crate::common::config::{conflict_message, out_of_memory_static};
 use crate::common::event::Event;
 use crate::pattern::parser::{CompiledPattern, parse_pattern};
 use crate::sequence::SequenceState;
@@ -122,6 +122,7 @@ quack_rs::aggregate_finalize_callback!(
                 Err(e) => {
                     info.set_error(&format!("sequence_match: {e}"));
                     out.set_null(i);
+                    return;
                 }
             }
         }
@@ -154,6 +155,7 @@ quack_rs::aggregate_finalize_callback!(
                 Err(e) => {
                     info.set_error(&format!("sequence_count: {e}"));
                     out.set_null(i);
+                    return;
                 }
             }
         }
@@ -254,8 +256,13 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
             // Parse each distinct value once per chunk and share it, so a
             // state takes it without allocating.
             if !matches!(&last_pattern, Some((cached, _, _)) if *cached == slot) {
-                let Some(s) = patterns.get(i) else {
-                    continue;
+                let s = match patterns.try_get(i) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        info.set_error(&format!("{func}: pattern argument is not valid UTF-8"));
+                        return;
+                    }
                 };
                 match &mut last_pattern {
                     Some((cached, text, _)) if &**text == s => *cached = slot,
@@ -311,7 +318,7 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
         if state.events.capacity() - state.events.len() < needed
             && state.events.try_reserve(needed).is_err()
         {
-            info.set_error(&out_of_memory_message(func, state.events.len() + needed));
+            info.set_error(out_of_memory_static(func));
             return;
         }
         state.events.extend(run.filter_map(|i| {
@@ -348,10 +355,7 @@ pub(super) fn combine_impl(call: Combine<SequenceState>, func: &str) {
             return;
         }
         if tgt.events.try_reserve(src.events.len()).is_err() {
-            info.set_error(&out_of_memory_message(
-                func,
-                tgt.events.len() + src.events.len(),
-            ));
+            info.set_error(out_of_memory_static(func));
             return;
         }
         tgt.combine_in_place(src);

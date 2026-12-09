@@ -10,7 +10,7 @@
 //! format).
 
 use super::view::{Combine, Finalize, States, Update, VarcharKind, Varchars, condition_mask};
-use crate::common::config::{conflict_message, out_of_memory_message};
+use crate::common::config::{conflict_message, out_of_memory_static};
 use crate::sequence_next_node::{Base, Direction, SequenceNextNodeState, StoreError};
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
 use quack_rs::types::TypeId;
@@ -143,28 +143,27 @@ fn update(call: Update<SequenceNextNodeState>) {
 
         let bitmask = condition_mask(&event_conditions, i);
 
+        let Ok(value) = values.try_get(i) else {
+            info.set_error("sequence_next_node: event value is not valid UTF-8");
+            return;
+        };
+
         // The state copies the value into its own buffer and grows fallibly:
         // an allocation failure becomes a SQL error instead of aborting the
         // host process.
-        if let Err(error) = state.try_push(
-            timestamp_us,
-            values.get(i),
-            base_conditions.is_true(i),
-            bitmask,
-        ) {
-            info.set_error(&store_error_message(error, state.event_count() + 1));
+        if let Err(error) = state.try_push(timestamp_us, value, base_conditions.is_true(i), bitmask)
+        {
+            info.set_error(store_error_static(error));
             return;
         }
     }
 }
 
-/// The SQL error for a state that could not store another event.
-fn store_error_message(error: StoreError, events: usize) -> String {
+/// Static non-allocating SQL error for a state that could not store another event.
+const fn store_error_static(error: StoreError) -> &'static str {
     match error {
-        StoreError::OutOfMemory => out_of_memory_message("sequence_next_node", events),
-        StoreError::TooLarge => {
-            format!("sequence_next_node: the values of one group exceed 4 GiB ({events} events)")
-        }
+        StoreError::OutOfMemory => out_of_memory_static("sequence_next_node"),
+        StoreError::TooLarge => "sequence_next_node: the values of one group exceed 4 GiB",
     }
 }
 
@@ -187,7 +186,15 @@ fn record_direction(
     let dir = match *last {
         Some((slot, dir)) if slot == raw => dir,
         _ => {
-            let text = directions.get(i).unwrap_or_default();
+            let text = match directions.try_get(i) {
+                Ok(Some(text)) => text,
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    return Err(
+                        "sequence_next_node: direction argument is not valid UTF-8".to_string()
+                    );
+                }
+            };
             let dir = SequenceNextNodeState::parse_direction(text).ok_or_else(|| {
                 format!(
                     "sequence_next_node: unknown direction '{text}'; \
@@ -226,7 +233,13 @@ fn record_base(
     let base = match *last {
         Some((slot, base)) if slot == raw => base,
         _ => {
-            let text = bases.get(i).unwrap_or_default();
+            let text = match bases.try_get(i) {
+                Ok(Some(text)) => text,
+                Ok(None) => return Ok(()),
+                Err(_) => {
+                    return Err("sequence_next_node: base argument is not valid UTF-8".to_string());
+                }
+            };
             let base = SequenceNextNodeState::parse_base(text).ok_or_else(|| {
                 format!(
                     "sequence_next_node: unknown base '{text}'; expected \
@@ -285,9 +298,8 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
             ));
             return;
         }
-        let events_after = tgt.event_count() + src.event_count();
         if let Err(error) = tgt.try_combine_in_place(src) {
-            info.set_error(&store_error_message(error, events_after));
+            info.set_error(store_error_static(error));
             return;
         }
     }

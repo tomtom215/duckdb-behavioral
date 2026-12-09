@@ -8,7 +8,7 @@
 //! and the safe input and output views in [`super::view`].
 
 use super::view::{Combine, Finalize, I32Kind, States, Update, Varchars, condition_mask};
-use crate::common::config::{conflict_message, invalid_interval_message, out_of_memory_message};
+use crate::common::config::{conflict_message, invalid_interval_message, out_of_memory_static};
 use crate::common::event::Event;
 use crate::common::timestamp::interval_to_micros;
 use crate::window_funnel::{FunnelMode, WindowFunnelState};
@@ -201,7 +201,7 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
         if state.events.capacity() - state.events.len() < needed
             && state.events.try_reserve(needed).is_err()
         {
-            info.set_error(&out_of_memory_message(func, state.events.len() + needed));
+            info.set_error(out_of_memory_static(func));
             return;
         }
         // The same rule as `WindowFunnelState::update`, plus: a mode-taking
@@ -273,8 +273,10 @@ fn row_mode(
     {
         return Ok(Some(mode));
     }
-    let Some(text) = modes.get(i) else {
-        return Ok(None);
+    let text = match modes.try_get(i) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(format!("{func}: mode argument is not valid UTF-8")),
     };
     let mode = parse_mode(text, func)?;
     *last_mode = Some((slot, mode));
@@ -345,10 +347,7 @@ pub(super) fn combine_impl(call: Combine<WindowFunnelState>, func: &str) {
             return;
         }
         if tgt.events.try_reserve(src.events.len()).is_err() {
-            info.set_error(&out_of_memory_message(
-                func,
-                tgt.events.len() + src.events.len(),
-            ));
+            info.set_error(out_of_memory_static(func));
             return;
         }
         tgt.combine_in_place(src);

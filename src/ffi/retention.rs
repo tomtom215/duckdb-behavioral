@@ -11,7 +11,7 @@
 //! [`quack_rs::vector::complex::ListVector`] + [`quack_rs::vector::VectorWriter`]
 //! for LIST output.
 
-use super::view::{BoolListKind, Combine, Finalize, States, Update};
+use super::view::{BoolListKind, Combine, FinalizeList, States, Update};
 use crate::retention::RetentionState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
 use quack_rs::types::{LogicalType, TypeId};
@@ -92,10 +92,12 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
 
 quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, count, offset| {
     // SAFETY: see above.
-    let Finalize {
-        states, mut out, ..
+    let FinalizeList {
+        info,
+        states,
+        mut out,
     } = unsafe {
-        Finalize::<RetentionState, BoolListKind>::from_raw(info, source, result, count, offset)
+        FinalizeList::<RetentionState, BoolListKind>::from_raw(info, source, result, count, offset)
     };
     for i in 0..out.count() {
         match states.get(i) {
@@ -103,6 +105,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
             None => out.set_null(i),
         }
     }
+    out.finish(&info);
 });
 
 #[cfg(test)]

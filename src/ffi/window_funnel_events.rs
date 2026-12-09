@@ -8,7 +8,7 @@
 //! only in finalize, which returns the winning chain's step timestamps as
 //! `LIST(TIMESTAMP)` through [`super::view::Output`] instead of the step count.
 
-use super::view::{Combine, Finalize, TimestampListKind, Update};
+use super::view::{Combine, FinalizeList, TimestampListKind, Update};
 use super::window_funnel::{combine_impl, update_impl};
 use crate::window_funnel::WindowFunnelState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
@@ -105,25 +105,25 @@ quack_rs::aggregate_combine_callback!(events_combine, |info, source, target, cou
 });
 
 // Each list entry is the winning chain's step timestamps; an empty list when
-// no entry condition matches (or the state pointer is null).
+// no entry condition matches, or NULL if state initialization failed.
 quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, count, offset| {
     // SAFETY: see above.
-    let Finalize {
+    let FinalizeList {
+        info,
         mut states,
         mut out,
-        ..
     } = unsafe {
-        Finalize::<WindowFunnelState, TimestampListKind>::from_raw(
+        FinalizeList::<WindowFunnelState, TimestampListKind>::from_raw(
             info, source, result, count, offset,
         )
     };
     for i in 0..out.count() {
-        let timestamps = states
-            .get_mut(i)
-            .map(WindowFunnelState::finalize_events)
-            .unwrap_or_default();
-        out.push(i, &timestamps);
+        match states.get_mut(i) {
+            Some(state) => out.push(i, &state.finalize_events()),
+            None => out.set_null(i),
+        }
     }
+    out.finish(&info);
 });
 
 #[cfg(test)]

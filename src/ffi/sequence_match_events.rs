@@ -12,7 +12,7 @@
 //! for LIST output.
 
 use super::sequence::{combine_impl, update_impl};
-use super::view::{Combine, Finalize, TimestampListKind, Update};
+use super::view::{Combine, FinalizeList, TimestampListKind, Update};
 use crate::sequence::SequenceState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
 use quack_rs::types::{LogicalType, TypeId};
@@ -88,28 +88,32 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
 // pattern) aborts the query.
 quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, count, offset| {
     // SAFETY: see above.
-    let Finalize {
+    let FinalizeList {
         info,
         mut states,
         mut out,
     } = unsafe {
-        Finalize::<SequenceState, TimestampListKind>::from_raw(info, source, result, count, offset)
+        FinalizeList::<SequenceState, TimestampListKind>::from_raw(
+            info, source, result, count, offset,
+        )
     };
     for i in 0..out.count() {
-        let timestamps = match states.get_mut(i) {
-            None => Vec::new(),
-            Some(state) => match state.finalize_events() {
-                Ok(ts) => ts,
-                // A NULL pattern finalizes as an empty list.
-                Err(_) if state.pattern_str.is_none() => Vec::new(),
-                Err(e) => {
-                    info.set_error(&format!("sequence_match_events: {e}"));
-                    Vec::new()
-                }
-            },
+        let Some(state) = states.get_mut(i) else {
+            out.set_null(i);
+            continue;
         };
-        out.push(i, &timestamps);
+        match state.finalize_events() {
+            Ok(ts) => out.push(i, &ts),
+            // A NULL pattern finalizes as an empty list.
+            Err(_) if state.pattern_str.is_none() => out.push(i, &[]),
+            Err(e) => {
+                info.set_error(&format!("sequence_match_events: {e}"));
+                out.set_null(i);
+                return;
+            }
+        }
     }
+    out.finish(&info);
 });
 
 #[cfg(test)]
