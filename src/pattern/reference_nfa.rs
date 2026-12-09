@@ -12,7 +12,7 @@
 //! against it on randomized inputs.
 
 use crate::common::event::Event;
-use crate::common::timestamp::MICROS_PER_SECOND;
+use crate::common::timestamp::TimestampUnit;
 use crate::pattern::executor::MatchResult;
 use crate::pattern::parser::{CompiledPattern, PatternError, PatternStep, TimeOp};
 
@@ -61,13 +61,14 @@ fn time_gate(
     threshold_seconds: i64,
     last_match_ts: Option<i64>,
     event_ts: i64,
+    ticks_per_sec: u64,
 ) -> (bool, bool) {
     let Some(prev_ts) = last_match_ts else {
         // No previous match timestamp; vacuously satisfied.
         return (true, false);
     };
-    let elapsed_us = event_ts.wrapping_sub(prev_ts).cast_unsigned();
-    let elapsed_seconds = (elapsed_us / MICROS_PER_SECOND.cast_unsigned()).cast_signed();
+    let elapsed_ticks = event_ts.wrapping_sub(prev_ts).cast_unsigned();
+    let elapsed_seconds = (elapsed_ticks / ticks_per_sec).cast_signed();
     let satisfied = op.evaluate(elapsed_seconds, threshold_seconds);
     // Elapsed time is non-decreasing over later events, so skipping is only
     // useful while the gate can still (or again) hold: always for >=, >, != ;
@@ -81,14 +82,21 @@ fn time_gate(
     (satisfied, skip)
 }
 
-/// Full NFA-based pattern execution for complex patterns.
-///
-/// Used when the pattern contains time constraints, `.` (`OneEvent`),
-/// or other structures that cannot be handled by the fast paths.
+/// Full NFA-based pattern execution for complex patterns (microseconds).
 pub fn execute_pattern_nfa(
     pattern: &CompiledPattern,
     events: &[Event],
     count_all: bool,
+) -> Result<MatchResult, PatternError> {
+    execute_pattern_nfa_with_unit(pattern, events, count_all, TimestampUnit::Micros)
+}
+
+/// Full NFA-based pattern execution for complex patterns in `unit` ticks.
+pub fn execute_pattern_nfa_with_unit(
+    pattern: &CompiledPattern,
+    events: &[Event],
+    count_all: bool,
+    unit: TimestampUnit,
 ) -> Result<MatchResult, PatternError> {
     // The empty sequence is matched by a pattern made only of `.*` (and
     // counted as nothing), as in ClickHouse; the search below only starts at
@@ -106,6 +114,7 @@ pub fn execute_pattern_nfa(
     let mut total_matches = 0;
     let mut search_start = 0;
     let budget = nfa_budget(events.len(), pattern.steps.len());
+    let ticks_per_sec = unit.ticks_per_second();
     // Pre-allocate the NFA state stack once and reuse across all starting
     // positions. This eliminates per-position heap allocation: instead of
     // O(N) alloc/free pairs, we do O(1) total allocations. The Vec is
@@ -113,7 +122,14 @@ pub fn execute_pattern_nfa(
     let mut states = Vec::with_capacity(pattern.steps.len() * 2);
 
     while search_start < events.len() {
-        if let Some(next) = try_match_from(pattern, events, search_start, budget, &mut states)? {
+        if let Some(next) = try_match_from(
+            pattern,
+            events,
+            search_start,
+            budget,
+            ticks_per_sec,
+            &mut states,
+        )? {
             total_matches += 1;
             if !count_all {
                 return Ok(MatchResult {
@@ -149,6 +165,7 @@ fn try_match_from(
     events: &[Event],
     start: usize,
     budget: usize,
+    ticks_per_sec: u64,
     states: &mut Vec<NfaState>,
 ) -> Result<Option<usize>, PatternError> {
     states.clear();
@@ -249,6 +266,7 @@ fn try_match_from(
                     *threshold_seconds,
                     state.last_match_ts,
                     event.timestamp_us,
+                    ticks_per_sec,
                 );
                 // Lazy order: advancing the pattern is explored first
                 // (pushed last), mirroring `.*`.
@@ -271,22 +289,27 @@ fn try_match_from(
     Ok(None)
 }
 
-/// Executes a compiled pattern and returns matched condition timestamps.
-///
-/// Returns timestamps for `(?N)` condition steps only (not `.`, `.*`, or
-/// time constraints). Returns the timestamps of the first completed match,
-/// or of the longest partial chain when none completes (empty when not even
-/// the first step matched). Events must be sorted by timestamp (ascending)
-/// before calling.
+/// Executes a compiled pattern and returns matched condition timestamps
+/// (microseconds).
 pub fn execute_pattern_events(
     pattern: &CompiledPattern,
     events: &[Event],
+) -> Result<Vec<i64>, PatternError> {
+    execute_pattern_events_with_unit(pattern, events, TimestampUnit::Micros)
+}
+
+/// Executes a compiled pattern in `unit` ticks and returns matched condition
+/// timestamps.
+pub fn execute_pattern_events_with_unit(
+    pattern: &CompiledPattern,
+    events: &[Event],
+    unit: TimestampUnit,
 ) -> Result<Vec<i64>, PatternError> {
     if events.is_empty() || pattern.steps.is_empty() {
         return Ok(Vec::new());
     }
 
-    try_match_from_with_timestamps(pattern, events, 0, events.len())
+    try_match_from_with_timestamps(pattern, events, 0, events.len(), unit.ticks_per_second())
 }
 
 /// Tries to match the full pattern starting from position range `[start, end)`,
@@ -296,13 +319,19 @@ fn try_match_from_with_timestamps(
     events: &[Event],
     search_start: usize,
     search_end: usize,
+    ticks_per_sec: u64,
 ) -> Result<Vec<i64>, PatternError> {
     let budget = nfa_budget(events.len(), pattern.steps.len());
     let mut best_partial = Vec::new();
     for start in search_start..search_end {
-        if let Some(timestamps) =
-            try_match_collecting(pattern, events, start, budget, &mut best_partial)?
-        {
+        if let Some(timestamps) = try_match_collecting(
+            pattern,
+            events,
+            start,
+            budget,
+            ticks_per_sec,
+            &mut best_partial,
+        )? {
             // A complete match: every complete match has the same length, so
             // the first one found (in lazy exploration order, ascending
             // starts) is the result — mirroring ClickHouse.
@@ -321,6 +350,7 @@ fn try_match_collecting(
     events: &[Event],
     start: usize,
     budget: usize,
+    ticks_per_sec: u64,
     best_partial: &mut Vec<i64>,
 ) -> Result<Option<Vec<i64>>, PatternError> {
     // Count how many Condition steps are in the pattern
@@ -362,24 +392,18 @@ fn try_match_collecting(
         // No more events to consume. ClickHouse treats trailing `.*`,
         // `(?t<=N)`, `(?t<N)` and `(?t>=0)` as matching the empty remainder.
         if state.event_idx >= events.len() {
-            match &pattern.steps[state.step_idx] {
-                PatternStep::AnyEvents => {
-                    states.push(NfaStateWithTimestamps {
-                        step_idx: state.step_idx + 1,
-                        ..state
-                    });
+            let vacuous = match &pattern.steps[state.step_idx] {
+                PatternStep::AnyEvents => true,
+                PatternStep::TimeConstraint(op, t) => {
+                    matches!(op, TimeOp::Lte | TimeOp::Lt) || (matches!(op, TimeOp::Gte) && *t == 0)
                 }
-                PatternStep::TimeConstraint(op, threshold) => {
-                    let vacuous_at_end = matches!(op, TimeOp::Lte | TimeOp::Lt)
-                        || (matches!(op, TimeOp::Gte) && *threshold == 0);
-                    if vacuous_at_end {
-                        states.push(NfaStateWithTimestamps {
-                            step_idx: state.step_idx + 1,
-                            ..state
-                        });
-                    }
-                }
-                _ => continue,
+                _ => false,
+            };
+            if vacuous {
+                states.push(NfaStateWithTimestamps {
+                    step_idx: state.step_idx + 1,
+                    ..state
+                });
             }
             continue;
         }
@@ -426,6 +450,7 @@ fn try_match_collecting(
                     *threshold_seconds,
                     state.last_match_ts,
                     event.timestamp_us,
+                    ticks_per_sec,
                 );
                 if skip_event {
                     states.push(NfaStateWithTimestamps {

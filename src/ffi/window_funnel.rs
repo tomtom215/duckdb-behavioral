@@ -8,13 +8,15 @@
 //! and the safe input and output views in [`super::view`].
 
 use super::view::{
-    Combine, FastConditions, Finalize, I32Kind, Intervals, States, Update, Varchars, condition_mask,
+    Combine, ConditionCols, FastConditions, Finalize, I32Kind, Intervals, States, Update, Varchars,
 };
 use crate::common::config::{conflict_message, invalid_interval_message, out_of_memory_static};
 use crate::common::event::Event;
-use crate::common::timestamp::interval_to_micros;
+use crate::common::timestamp::{TimestampUnit, interval_to_micros};
 use crate::window_funnel::{FunnelMode, WindowFunnelState};
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::TypeId;
 
 /// Error text listing every SQL mode string `window_funnel` accepts.
@@ -42,28 +44,39 @@ impl quack_rs::aggregate::AggregateState for WindowFunnelState {}
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_window_funnel(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_window_funnel<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
     // Register both overload groups under the same function set name.
     // DuckDB distinguishes them by parameter types.
     let mut builder = AggregateFunctionSetBuilder::new("window_funnel").returns(TypeId::Integer);
-    // The same overloads for TIMESTAMP and TIMESTAMPTZ (both int64
-    // microseconds since the epoch, read identically).
-    for ts in super::TIMESTAMP_TYPES {
+    // Register overloads for every supported timestamp type (TIMESTAMP,
+    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+).
+    for &ts in ts_types {
+        let (update_fn, update_with_mode_fn) = match super::timestamp_unit_for(ts) {
+            TimestampUnit::Micros => (
+                state_update as quack_rs::aggregate::UpdateFn,
+                state_update_with_mode as quack_rs::aggregate::UpdateFn,
+            ),
+            TimestampUnit::Nanos => (
+                state_update_ns as quack_rs::aggregate::UpdateFn,
+                state_update_with_mode_ns as quack_rs::aggregate::UpdateFn,
+            ),
+        };
         builder = builder
-            // Group 1: WITHOUT mode parameter: (INTERVAL, TIMESTAMP, BOOL×N)
+            // Group 1: WITHOUT mode parameter: (INTERVAL, ts, BOOL×N)
             .overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
                 let mut b = builder.param(TypeId::Interval).param(ts);
                 for _ in 0..n {
                     b = b.param(TypeId::Boolean);
                 }
                 b.ffi_state::<WindowFunnelState>()
-                    .update(state_update)
+                    .update(update_fn)
                     .combine(state_combine)
                     .finalize(state_finalize)
             })
-            // Group 2: WITH mode parameter: (INTERVAL, VARCHAR, TIMESTAMP, BOOL×N)
+            // Group 2: WITH mode parameter: (INTERVAL, VARCHAR, ts, BOOL×N)
             .overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
                 let mut b = builder
                     .param(TypeId::Interval)
@@ -73,7 +86,7 @@ pub fn register_window_funnel(
                     b = b.param(TypeId::Boolean);
                 }
                 b.ffi_state::<WindowFunnelState>()
-                    .update(state_update_with_mode)
+                    .update(update_with_mode_fn)
                     .combine(state_combine)
                     .finalize(state_finalize)
             });
@@ -93,23 +106,38 @@ pub fn register_window_funnel(
 quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
-    // No mode parameter: INTERVAL(0), TIMESTAMP(1), BOOLEAN(2..N)
-    update_impl(call, false, "window_funnel");
+    // No mode parameter: INTERVAL(0), TIMESTAMP|TIMESTAMPTZ(1), BOOLEAN(2..N)
+    update_impl(call, false, TimestampUnit::Micros, "window_funnel");
 });
 
 quack_rs::aggregate_update_callback!(state_update_with_mode, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
-    // With mode parameter: INTERVAL(0), VARCHAR(1), TIMESTAMP(2), BOOLEAN(3..N)
-    update_impl(call, true, "window_funnel");
+    // With mode parameter: INTERVAL(0), VARCHAR(1), TIMESTAMP|TIMESTAMPTZ(2), BOOLEAN(3..N)
+    update_impl(call, true, TimestampUnit::Micros, "window_funnel");
 });
 
-/// Shared update implementation for both signatures.
+quack_rs::aggregate_update_callback!(state_update_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
+    // No mode parameter: INTERVAL(0), TIMESTAMP_NS|TIMESTAMPTZ_NS(1), BOOLEAN(2..N)
+    update_impl(call, false, TimestampUnit::Nanos, "window_funnel");
+});
+
+quack_rs::aggregate_update_callback!(state_update_with_mode_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
+    // With mode parameter: INTERVAL(0), VARCHAR(1), TIMESTAMP_NS|TIMESTAMPTZ_NS(2), BOOLEAN(3..N)
+    update_impl(call, true, TimestampUnit::Nanos, "window_funnel");
+});
+
+/// Shared update implementation for all `window_funnel` / `window_funnel_events`
+/// signatures (microsecond and nanosecond, with and without mode).
 ///
 /// When `has_mode` is true, column layout is:
-///   \[0\] INTERVAL, \[1\] VARCHAR (mode), \[2\] TIMESTAMP, \[3..N\] BOOLEAN
+///   \[0\] INTERVAL, \[1\] VARCHAR (mode), \[2\] timestamp, \[3..N\] BOOLEAN
 /// When `has_mode` is false, column layout is:
-///   \[0\] INTERVAL, \[1\] TIMESTAMP, \[2..N\] BOOLEAN
+///   \[0\] INTERVAL, \[1\] timestamp, \[2..N\] BOOLEAN
 ///
 /// Invalid configuration (month-based or negative window, unknown mode string)
 /// aborts the query via `AggregateFunctionInfo::set_error` instead of
@@ -117,7 +145,13 @@ quack_rs::aggregate_update_callback!(state_update_with_mode, |info, input, state
 ///
 /// `func` names the SQL function in error messages (`window_funnel` or
 /// `window_funnel_events`).
-pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func: &str) {
+#[inline]
+pub(super) fn update_impl(
+    call: Update<WindowFunnelState>,
+    has_mode: bool,
+    unit: TimestampUnit,
+    func: &str,
+) {
     let Update {
         info,
         chunk,
@@ -133,13 +167,16 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
     let windows = unsafe { chunk.intervals(0) };
     // SAFETY: with a mode, column 1 is registered as VARCHAR.
     let modes = has_mode.then(|| unsafe { chunk.varchars(1) });
-    // SAFETY: the timestamp column is registered as TIMESTAMP or TIMESTAMPTZ.
+    // SAFETY: the timestamp column is registered as TIMESTAMP, TIMESTAMPTZ,
+    // TIMESTAMP_NS, or TIMESTAMPTZ_NS.
     let timestamps = unsafe { chunk.timestamps(ts_col) };
     // SAFETY: every column after the timestamp is registered as BOOLEAN.
     let conditions = unsafe { chunk.bool_range(bool_start..chunk.cols()) };
     let ts_slice = timestamps.as_slice_if_all_valid();
     let fast_conds = FastConditions::try_new(&conditions);
     let windows_all_valid = windows.all_valid();
+    let nullable_conds = (!windows_all_valid || ts_slice.is_none() || fast_conds.is_none())
+        .then(|| ConditionCols::new(&conditions, chunk.rows()));
 
     // The mode and window are normally the same on every row: remember the
     // last raw value of each and its parse, and redo the parse only when a
@@ -156,6 +193,7 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
         let Some(state) = states.get_mut(run.start) else {
             continue;
         };
+        state.timestamp_unit = unit;
 
         // 1. Configuration. Validate and record every non-NULL window and mode
         //    across all rows of the run — including rows with a NULL timestamp
@@ -210,13 +248,13 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
                             (bitmask != 0 || keep_empty).then(|| Event::new(timestamp_us, bitmask))
                         }),
                 );
-        } else {
+        } else if let Some(conds) = nullable_conds.as_ref() {
             state.events.extend(run.filter_map(|i| {
                 if !windows.is_valid(i) {
                     return None;
                 }
                 let timestamp_us = timestamps.get(i)?;
-                let bitmask = condition_mask(&conditions, i);
+                let bitmask = conds.mask(i);
                 (bitmask != 0 || keep_empty).then(|| Event::new(timestamp_us, bitmask))
             }));
         }
@@ -610,5 +648,40 @@ mod tests {
         let r2 = result2.finalize();
 
         assert_eq!(r1, r2, "combine must be associative");
+    }
+
+    #[test]
+    fn test_funnel_aggregate_with_combine_micros_and_nanos() {
+        let mut micros = AggregateTestHarness::<WindowFunnelState>::aggregate_with_combine(
+            [
+                Event::new(1_000_000, 0b001),
+                Event::new(2_000_000, 0b010),
+                Event::new(3_000_000, 0b100),
+            ],
+            |s, e| {
+                s.window_size_us = 5_000_000;
+                s.window_set = true;
+                s.mode = FunnelMode::STRICT_INCREASE;
+                s.mode_set = true;
+                s.update(e, 3);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert_eq!(micros.finalize(), 3);
+
+        let mut nanos = AggregateTestHarness::<WindowFunnelState>::aggregate_with_combine(
+            [Event::new(1, 0b01), Event::new(400, 0b10)],
+            |s, e| {
+                s.timestamp_unit = TimestampUnit::Nanos;
+                s.window_size_us = 1; // 1_000 ns
+                s.window_set = true;
+                s.mode = FunnelMode::STRICT_INCREASE;
+                s.mode_set = true;
+                s.update(e, 2);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert_eq!(nanos.timestamp_unit, TimestampUnit::Nanos);
+        assert_eq!(nanos.finalize(), 2);
     }
 }

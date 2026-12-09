@@ -33,7 +33,7 @@ src/
 │   ├── mod.rs
 │   ├── config.rs           # Error messages for per-group constant arguments and out-of-memory
 │   ├── event.rs            # Event type (u32 bitmask conditions, Copy) shared by window_funnel, sequence_*
-│   └── timestamp.rs        # Interval-to-microseconds conversion
+│   └── timestamp.rs        # Interval-to-microseconds conversion + TimestampUnit (Micros / Nanos)
 ├── pattern/
 │   ├── mod.rs
 │   ├── parser.rs           # Recursive descent parser for sequence patterns
@@ -46,15 +46,15 @@ src/
 ├── sequence_next_node.rs   # Sequence next node state (sequential matching, one byte buffer of values per state)
 ├── oracle_tests.rs         # Test-only: window_funnel vs an exhaustive reference; order/combine invariance for every state
 └── ffi/
-    ├── mod.rs              # register_all() — dispatches to all FFI modules via Registrar trait
-    ├── view.rs             # Safe views over DuckDB's raw handles (Chunk/columns, States<T>, Output<K>): the only unsafe constructors
-    ├── sessionize.rs       # FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 2 overloads)
+    ├── mod.rs              # register_all<R: Registrar>() — dispatches to all FFI modules + dynamic TIMESTAMPTZ_NS probing
+    ├── view.rs             # Safe views over DuckDB's raw handles (DataChunk, validity_words, States<T>, Output<K>): the only unsafe constructors
+    ├── sessionize.rs       # FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 3/4 overloads)
     ├── version.rs          # behavioral_version() scalar via quack-rs ScalarFunctionBuilder
-    ├── retention.rs        # FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListVector
+    ├── retention.rs        # FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListBuilder
     ├── window_funnel.rs    # FFI via quack-rs builder + FfiState + VectorReader/VectorWriter
-    ├── window_funnel_events.rs   # FFI sharing window_funnel update/combine + LIST(TIMESTAMP) finalize
+    ├── window_funnel_events.rs   # FFI sharing window_funnel update/combine + LIST(<ts>) finalize
     ├── sequence.rs         # FFI via quack-rs builder for sequence_match + sequence_count
-    ├── sequence_match_events.rs  # FFI via quack-rs builder + returns_logical(LIST(TIMESTAMP)) + ListVector
+    ├── sequence_match_events.rs  # FFI via quack-rs builder + returns_logical(LIST(<ts>)) + ListBuilder
     └── sequence_next_node.rs     # FFI via quack-rs builder + Output<VarcharKind>
 ```
 
@@ -78,19 +78,24 @@ src/
    ([crates.io](https://crates.io/crates/quack-rs)) which wraps the raw C API with safe builders
    (`AggregateFunctionSetBuilder`), state management (`FfiState<T>`, installed
    with `ffi_state::<T>()`), panic-guarded callbacks
-   (`aggregate_{update,combine,finalize}_callback!`), vector I/O
-   (`VectorReader`/`VectorWriter` including `write_varchar` with inline ≤12 B
-   writes, `try_read_str`, and `ListBuilder`), complex type helpers
+   (`aggregate_{update,combine,finalize}_callback!`), chunk/vector I/O
+   (`DataChunk::from_raw`, `VectorReader`/`VectorWriter` including
+   `validity_words()` for word-level validity bitmaps, `write_varchar` with
+   inline ≤12 B writes, `try_read_str`, and `ListBuilder`), runtime type probing
+   (`LogicalType::try_new(TypeId::TimestampTzNs)`), complex type helpers
    (`ListVector`, `LogicalType::list()`), and parameterized return type support
    (`returns_logical(LogicalType)`). All 8 aggregate functions use quack-rs builders for registration --
    the seven variadic functions via `AggregateFunctionSetBuilder` (including
-   `retention` and `sequence_match_events`, which use
+   `retention`, `window_funnel_events`, and `sequence_match_events`, which use
    `returns_logical(LogicalType::list(...))` for their `LIST(T)` return types),
-   and `sessionize` via the same builder with a fixed argument list (2
-   overloads, one per timestamp type; DuckDB windows any aggregate, so no
-   window-specific registration exists).
+   and `sessionize` via the same builder with a fixed argument list (one
+   overload per supported timestamp type; DuckDB windows any aggregate, so no
+   window-specific registration exists). Registration functions are generic over
+   `R: quack_rs::connection::Registrar`.
    The dev-only companion crate `quack-rs-tools` v0.21.0 provides
-   `AggregateTestHarness`, `validate::description_yml`, `validate::validate_release_profile`,
+   `AggregateTestHarness` (including `aggregate_with_combine`),
+   `testing::MockRegistrar` (pure-Rust registration tests executed under Miri),
+   `validate::description_yml`, `validate::validate_release_profile`,
    `append_metadata`, and (behind feature `e2e = ["quack-rs-tools/bundled-test-prebuilt"]`)
    `testing::InMemoryDb` for the in-process extension-load integration tests (see [Testing](#testing)).
 
@@ -98,13 +103,19 @@ src/
    doesn't exist, we register function sets via
    `AggregateFunctionSetBuilder::overloads(range, ...)`, which automatically calls
    `duckdb_aggregate_function_set_name` on each overload. Every timestamp
-   argument is registered for both `TIMESTAMP` and `TIMESTAMPTZ`
-   (`ffi::TIMESTAMP_TYPES`; same int64 microseconds; the `*_events`
-   functions return `LIST(TIMESTAMPTZ)` for `TIMESTAMPTZ` input), so:
-   `retention` 31 overloads (2..=32 conditions, no timestamp), `sequence_*`
-   62, `window_funnel` / `window_funnel_events` 128 (1..=32 conditions, with
-   and without a mode), `sequence_next_node` 64, `sessionize` 2 (540 with
-   `behavioral_version`, checked with `duckdb_functions()`).
+   argument is registered for `TIMESTAMP`, `TIMESTAMPTZ`, and `TIMESTAMP_NS` on
+   all DuckDB versions (`ffi::BASE_TIMESTAMP_TYPES`), plus `TIMESTAMPTZ_NS` on
+   DuckDB 2.0+ (`ffi::ALL_TIMESTAMP_TYPES`, dynamically selected at load time via
+   `ffi::supported_timestamp_types()`, which probes
+   `LogicalType::try_new(TypeId::TimestampTzNs)` using only stable C API slots).
+   The `*_events` functions return `LIST(<ts>)` matching the input timestamp
+   type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
+   Overload counts (`DuckDB 1.x` / `DuckDB 2.0+`): `retention` 31 (2..=32
+   conditions, no timestamp), `sequence_*` 93 / 124 each, `window_funnel` /
+   `window_funnel_events` 192 / 256 each (1..=32 conditions, with and without a
+   mode), `sequence_next_node` 96 / 128, `sessionize` 3 / 4, plus
+   `behavioral_version` 1 — **794** overloads on DuckDB 1.x and **1,048** on
+   DuckDB 2.0+ (checked with `duckdb_functions()`).
 
 4. **Combinable `FunnelMode` bitflags**: `window_funnel` modes are represented as a
    `u8` bitflag struct (`FunnelMode(u8)`) rather than a mutually exclusive enum. This
@@ -130,10 +141,10 @@ src/
    symbol is generated by the macro, which handles API initialization, connection
    management via `duckdb_connect`/`duckdb_disconnect`, and error reporting. The
    closure receives a `&Connection` implementing the `Registrar` trait, providing
-   a version-agnostic API for registering extension components. All eight
-   aggregate functions register their `TIMESTAMP` / `TIMESTAMPTZ` overloads via
-   `con.register_aggregate_set(builder)` — nothing touches the raw connection
-   handle.
+   a version-agnostic API for registering extension components. `ffi::register_all`
+   and all per-function `register_*` helpers are generic over `R: Registrar`, so
+   production registration and pure-Rust `MockRegistrar` unit tests share the
+   exact same registration code — nothing touches the raw connection handle.
 
    The closure runs inside one transaction on the registration connection
    (`EntryPointOptions::new().abi_policy(AbiPolicy::Strict).registration(Registration::Transactional)`,
@@ -187,10 +198,10 @@ cargo build --release
 # installed are skipped): ./scripts/check.sh   (--quick skips docs and the
 # stable-API check)
 
-# Unit tests (561): nothing to install, no libduckdb.
+# Unit tests (585): nothing to install, no libduckdb.
 cargo test --lib
 
-# All tests (561 unit + 38 integration + 1 doc-test). The integration tests
+# All tests (585 unit + 42 integration + 1 doc-test). The integration tests
 # (`tests/extension_load.rs`, feature `e2e`) LOAD the release library into a
 # real DuckDB, which needs a libduckdb to link. DUCKDB_DOWNLOAD_LIB=1 makes
 # libduckdb-sys download a prebuilt one (cached in target/duckdb-download/)
@@ -248,15 +259,17 @@ make configure release test_release
 | `sequence_next_node` | `(VARCHAR, VARCHAR, TIMESTAMP, VARCHAR, BOOLEAN, BOOLEAN, ...)` | `VARCHAR` | Next event value after pattern match |
 | `behavioral_version` | `()` | `VARCHAR` | Loaded extension version (diagnostic scalar) |
 
-Every `TIMESTAMP` argument also accepts `TIMESTAMPTZ` (the `*_events`
-functions then return `TIMESTAMPTZ[]`). `TIMESTAMP_NS`, `_MS`, `_S` and `DATE`
-convert implicitly; `TIMESTAMPTZ_NS` (new in DuckDB 2.0.0) has no implicit cast
-and is a binder error without `::TIMESTAMPTZ` (checked on 2.0.0). Accepting it
-would be a third timestamp type: 794 overloads on 2.x instead of 540 (arithmetic
-from the per-function counts above), registered only when
-`LogicalType::try_new(TypeId::TimestampTzNs)` succeeds, since the type id does
-not exist before 2.0.0, plus an ns-to-microsecond conversion in
-`ffi/view.rs`. Not done; decide it as its own change.
+Every `TIMESTAMP` argument natively accepts `TIMESTAMP`, `TIMESTAMPTZ`,
+`TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, registered
+dynamically when `LogicalType::try_new(TypeId::TimestampTzNs)` succeeds). The
+`*_events` functions return the matching list type (`TIMESTAMP[]`,
+`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`). Coarser types
+(`TIMESTAMP_S`, `TIMESTAMP_MS`, `DATE`) continue to convert implicitly to
+`TIMESTAMP` without binder ambiguity. Nanosecond inputs preserve exact
+sub-microsecond precision in `Event::timestamp_us` (storing nanoseconds when
+`TimestampUnit::Nanos` is set) with saturating `u64` scaling of `INTERVAL`
+microseconds (`× 1_000`) and `1_000_000_000` ticks/sec for sequence `(?t)`
+constraints — zero overhead on the microsecond hot path.
 
 ## Dependencies
 
@@ -266,10 +279,11 @@ not exist before 2.0.0, plus an ns-to-microsecond conversion in
   `AbiPolicy::Strict` and `Registration::Transactional`,
   `Connection`/`Registrar` trait for version-agnostic registration,
   `AggregateFunctionSetBuilder` (with `returns_logical(LogicalType)` for `LIST(T)` returns),
-  `FfiState<T>`, `VectorReader`/`VectorWriter` (including `try_read_str` and inline
-  `write_varchar`), `ListBuilder`/`ListVector` for LIST output, and
-  `LogicalType::list()` for parameterized types. Re-exports `libduckdb-sys`
-  with `loadable-extension` feature.
+  `FfiState<T>`, `DataChunk`, `VectorReader`/`VectorWriter` (including
+  `validity_words()`, `try_read_str`, and inline `write_varchar`),
+  `ListBuilder`/`ListVector` for LIST output, and `LogicalType::list()` /
+  `LogicalType::try_new()` for parameterized and runtime-probed types. Re-exports
+  `libduckdb-sys` with `loadable-extension` feature.
 - `smallvec = "1.16.6"` (`const_new`) — Inline storage for the first two events
   of a group (`SmallVec<[Event; 2]>` in `window_funnel` and `sequence`) and
   chunk-level condition columns (`SmallVec<[Bools; 32]>`), so millions of tiny
@@ -285,8 +299,9 @@ not exist before 2.0.0, plus an ns-to-microsecond conversion in
 
 **Dev-only** (unit tests and benchmarks):
 - `quack-rs-tools` v0.21.0 — Testing, validation, and metadata-stamping companion
-  crate (`AggregateTestHarness`, `validate::description_yml`,
-  `validate::validate_release_profile`, `append_metadata`).
+  crate (`AggregateTestHarness`, `testing::MockRegistrar`,
+  `validate::description_yml`, `validate::validate_release_profile`,
+  `append_metadata`).
 - Feature `e2e = ["quack-rs-tools/bundled-test-prebuilt"]` — gates the in-process
   extension-load tests (`[[test]] extension_load`, `required-features`). It
   makes `quack-rs-tools` depend on the `duckdb` crate (and with it the arrow stack) for
@@ -347,30 +362,32 @@ Every change MUST meet these requirements:
 ### Current Metrics
 
 - **Zero clippy warnings** with pedantic, nursery, and cargo lint groups enabled
-- **561 unit tests** covering all functions, edge cases, combine associativity,
+- **585 unit tests** covering all functions, edge cases, combine associativity,
   property-based testing (proptest), mutation-testing-guided coverage,
-  ClickHouse mode combinations, and `AggregateTestHarness` combine
-  config-propagation tests for all 8 aggregate functions (across 7 FFI test
-  modules -- `sequence_match` and `sequence_count` share one state type;
-  `window_funnel_events` shares `WindowFunnelState`). `src/oracle_tests.rs`
+  ClickHouse mode combinations, pure-Rust `MockRegistrar` registration
+  verification, `validity_words` bitmap tests, and `AggregateTestHarness`
+  (`combine` + `aggregate_with_combine`) tests for all 8 aggregate functions
+  (across 7 FFI test modules -- `sequence_match` and `sequence_count` share one
+  state type; `window_funnel_events` shares `WindowFunnelState`). `src/oracle_tests.rs`
   checks `window_funnel` against an exhaustive reference and every state for
   order/split/combine-tree invariance (below).
 - **1 doc-test** for the pattern parser
-- **38 in-process integration tests** (`tests/extension_load.rs`): build the real
+- **42 in-process integration tests** (`tests/extension_load.rs`): build the real
   release `cdylib`, append the DuckDB metadata footer via `quack-rs-tools`, `LOAD` it into an
   in-memory DuckDB via `quack_rs_tools::testing::InMemoryDb::open_unsigned()`, and
   exercise all 8 aggregate functions plus the `behavioral_version()` scalar
-  through live SQL — the registration/FFI path unit
-  tests cannot reach, now covered inside `cargo test` (no external CLI)
+  through live SQL — including native `TIMESTAMP_NS` / `TIMESTAMPTZ_NS`
+  sub-microsecond precision, implicit cast unambiguity, and multi-word nullable
+  boolean condition columns
 - **E2E tests** against real DuckDB CLIs: 8 SQL logic test files with 78
   directives (44 result-checked queries) covering all 8 functions with multiple
   scenarios (basic, timeout, modes, GROUP BY, no-match, NULL inputs, empty
   tables, all funnel modes, 5+ conditions, all 8 direction/base combinations),
-  and `scripts/compat-check.sh`: 21 asserted queries (all functions,
-  `TIMESTAMPTZ`, NULLs, error messages, the 540-overload count, a 1- vs
-  4-thread determinism check; 25 on 2.x, where the crash shapes of
-  duckdb/duckdb#26109 also run), run on Linux and macOS in DuckDB 2.0.1 and on
-  Linux in 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0
+  and `scripts/compat-check.sh`: 25 asserted queries (all functions,
+  `TIMESTAMPTZ`, `TIMESTAMP_NS`, NULLs, error messages, the 794 / 1,048 overload
+  count, a 1- vs 4-thread determinism check; 33 on 2.x, where the crash shapes of
+  duckdb/duckdb#26109 and `TIMESTAMPTZ_NS` checks also run), run on Linux and macOS
+  in DuckDB 2.0.1 and on Linux in 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0
 - **7 Criterion benchmark files** (sessionize, retention, window_funnel, sequence, sort,
   sequence_next_node, sequence_match_events) with combine benchmarks, realistic
   cardinality benchmarks, and throughput reporting up to 1B elements
@@ -540,9 +557,10 @@ Other:
 6. **NULLs**: ClickHouse skips rows with any NULL argument; we treat NULL
    conditions as false, skip NULL timestamps, keep NULL `sequence_next_node`
    values.
-7. **Units**: `INTERVAL` windows (months rejected); microsecond timestamps,
-   `(?t)` thresholds in seconds with elapsed time floored (`(?t==N)` means
-   `[N, N+1)`); gaps touching `±infinity` computed exactly in `u64`.
+7. **Units**: `INTERVAL` windows (months rejected); microsecond
+   (`TIMESTAMP`/`TIMESTAMPTZ`) or nanosecond (`TIMESTAMP_NS`/`TIMESTAMPTZ_NS`)
+   timestamps, `(?t)` thresholds in seconds with elapsed time floored (`(?t==N)`
+   means `[N, N+1)`); gaps touching `±infinity` computed exactly in `u64`.
 8. **Accepted input**: we accept pattern whitespace, `'strict'`, and two
    consecutive time constraints after an event; ClickHouse accepts an empty
    pattern and `u64` thresholds.
@@ -562,12 +580,13 @@ Tests are organized as `#[cfg(test)] mod tests` within each module.
 - **Edge cases**: Threshold boundaries, NULL handling, empty inputs
 - **Combine correctness**: Empty combine, boundary detection, associativity,
   config propagation via `AggregateTestHarness`
-- **Property-based tests**: 40 proptest tests verifying algebraic properties
+- **Property-based tests**: 42 proptest tests verifying algebraic properties
   (associativity, commutativity, identity, idempotency, monotonicity),
   including tests at the 32-condition limit, a brute-force check of the
-  `strict_once` matching, and 2 differential tests checking the pattern
-  matcher against the original backtracking search
-  (`src/pattern/reference_nfa.rs`, test-only) result for result
+  `strict_once` matching, nanosecond-unit funnel oracle parity, and 3
+  differential tests checking the pattern matcher against the original
+  backtracking search (`src/pattern/reference_nfa.rs`, test-only) result for
+  result (microsecond and nanosecond units)
 - **Oracle and invariance tests** (`src/oracle_tests.rs`): `window_funnel` is
   compared with an exhaustive reference over every mode combination, and every
   state (`window_funnel`, `sequence_*`, `retention`, `sequence_next_node`)
@@ -596,8 +615,8 @@ Tests are organized as `#[cfg(test)] mod tests` within each module.
   and range rebasing in the byte arena
 
 Run with `cargo test --lib` (unit tests) or `DUCKDB_DOWNLOAD_LIB=1 cargo test
---all-features` (everything). The 561 unit tests take a few
-seconds (the doc-test about 1 s). The 38 in-process integration tests add
+--all-features` (everything). The 585 unit tests take a few
+seconds (the doc-test about 1 s). The 42 in-process integration tests add
 20–35 s when the release `cdylib` must be rebuilt (they build and `LOAD` it)
 and about 5 s once it is cached. CI runs the same tests with
 `cargo nextest run --lib --tests --all-features` plus `cargo test --doc`
@@ -858,11 +877,12 @@ Hard-won knowledge from developing this extension. Consult before making changes
   setter exists.
 
 - **Window usage needs no special registration**: `sessionize` is registered as
-  a plain aggregate (`AggregateFunctionSetBuilder`, 2 overloads); DuckDB drives any aggregate
-  through update/combine/finalize when it appears in an `OVER` clause. The
-  window-specific care lives in the state, not the registration: O(1) combine
-  for segment trees, and `current_row_null` propagating from the right-hand
-  segment so NULL-timestamp rows emit NULL.
+  a plain aggregate (`AggregateFunctionSetBuilder`, 3 overloads on DuckDB 1.x /
+  4 on 2.0+); DuckDB drives any aggregate through update/combine/finalize when
+  it appears in an `OVER` clause. The window-specific care lives in the state,
+  not the registration: O(1) combine for segment trees, `timestamp_unit`
+  propagation, and `current_row_null` propagating from the right-hand segment so
+  NULL-timestamp rows emit NULL.
 
 ### Performance Gotchas
 

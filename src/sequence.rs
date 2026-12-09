@@ -31,7 +31,10 @@
 use std::sync::Arc;
 
 use crate::common::event::{Event, sort_events};
-use crate::pattern::executor::{MatchResult, execute_pattern, execute_pattern_events};
+use crate::common::timestamp::TimestampUnit;
+use crate::pattern::executor::{
+    MatchResult, execute_pattern_events_with_unit, execute_pattern_with_unit,
+};
 use crate::pattern::parser::{CompiledPattern, PatternError, parse_pattern};
 
 /// State for `sequence_match` and `sequence_count` aggregate functions.
@@ -58,6 +61,10 @@ pub struct SequenceState {
     /// rows while keeping all-`NULL`-timestamp groups returning `NULL` for
     /// `sequence_match` / `sequence_count`.
     pub has_valid_row: bool,
+    /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
+    /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
+    /// Fits in the existing trailing struct padding (0 extra bytes).
+    pub timestamp_unit: TimestampUnit,
 }
 
 impl SequenceState {
@@ -69,6 +76,7 @@ impl SequenceState {
             pattern_str: None,
             compiled_pattern: None,
             has_valid_row: false,
+            timestamp_unit: TimestampUnit::Micros,
         }
     }
 
@@ -125,6 +133,7 @@ impl SequenceState {
             pattern_str,
             compiled_pattern,
             has_valid_row: self.has_valid_row || other.has_valid_row,
+            timestamp_unit: self.timestamp_unit.combine(other.timestamp_unit),
         }
     }
 
@@ -141,6 +150,7 @@ impl SequenceState {
     pub fn combine_in_place(&mut self, other: &Self) {
         self.events.extend_from_slice(&other.events);
         self.has_valid_row |= other.has_valid_row;
+        self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
         if self.pattern_str.is_none() {
             self.pattern_str.clone_from(&other.pattern_str);
             self.compiled_pattern.clone_from(&other.compiled_pattern);
@@ -160,7 +170,7 @@ impl SequenceState {
             .compiled_pattern
             .as_ref()
             .expect("compiled_pattern was set on the line above");
-        execute_pattern(pattern, &self.events, count_all)
+        execute_pattern_with_unit(pattern, &self.events, count_all, self.timestamp_unit)
     }
 
     /// Executes `sequence_match` — returns true if the pattern matches.
@@ -202,7 +212,7 @@ impl SequenceState {
             .compiled_pattern
             .as_ref()
             .expect("compiled_pattern was set on the line above");
-        execute_pattern_events(pattern, &self.events)
+        execute_pattern_events_with_unit(pattern, &self.events, self.timestamp_unit)
     }
 }
 
@@ -695,6 +705,36 @@ mod tests {
         target.combine_in_place(&s3);
         assert!(target.finalize_match().unwrap());
         assert_eq!(target.events.len(), 3);
+    }
+
+    #[test]
+    fn test_nanos_time_constraint_and_combine_propagation() {
+        let mut s1 = SequenceState::new();
+        s1.timestamp_unit = TimestampUnit::Nanos;
+        s1.set_pattern("(?1)(?t>=1)(?2)");
+        s1.update(make_event(1, &[true, false]));
+
+        let mut s2 = SequenceState::new();
+        s2.timestamp_unit = TimestampUnit::Nanos;
+        s2.update(make_event(1_000_000_000, &[false, true])); // 999_999_999 ns = 0 s
+
+        let mut fresh = SequenceState::new();
+        fresh.combine_in_place(&s1);
+        fresh.combine_in_place(&s2);
+        assert_eq!(fresh.timestamp_unit, TimestampUnit::Nanos);
+        assert!(!fresh.finalize_match().unwrap());
+        assert_eq!(fresh.finalize_count().unwrap(), 0);
+        assert_eq!(fresh.finalize_events().unwrap(), vec![1]);
+
+        // Adding a (?2) at 1_000_000_001 ns (exact 1_000_000_000 ns elapsed = 1 s) matches!
+        let mut s3 = SequenceState::new();
+        s3.timestamp_unit = TimestampUnit::Nanos;
+        s3.update(make_event(1_000_000_001, &[false, true]));
+        let mut combined = fresh.combine(&s3);
+        assert_eq!(combined.timestamp_unit, TimestampUnit::Nanos);
+        assert!(combined.finalize_match().unwrap());
+        assert_eq!(combined.finalize_count().unwrap(), 1);
+        assert_eq!(combined.finalize_events().unwrap(), vec![1, 1_000_000_001]);
     }
 
     #[test]

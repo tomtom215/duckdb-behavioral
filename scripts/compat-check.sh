@@ -75,11 +75,26 @@ events="(VALUES (TIMESTAMP '2024-01-01 00:00', 'a'),
                  (TIMESTAMP '2024-01-01 00:10', 'b'),
                  (TIMESTAMP '2024-01-01 00:20', 'c')) t(ts, e)"
 
+# Sub-microsecond nanosecond events for TIMESTAMP_NS checks (DuckDB 1.3.2+).
+ns_events="(VALUES ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'a'),
+                    ('2024-01-01 00:00:00.000000400'::TIMESTAMP_NS, 'b')) t(ts, e)"
+
+duckdb_version="$(duckdb --version 2>&1 | head -1)"
+is_duckdb_2=0
+if [[ "$duckdb_version" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] >= 2)); then
+    is_duckdb_2=1
+fi
+expected_overloads=794
+if ((is_duckdb_2)); then
+    expected_overloads=1048
+fi
+
 check version "$cargo_version" "SELECT behavioral_version()"
 
-# 8 aggregates and the version scalar register 540 overloads in all
-# (CLAUDE.md, "Function sets for variadic signatures").
-check overload-count 540 "SELECT count(*) FROM duckdb_functions()
+# 8 aggregates and the version scalar register 794 overloads on DuckDB 1.x
+# (TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS) and 1,048 overloads on DuckDB 2.0+
+# (+ TIMESTAMPTZ_NS, probed dynamically via LogicalType::try_new).
+check overload-count "$expected_overloads" "SELECT count(*) FROM duckdb_functions()
   WHERE function_name IN ('sessionize', 'retention', 'window_funnel',
     'window_funnel_events', 'sequence_match', 'sequence_count',
     'sequence_match_events', 'sequence_next_node', 'behavioral_version')"
@@ -157,12 +172,38 @@ check thread-determinism '997,0,0' "
          (SELECT count(*) FROM (SELECT * FROM r1 EXCEPT SELECT * FROM r4)),
          (SELECT count(*) FROM (SELECT * FROM r4 EXCEPT SELECT * FROM r1))"
 
+# Native TIMESTAMP_NS checks (every DuckDB release 1.3.2+): sub-microsecond
+# precision is preserved across all timestamp-taking functions.
+check timestamp-ns-funnel 2 \
+    "SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b') FROM $ns_events"
+check timestamp-ns-funnel-events true \
+    "SELECT window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b')
+              = ['2024-01-01 00:00:00.000000001'::TIMESTAMP_NS,
+                 '2024-01-01 00:00:00.000000400'::TIMESTAMP_NS]
+        AND typeof(window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b'))
+              = typeof([]::TIMESTAMP_NS[])
+     FROM $ns_events"
+check timestamp-ns-sessionize '"[1, 1, 2]"' "SELECT list(s ORDER BY ts) FROM (
+  SELECT ts, sessionize(ts, INTERVAL '1 microsecond') OVER (ORDER BY ts) AS s FROM (VALUES
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS),
+    ('2024-01-01 00:00:00.000001001'::TIMESTAMP_NS),
+    ('2024-01-01 00:00:00.000002002'::TIMESTAMP_NS)) t(ts))"
+check timestamp-ns-sequence true \
+    "SELECT sequence_match('(?1)(?t>=1)(?2)', ts, a, b)
+        AND sequence_count('(?1)(?t>=1)(?2)', ts, a, b) = 1
+        AND sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b)
+              = ['2024-01-01 00:00:00.000000001'::TIMESTAMP_NS,
+                 '2024-01-01 00:00:01.000000001'::TIMESTAMP_NS]
+        AND sequence_next_node('forward', 'first_match', ts, v, a, a) = 'mid'
+     FROM (VALUES
+       ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, true,  false, 'start'),
+       ('2024-01-01 00:00:01.000000000'::TIMESTAMP_NS, false, true,  'mid'),
+       ('2024-01-01 00:00:01.000000001'::TIMESTAMP_NS, false, true,  'end')) t(ts, a, b, v)"
+
 # Query shapes that crash every C API aggregate before DuckDB 2.0.0
 # (duckdb/duckdb#26109; fixed on the 2.0 line by duckdb/duckdb#26455, not on the
-# 1.4 and 1.5 branches). On those releases the shapes kill the process, so they
-# run only where the fix is present.
-duckdb_version="$(duckdb --version 2>&1 | head -1)"
-if [[ "$duckdb_version" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] >= 2)); then
+# 1.4 and 1.5 branches), plus DuckDB 2.0+ TIMESTAMPTZ_NS checks.
+if ((is_duckdb_2)); then
     funnel="window_funnel(INTERVAL '1 hour', ts, e = 'a', e = 'b', e = 'c'"
     check shape-order-by-in-call 3 "SELECT $funnel ORDER BY ts) FROM $events"
     check shape-over-empty '"[3, 3, 3]"' \
@@ -171,6 +212,36 @@ if [[ "$duckdb_version" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] >= 2)); then
         "SELECT list(r) FROM (SELECT $funnel) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS r FROM $events)"
     check shape-partition-without-order '"[3, 3, 3]"' \
         "SELECT list(r) FROM (SELECT $funnel) OVER (PARTITION BY 1) AS r FROM $events)"
+
+    tz_ns_events="(VALUES ('2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS, 'a'),
+                          ('2024-01-01 00:00:00.000000400+00'::TIMESTAMPTZ_NS, 'b')) t(ts, e)"
+    check timestamptz-ns-funnel 2 \
+        "SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b') FROM $tz_ns_events"
+    check timestamptz-ns-funnel-events true \
+        "SELECT window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b')
+                  = ['2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS,
+                     '2024-01-01 00:00:00.000000400+00'::TIMESTAMPTZ_NS]
+            AND typeof(window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b'))
+                  = typeof([]::TIMESTAMPTZ_NS[])
+         FROM $tz_ns_events"
+    check timestamptz-ns-sessionize '"[1, 1, 2]"' "SELECT list(s ORDER BY ts) FROM (
+      SELECT ts, sessionize(ts, INTERVAL '1 microsecond') OVER (ORDER BY ts) AS s FROM (VALUES
+        ('2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS),
+        ('2024-01-01 00:00:00.000001001+00'::TIMESTAMPTZ_NS),
+        ('2024-01-01 00:00:00.000002002+00'::TIMESTAMPTZ_NS)) t(ts))"
+    check timestamptz-ns-sequence true \
+        "SELECT sequence_match('(?1)(?t>=1)(?2)', ts, a, b)
+            AND sequence_count('(?1)(?t>=1)(?2)', ts, a, b) = 1
+            AND sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b)
+                  = ['2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS,
+                     '2024-01-01 00:00:01.000000001+00'::TIMESTAMPTZ_NS]
+            AND typeof(sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b))
+                  = typeof([]::TIMESTAMPTZ_NS[])
+            AND sequence_next_node('forward', 'first_match', ts, v, a, a) = 'mid'
+         FROM (VALUES
+           ('2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS, true,  false, 'start'),
+           ('2024-01-01 00:00:01.000000000+00'::TIMESTAMPTZ_NS, false, true,  'mid'),
+           ('2024-01-01 00:00:01.000000001+00'::TIMESTAMPTZ_NS, false, true,  'end')) t(ts, a, b, v)"
 fi
 
 if [[ $failures -ne 0 ]]; then

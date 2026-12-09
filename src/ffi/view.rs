@@ -40,11 +40,11 @@
 //! can help.
 
 use libduckdb_sys::{
-    duckdb_aggregate_state, duckdb_data_chunk, duckdb_data_chunk_get_column_count,
-    duckdb_data_chunk_get_size, duckdb_data_chunk_get_vector, duckdb_function_info, duckdb_vector,
+    duckdb_aggregate_state, duckdb_data_chunk, duckdb_function_info, duckdb_vector,
     duckdb_vector_get_data, idx_t,
 };
 use quack_rs::aggregate::{AggregateFunctionInfo, AggregateState, FfiState};
+use quack_rs::data_chunk::DataChunk;
 use quack_rs::interval::DuckInterval;
 use quack_rs::vector::complex::ListVector;
 use quack_rs::vector::{ListBuilder, VectorReader, VectorWriter};
@@ -60,7 +60,7 @@ fn to_usize(n: idx_t) -> usize {
 
 /// The input chunk of an aggregate `update` callback.
 pub struct Chunk {
-    raw: duckdb_data_chunk,
+    inner: DataChunk,
     rows: usize,
     cols: usize,
 }
@@ -76,14 +76,10 @@ impl Chunk {
     pub unsafe fn from_raw(raw: duckdb_data_chunk) -> Self {
         assert!(!raw.is_null(), "DuckDB passed a null input chunk");
         // SAFETY: `raw` is a live chunk (this function's contract).
-        let rows = unsafe { duckdb_data_chunk_get_size(raw) };
-        // SAFETY: as above.
-        let cols = unsafe { duckdb_data_chunk_get_column_count(raw) };
-        Self {
-            raw,
-            rows: to_usize(rows),
-            cols: to_usize(cols),
-        }
+        let inner = unsafe { DataChunk::from_raw(raw) };
+        let rows = inner.size();
+        let cols = inner.column_count();
+        Self { inner, rows, cols }
     }
 
     /// Number of rows in the chunk.
@@ -108,14 +104,14 @@ impl Chunk {
         self.check_col(col);
         // SAFETY: the chunk is live (`from_raw`'s contract) and `col` is in
         // range (checked above).
-        unsafe { duckdb_data_chunk_get_vector(self.raw, col as idx_t) }
+        unsafe { self.inner.vector(col) }
     }
 
     fn reader(&self, col: usize) -> VectorReader {
         self.check_col(col);
         // SAFETY: the chunk is live (`from_raw`'s contract) and `col` is in
         // range (checked above).
-        unsafe { VectorReader::new(self.raw, col) }
+        unsafe { self.inner.reader(col) }
     }
 
     /// Column `col` as `BOOLEAN`.
@@ -129,13 +125,14 @@ impl Chunk {
         Bools(self.reader(col))
     }
 
-    /// Column `col` as `TIMESTAMP` or `TIMESTAMPTZ` (both int64 microseconds
-    /// since the Unix epoch).
+    /// Column `col` as `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or
+    /// `TIMESTAMPTZ_NS` (all stored as `i64` ticks since the Unix epoch:
+    /// microseconds for the first two, nanoseconds for the latter two).
     ///
     /// # Safety
     ///
-    /// Column `col` of this chunk must be a `TIMESTAMP` or `TIMESTAMP WITH
-    /// TIME ZONE` column.
+    /// Column `col` of this chunk must be a `TIMESTAMP`, `TIMESTAMPTZ`,
+    /// `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` column.
     pub unsafe fn timestamps(&self, col: usize) -> Timestamps {
         Timestamps(self.reader(col))
     }
@@ -206,23 +203,113 @@ fn is_valid(reader: &VectorReader, i: usize) -> bool {
     unsafe { reader.is_valid(i) }
 }
 
+/// Returns `true` if every bit `0..row_count` in the 64-bit validity bitmap
+/// `words` is set (every row is non-`NULL`).
+#[inline]
+fn all_bits_valid(words: &[u64], row_count: usize) -> bool {
+    let full_words = row_count / 64;
+    let rem_bits = row_count % 64;
+    if !words[..full_words].iter().all(|&w| w == u64::MAX) {
+        return false;
+    }
+    if rem_bits != 0 {
+        let tail_mask = (1u64 << rem_bits) - 1;
+        if (words[full_words] & tail_mask) != tail_mask {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bitmask of rows inside `start..end` that belong to 64-row validity word
+/// `word_idx` (`word_idx * 64 .. (word_idx + 1) * 64`).
+///
+/// Caller guarantees `start < end` and `word_idx` overlaps `start..end`.
+#[inline]
+fn word_range_mask(word_idx: usize, start: usize, end: usize) -> u64 {
+    let word_start = word_idx * 64;
+    let lo = start.saturating_sub(word_start);
+    let hi = (end - word_start).min(64);
+    let hi_mask = u64::MAX >> (64 - hi);
+    let lo_mask = u64::MAX << lo;
+    hi_mask & lo_mask
+}
+
+/// Returns `true` when every row of `reader` is valid — either because no
+/// validity bitmap is attached or because every active bit in
+/// [`VectorReader::validity_words`] is `1`.
+#[inline]
+fn reader_all_valid(reader: &VectorReader) -> bool {
+    // SAFETY: `reader` borrows a live vector for the duration of this chunk.
+    let words = unsafe { reader.validity_words() };
+    words.is_none_or(|w| all_bits_valid(w, reader.row_count()))
+}
+
 /// A `BOOLEAN` input column.
 pub struct Bools(VectorReader);
 
 impl Bools {
-    /// Raw byte view (`!= 0` means `true`) when every row is non-`NULL`.
+    /// Raw byte view (`!= 0` means `true`) when every row is non-`NULL`
+    /// (including when a validity bitmap is present with all bits set).
     ///
     /// Reads `u8` (never `bool`) to uphold Pitfall L5 while skipping per-row
     /// bounds and validity checks on the common non-null path.
     #[inline]
     pub fn as_u8_slice_if_all_valid(&self) -> Option<&[u8]> {
-        if !self.0.all_valid() {
+        if !reader_all_valid(&self.0) {
             return None;
         }
         // SAFETY: the column is registered as `BOOLEAN` (1 byte per row) and
-        // `all_valid()` guarantees every row's byte is initialized; reading as
-        // `u8` satisfies `VectorReader::as_slice`'s Pitfall L5 requirement.
+        // `reader_all_valid` guarantees every row's byte is initialized;
+        // reading as `u8` satisfies `VectorReader::as_slice`'s Pitfall L5
+        // requirement.
         Some(unsafe { self.0.as_slice::<u8>() })
+    }
+
+    /// Returns `true` if any non-`NULL` row in `range` is `TRUE`.
+    ///
+    /// Uses word-level validity bitmaps ([`VectorReader::validity_words`]) to
+    /// skip all-`NULL` 64-row words in one branch and only read `BOOLEAN`
+    /// bytes at guaranteed-valid rows (upholding Pitfall L5 and never reading
+    /// uninitialized bytes behind `NULL` slots).
+    #[inline]
+    pub fn any_true_in(&self, range: std::ops::Range<usize>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        assert!(
+            range.end <= self.0.row_count(),
+            "range {range:?} out of range for a vector of {} rows",
+            self.0.row_count()
+        );
+        // SAFETY: `self.0` borrows a live vector for the duration of this chunk.
+        match unsafe { self.0.validity_words() } {
+            None => {
+                // SAFETY: all rows are non-NULL; reading `BOOLEAN` as `u8`
+                // satisfies Pitfall L5.
+                let slice = unsafe { self.0.as_slice::<u8>() };
+                slice[range].iter().any(|&b| b != 0)
+            }
+            Some(words) => {
+                let first_word = range.start / 64;
+                let last_word = (range.end - 1) / 64;
+                for (offset, &word) in words[first_word..=last_word].iter().enumerate() {
+                    let word_idx = first_word + offset;
+                    let mut valid = word & word_range_mask(word_idx, range.start, range.end);
+                    while valid != 0 {
+                        let bit = valid.trailing_zeros() as usize;
+                        let row = word_idx * 64 + bit;
+                        // SAFETY: `row` lies in `range <= row_count` and its
+                        // validity bit in `words` is set (non-NULL).
+                        if unsafe { self.0.read_bool(row) } {
+                            return true;
+                        }
+                        valid &= valid - 1;
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// The value at row `i`, or `None` for `NULL`.
@@ -243,19 +330,21 @@ impl Bools {
     }
 }
 
-/// A `TIMESTAMP` or `TIMESTAMPTZ` input column.
+/// A `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` input
+/// column (all stored as flat `i64` ticks since the Unix epoch).
 pub struct Timestamps(VectorReader);
 
 impl Timestamps {
-    /// Bulk slice of microsecond timestamps when every row is non-`NULL`.
+    /// Bulk slice of `i64` timestamps when every row is non-`NULL` (including
+    /// when a validity bitmap is present with all active bits set).
     #[inline]
     pub fn as_slice_if_all_valid(&self) -> Option<&[i64]> {
-        if !self.0.all_valid() {
+        if !reader_all_valid(&self.0) {
             return None;
         }
-        // SAFETY: flat `TIMESTAMP`/`TIMESTAMPTZ` vectors store aligned `i64`
-        // microsecond values, and `all_valid()` guarantees every slot is
-        // initialized.
+        // SAFETY: flat `TIMESTAMP`/`TIMESTAMPTZ`/`TIMESTAMP_NS`/`TIMESTAMPTZ_NS`
+        // vectors store aligned `i64` values, and `reader_all_valid` guarantees
+        // every slot is initialized.
         Some(unsafe { self.0.as_slice::<i64>() })
     }
 
@@ -265,14 +354,14 @@ impl Timestamps {
         is_valid(&self.0, i)
     }
 
-    /// Microseconds since the Unix epoch at row `i`, or `None` for `NULL`.
+    /// Timestamp ticks since the Unix epoch at row `i`, or `None` for `NULL`.
     #[inline]
     pub fn get(&self, i: usize) -> Option<i64> {
         if !is_valid(&self.0, i) {
             return None;
         }
         // SAFETY: `i` is in range and row `i` is non-NULL (checked above);
-        // the column holds int64 microseconds (constructor contract).
+        // the column holds int64 timestamps (constructor contract).
         Some(unsafe { self.0.read_i64(i) })
     }
 }
@@ -281,10 +370,11 @@ impl Timestamps {
 pub struct Intervals(VectorReader);
 
 impl Intervals {
-    /// Whether every row in this column is non-`NULL` (no validity bitmap).
+    /// Whether every row in this column is non-`NULL` (no validity bitmap, or
+    /// all active bits set in [`VectorReader::validity_words`]).
     #[inline]
-    pub const fn all_valid(&self) -> bool {
-        self.0.all_valid()
+    pub fn all_valid(&self) -> bool {
+        reader_all_valid(&self.0)
     }
 
     /// Whether row `i` is non-`NULL`.
@@ -414,24 +504,84 @@ impl<'a> FastConditions<'a> {
     }
 }
 
-/// Packs the conditions that are true at `row` into a bitmask: bit `c` is
-/// condition `c`, and `NULL` counts as false.
+/// Per-column resolved view of a `BOOLEAN` condition column for
+/// [`ConditionCols`].
+enum BoolCol<'a> {
+    /// Every row in this column is non-`NULL`.
+    AllValid(&'a [u8]),
+    /// Some rows are `NULL`; validity is checked word-level via `words`.
+    Nullable {
+        reader: &'a VectorReader,
+        words: &'a [u64],
+    },
+}
+
+/// Condition columns pre-resolved once per chunk via
+/// [`VectorReader::validity_words`].
 ///
-/// The registered overloads pass at most 32 conditions (the width of the
-/// mask, `common::event::MAX_EVENT_CONDITIONS`); more would shift past the
-/// mask, so tests (debug builds) assert it and the loop caps at 32.
-#[inline]
-pub fn condition_mask(conditions: &[Bools], row: usize) -> u32 {
-    debug_assert!(
-        conditions.len() <= u32::BITS as usize,
-        "{} conditions do not fit a 32-bit mask",
-        conditions.len()
-    );
-    let mut mask = 0u32;
-    for (bit, condition) in conditions.iter().take(u32::BITS as usize).enumerate() {
-        mask |= u32::from(condition.is_true(row)) << bit;
+/// Even when one condition column contains `NULL`s (so [`FastConditions`]
+/// cannot be used), every non-null sibling column still reads directly from
+/// `&[u8]`, and nullable columns check their pre-fetched `&[u64]` validity
+/// words with a single shared bounds check per row.
+pub struct ConditionCols<'a> {
+    cols: smallvec::SmallVec<[BoolCol<'a>; 32]>,
+    rows: usize,
+}
+
+impl<'a> ConditionCols<'a> {
+    /// Builds a pre-resolved view of up to 32 `BOOLEAN` condition columns.
+    #[inline]
+    pub fn new(conditions: &'a [Bools], rows: usize) -> Self {
+        debug_assert!(
+            conditions.len() <= u32::BITS as usize,
+            "{} conditions do not fit a 32-bit mask",
+            conditions.len()
+        );
+        let mut cols = smallvec::SmallVec::new();
+        for c in conditions.iter().take(u32::BITS as usize) {
+            assert_eq!(c.0.row_count(), rows, "condition column row count mismatch");
+            // SAFETY: `c.0` borrows a live vector for `'a`.
+            match unsafe { c.0.validity_words() } {
+                Some(words) if !all_bits_valid(words, rows) => {
+                    cols.push(BoolCol::Nullable {
+                        reader: &c.0,
+                        words,
+                    });
+                }
+                _ => {
+                    // SAFETY: column is registered as `BOOLEAN` and every row
+                    // is valid (`None` or all bits set); reading as `u8`
+                    // satisfies Pitfall L5.
+                    cols.push(BoolCol::AllValid(unsafe { c.0.as_slice::<u8>() }));
+                }
+            }
+        }
+        Self { cols, rows }
     }
-    mask
+
+    /// Packs the true conditions at `row` into a bitmask (`NULL` counts as
+    /// `false`).
+    #[inline]
+    pub fn mask(&self, row: usize) -> u32 {
+        if row >= self.rows {
+            out_of_range(row, self.rows);
+        }
+        let word = row >> 6;
+        let bit_mask = 1u64 << (row & 63);
+        let mut mask = 0u32;
+        for (bit, col) in self.cols.iter().enumerate() {
+            let is_true = match col {
+                BoolCol::AllValid(slice) => slice[row] != 0,
+                BoolCol::Nullable { reader, words } => {
+                    // SAFETY: `row < self.rows == reader.row_count()` (checked
+                    // once above) and the validity bit in `words` is set.
+                    (words[word] & bit_mask) != 0 && unsafe { reader.read_bool(row) }
+                }
+            };
+            mask |= u32::from(is_true) << bit;
+        }
+        mask
+    }
 }
 
 // ── Aggregate states ─────────────────────────────────────────────────────
@@ -566,7 +716,8 @@ pub struct I64Kind;
 pub struct VarcharKind;
 /// Marker for a `LIST(BOOLEAN)` result vector.
 pub struct BoolListKind;
-/// Marker for a `LIST(TIMESTAMP)` or `LIST(TIMESTAMPTZ)` result vector.
+/// Marker for a `LIST(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS)`
+/// result vector (all stored as `i64` ticks in the child vector).
 pub struct TimestampListKind;
 
 /// The result vector of a finalize callback, which writes `count` rows
@@ -754,26 +905,27 @@ impl<K> ListOutput<K> {
 }
 
 impl ListOutput<TimestampListKind> {
-    /// Sets result row `i` to the list of `micros` (microseconds since the
-    /// Unix epoch); an empty slice writes an empty list without touching the
-    /// child writer.
-    pub fn push(&mut self, i: usize, micros: &[i64]) {
+    /// Sets result row `i` to the list of `ticks` (microseconds or nanoseconds
+    /// since the Unix epoch, matching the overload's list element type); an
+    /// empty slice writes an empty list without touching the child writer.
+    pub fn push(&mut self, i: usize, ticks: &[i64]) {
         let idx = self.idx(i);
         let write = |child: &mut VectorWriter, base: usize| {
             let _end = base
-                .checked_add(micros.len())
+                .checked_add(ticks.len())
                 .expect("list child index overflow");
             // Write element-by-element via raw pointer rather than forming
             // `&mut [i64]` over newly reserved (uninitialized) child slots.
-            for (offset, &us) in micros.iter().enumerate() {
-                // SAFETY: `ListBuilder::push_row` reserved `base + micros.len()`
+            for (offset, &tick) in ticks.iter().enumerate() {
+                // SAFETY: `ListBuilder::push_row` reserved `base + ticks.len()`
                 // `i64` elements in the flat child vector.
-                unsafe { child.write_i64(base + offset, us) };
+                unsafe { child.write_i64(base + offset, tick) };
             }
         };
         // SAFETY: `idx` is in bounds of the parent vector, and the child holds
-        // `i64` timestamps (`TIMESTAMP` or `TIMESTAMPTZ`).
-        unsafe { self.builder.push_row(idx, micros.len(), write) };
+        // `i64` timestamps (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or
+        // `TIMESTAMPTZ_NS`).
+        unsafe { self.builder.push_row(idx, ticks.len(), write) };
     }
 }
 
@@ -1036,5 +1188,60 @@ mod tests {
         // SAFETY: bytes 0..4 are initialized with len = 0.
         let slot = unsafe { read_string_slot(ptr.cast_const()) };
         assert_eq!(slot, [0u8; 16]);
+    }
+
+    #[test]
+    fn all_bits_valid_handles_word_and_tail_boundaries() {
+        // Empty chunk is vacuously valid.
+        assert!(all_bits_valid(&[], 0));
+        // 1 row: only bit 0 matters (ignored tail bits may be 0).
+        assert!(all_bits_valid(&[1], 1));
+        assert!(!all_bits_valid(&[0], 1));
+        assert!(!all_bits_valid(&[u64::MAX ^ 1], 1));
+        // 63 rows: bits 0..63 must be set, bit 63 ignored.
+        assert!(all_bits_valid(&[u64::MAX >> 1], 63));
+        assert!(!all_bits_valid(&[(u64::MAX >> 1) ^ (1 << 62)], 63));
+        // 64 rows: entire word 0 must be u64::MAX.
+        assert!(all_bits_valid(&[u64::MAX], 64));
+        assert!(!all_bits_valid(&[u64::MAX ^ (1 << 63)], 64));
+        // 65 rows: word 0 == u64::MAX and bit 0 of word 1 == 1.
+        assert!(all_bits_valid(&[u64::MAX, 1], 65));
+        assert!(!all_bits_valid(&[u64::MAX, 0], 65));
+        assert!(!all_bits_valid(&[u64::MAX ^ 1, 1], 65));
+        // 130 rows: 2 full words + 2 tail bits.
+        assert!(all_bits_valid(&[u64::MAX, u64::MAX, 0b11], 130));
+        assert!(!all_bits_valid(&[u64::MAX, u64::MAX, 0b01], 130));
+    }
+
+    #[test]
+    fn word_range_mask_matches_bit_by_bit_oracle() {
+        for (start, end) in [
+            (0usize, 1usize),
+            (0, 63),
+            (0, 64),
+            (0, 65),
+            (1, 64),
+            (63, 64),
+            (63, 65),
+            (64, 65),
+            (64, 128),
+            (10, 20),
+            (50, 140),
+            (127, 130),
+        ] {
+            let first = start / 64;
+            let last = (end - 1) / 64;
+            for word_idx in first..=last {
+                let got = word_range_mask(word_idx, start, end);
+                let mut expected = 0u64;
+                for bit in 0..64 {
+                    let row = word_idx * 64 + bit;
+                    if row >= start && row < end {
+                        expected |= 1u64 << bit;
+                    }
+                }
+                assert_eq!(got, expected, "range {start}..{end}, word {word_idx}");
+            }
+        }
     }
 }

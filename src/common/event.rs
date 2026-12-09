@@ -33,7 +33,10 @@ pub const MAX_EVENT_CONDITIONS: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Event {
-    /// Timestamp in microseconds since Unix epoch.
+    /// Timestamp in ticks since Unix epoch: microseconds for `TIMESTAMP` /
+    /// `TIMESTAMPTZ` ([`TimestampUnit::Micros`](super::timestamp::TimestampUnit::Micros))
+    /// or nanoseconds for `TIMESTAMP_NS` / `TIMESTAMPTZ_NS`
+    /// ([`TimestampUnit::Nanos`](super::timestamp::TimestampUnit::Nanos)).
     pub timestamp_us: i64,
     /// Bitmask of boolean conditions. Bit `i` is set if condition `i` was
     /// satisfied at this timestamp. Supports up to 32 conditions (bits 0-31).

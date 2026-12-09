@@ -44,9 +44,14 @@
 //! rolling bitsets for `sequence_match`), and walks forward greedily.
 
 use crate::common::event::{Event, MAX_EVENT_CONDITIONS};
-use crate::common::timestamp::MICROS_PER_SECOND;
+use crate::common::timestamp::{MICROS_PER_SECOND, NANOS_PER_SECOND, TimestampUnit};
 use crate::pattern::parser::{CompiledPattern, PatternError, PatternStep, TimeOp};
 use std::collections::BTreeSet;
+
+/// Ticks per second for microsecond timestamps (const generic parameter).
+const MICROS_PER_SEC: u64 = MICROS_PER_SECOND.cast_unsigned();
+/// Ticks per second for nanosecond timestamps (const generic parameter).
+const NANOS_PER_SEC: u64 = NANOS_PER_SECOND.cast_unsigned();
 
 /// Maximum number of 64-bit words in the stack-allocated Shift-And state
 /// (16 words = 1,024 steps, matching `MAX_PATTERN_STEPS`).
@@ -64,7 +69,26 @@ pub struct MatchResult {
     pub count: usize,
 }
 
-/// Executes a compiled pattern against a sorted event stream.
+/// Executes a compiled pattern against a sorted microsecond event stream.
+///
+/// Convenience wrapper around [`execute_pattern_with_unit`] using
+/// [`TimestampUnit::Micros`].
+///
+/// # Errors
+///
+/// Returns a [`PatternError`] if the general matcher cannot allocate its
+/// working memory (two rolling bitsets plus one `u32` index per event for
+/// `sequence_match`, or one bit per event per `(?N)`/`.` step for
+/// `sequence_count`); the fast paths need none.
+pub fn execute_pattern(
+    pattern: &CompiledPattern,
+    events: &[Event],
+    count_all: bool,
+) -> Result<MatchResult, PatternError> {
+    execute_pattern_with_unit(pattern, events, count_all, TimestampUnit::Micros)
+}
+
+/// Executes a compiled pattern against a sorted event stream in `unit` ticks.
 ///
 /// Events must be sorted by timestamp (ascending) before calling this function.
 ///
@@ -82,17 +106,18 @@ pub struct MatchResult {
 /// - **Everything else** (time constraints, `.`, mixed shapes): the
 ///   feasibility-then-greedy matcher with normalized gaps and monotonic
 ///   two-pointer gate cursors, O(s · n) worst-case time for `s` steps.
+///   Monomorphized over `TICKS_PER_SEC` (`1_000_000` or `1_000_000_000`) so
+///   whole-second division compiles to a constant multiply-shift on both units.
 ///
 /// # Errors
 ///
 /// Returns a [`PatternError`] if the general matcher cannot allocate its
-/// working memory (two rolling bitsets plus one `u32` index per event for
-/// `sequence_match`, or one bit per event per `(?N)`/`.` step for
-/// `sequence_count`); the fast paths need none.
-pub fn execute_pattern(
+/// working memory.
+pub fn execute_pattern_with_unit(
     pattern: &CompiledPattern,
     events: &[Event],
     count_all: bool,
+    unit: TimestampUnit,
 ) -> Result<MatchResult, PatternError> {
     if pattern.steps.is_empty() {
         return Ok(MatchResult {
@@ -123,13 +148,36 @@ pub fn execute_pattern(
         PatternShape::WildcardSeparated => Ok(with_conditions(pattern, |conds| {
             fast_wildcard(events, conds, count_all)
         })),
-        PatternShape::AdjacentConditions | PatternShape::Complex => {
-            Matcher::new(pattern, events).execute(count_all)
-        }
+        PatternShape::AdjacentConditions | PatternShape::Complex => match unit {
+            TimestampUnit::Micros => {
+                Matcher::<MICROS_PER_SEC>::new(pattern, events).execute(count_all)
+            }
+            TimestampUnit::Nanos => {
+                Matcher::<NANOS_PER_SEC>::new(pattern, events).execute(count_all)
+            }
+        },
     }
 }
 
-/// Executes a compiled pattern and returns matched condition timestamps.
+/// Executes a compiled pattern against a sorted microsecond event stream and
+/// returns matched condition timestamps.
+///
+/// Convenience wrapper around [`execute_pattern_events_with_unit`] using
+/// [`TimestampUnit::Micros`].
+///
+/// # Errors
+///
+/// Returns a [`PatternError`] if the general matcher cannot allocate its
+/// working memory.
+pub fn execute_pattern_events(
+    pattern: &CompiledPattern,
+    events: &[Event],
+) -> Result<Vec<i64>, PatternError> {
+    execute_pattern_events_with_unit(pattern, events, TimestampUnit::Micros)
+}
+
+/// Executes a compiled pattern against a sorted event stream in `unit` ticks
+/// and returns matched condition timestamps (in the same `unit`).
 ///
 /// Returns the timestamps of the `(?N)` condition steps (not `.`, `.*`, or
 /// time constraints) of the first full match. If the pattern never matches,
@@ -141,9 +189,10 @@ pub fn execute_pattern(
 ///
 /// Returns a [`PatternError`] if the general matcher cannot allocate its
 /// working memory.
-pub fn execute_pattern_events(
+pub fn execute_pattern_events_with_unit(
     pattern: &CompiledPattern,
     events: &[Event],
+    unit: TimestampUnit,
 ) -> Result<Vec<i64>, PatternError> {
     if events.is_empty() || pattern.steps.is_empty() {
         return Ok(Vec::new());
@@ -161,7 +210,10 @@ pub fn execute_pattern_events(
         }
         PatternShape::AdjacentConditions | PatternShape::Complex => {}
     }
-    Matcher::new(pattern, events).execute_events()
+    match unit {
+        TimestampUnit::Micros => Matcher::<MICROS_PER_SEC>::new(pattern, events).execute_events(),
+        TimestampUnit::Nanos => Matcher::<NANOS_PER_SEC>::new(pattern, events).execute_events(),
+    }
 }
 
 /// Pattern shape classification for fast-path dispatch.
@@ -937,53 +989,56 @@ impl Plan {
 #[derive(Clone, Copy)]
 struct GateCursor {
     pos: usize,
-    /// Minimum microsecond gap required (`target_seconds * 1_000_000`), or
-    /// `None` if no `u64` microsecond gap can satisfy the target (always `len`).
-    min_gap_us: Option<u64>,
+    /// Minimum tick gap required (`target_seconds * ticks_per_sec`), or
+    /// `None` if no `u64` tick gap can satisfy the target (always `len`).
+    min_gap_ticks: Option<u64>,
 }
 
 impl GateCursor {
-    fn ge(threshold: i64) -> Self {
-        let min_gap_us = if threshold <= 0 {
+    fn ge(threshold: i64, ticks_per_sec: u64) -> Self {
+        let min_gap_ticks = if threshold <= 0 {
+            Some(0)
+        } else {
+            threshold.cast_unsigned().checked_mul(ticks_per_sec)
+        };
+        Self {
+            pos: 0,
+            min_gap_ticks,
+        }
+    }
+
+    fn gt(threshold: i64, ticks_per_sec: u64) -> Self {
+        let min_gap_ticks = if threshold < 0 {
             Some(0)
         } else {
             threshold
-                .cast_unsigned()
-                .checked_mul(MICROS_PER_SECOND.cast_unsigned())
+                .checked_add(1)
+                .and_then(|t| t.cast_unsigned().checked_mul(ticks_per_sec))
         };
-        Self { pos: 0, min_gap_us }
-    }
-
-    fn gt(threshold: i64) -> Self {
-        let min_gap_us = if threshold < 0 {
-            Some(0)
-        } else {
-            threshold.checked_add(1).and_then(|t| {
-                t.cast_unsigned()
-                    .checked_mul(MICROS_PER_SECOND.cast_unsigned())
-            })
-        };
-        Self { pos: 0, min_gap_us }
+        Self {
+            pos: 0,
+            min_gap_ticks,
+        }
     }
 
     #[inline]
     fn advance(&mut self, events: &[Event], b: usize) -> usize {
         let len = events.len();
-        let Some(min_gap_us) = self.min_gap_us else {
+        let Some(min_gap_ticks) = self.min_gap_ticks else {
             return len;
         };
         let mut c = self.pos.max(b + 1);
-        if min_gap_us == 0 {
+        if min_gap_ticks == 0 {
             self.pos = c.min(len);
             return self.pos;
         }
-        let anchor_us = events[b].timestamp_us;
+        let anchor_ticks = events[b].timestamp_us;
         while c < len
             && events[c]
                 .timestamp_us
-                .wrapping_sub(anchor_us)
+                .wrapping_sub(anchor_ticks)
                 .cast_unsigned()
-                < min_gap_us
+                < min_gap_ticks
         {
             c += 1;
         }
@@ -1001,22 +1056,31 @@ enum StepCursor {
 }
 
 impl StepCursor {
-    fn for_init_step(step: GapStep) -> Self {
+    fn for_init_step(step: GapStep, ticks_per_sec: u64) -> Self {
         match step {
             GapStep::AnyEvents | GapStep::Gate(TimeOp::Lt | TimeOp::Lte, _) => Self::None,
-            GapStep::Gate(TimeOp::Gte | TimeOp::Eq, t) => Self::One(GateCursor::ge(t)),
-            GapStep::Gate(TimeOp::Gt | TimeOp::Ne, t) => Self::One(GateCursor::gt(t)),
+            GapStep::Gate(TimeOp::Gte | TimeOp::Eq, t) => {
+                Self::One(GateCursor::ge(t, ticks_per_sec))
+            }
+            GapStep::Gate(TimeOp::Gt | TimeOp::Ne, t) => {
+                Self::One(GateCursor::gt(t, ticks_per_sec))
+            }
         }
     }
 
-    fn for_range_last(step: GapStep) -> Self {
+    fn for_range_last(step: GapStep, ticks_per_sec: u64) -> Self {
         match step {
             GapStep::AnyEvents => Self::None,
-            GapStep::Gate(TimeOp::Lte | TimeOp::Gt, t) => Self::One(GateCursor::gt(t)),
-            GapStep::Gate(TimeOp::Lt | TimeOp::Gte, t) => Self::One(GateCursor::ge(t)),
-            GapStep::Gate(TimeOp::Eq | TimeOp::Ne, t) => {
-                Self::Two(GateCursor::ge(t), GateCursor::gt(t))
+            GapStep::Gate(TimeOp::Lte | TimeOp::Gt, t) => {
+                Self::One(GateCursor::gt(t, ticks_per_sec))
             }
+            GapStep::Gate(TimeOp::Lt | TimeOp::Gte, t) => {
+                Self::One(GateCursor::ge(t, ticks_per_sec))
+            }
+            GapStep::Gate(TimeOp::Eq | TimeOp::Ne, t) => Self::Two(
+                GateCursor::ge(t, ticks_per_sec),
+                GateCursor::gt(t, ticks_per_sec),
+            ),
         }
     }
 }
@@ -1029,7 +1093,9 @@ enum NextTrue {
 }
 
 impl NextTrue {
-    fn try_new(matcher: &Matcher<'_>) -> Result<Self, PatternError> {
+    fn try_new<const TICKS_PER_SEC: u64>(
+        matcher: &Matcher<'_, TICKS_PER_SEC>,
+    ) -> Result<Self, PatternError> {
         let len = matcher.len();
         if let Ok(len_u32) = u32::try_from(len) {
             Ok(Self::U32(matcher.try_vec(len + 1, len_u32)?))
@@ -1080,12 +1146,15 @@ type Ranges = [(usize, usize); 2];
 ///
 /// Positions are event indices; `n` denotes the number of events, and a
 /// gap's *anchor* is the event its preceding consumer consumed.
-struct Matcher<'a> {
+/// `TICKS_PER_SEC` is a compile-time constant (`1_000_000` for microseconds,
+/// `1_000_000_000` for nanoseconds) so whole-second division stays a constant
+/// multiply-shift with zero regression on the microsecond hot path.
+struct Matcher<'a, const TICKS_PER_SEC: u64> {
     events: &'a [Event],
     plan: Plan,
 }
 
-impl<'a> Matcher<'a> {
+impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
     fn new(pattern: &CompiledPattern, events: &'a [Event]) -> Self {
         Self {
             events,
@@ -1108,11 +1177,11 @@ impl<'a> Matcher<'a> {
     /// ±infinity timestamps) fits in u64; `wrapping_sub` reinterpreted as
     /// u64 IS that gap, and dividing in u64 keeps the i64 conversion exact.
     fn elapsed(&self, anchor: usize, p: usize) -> i64 {
-        let gap_us = self.events[p]
+        let gap_ticks = self.events[p]
             .timestamp_us
             .wrapping_sub(self.events[anchor].timestamp_us)
             .cast_unsigned();
-        (gap_us / MICROS_PER_SECOND.cast_unsigned()).cast_signed()
+        (gap_ticks / TICKS_PER_SEC).cast_signed()
     }
 
     /// First position in `[lo, n)` whose elapsed time from `anchor` fails `pred`
@@ -1125,10 +1194,10 @@ impl<'a> Matcher<'a> {
     /// where `b` jumps across matches rather than sweeping every index.
     fn first_failing(&self, anchor: usize, lo: usize, pred: impl Fn(i64) -> bool) -> usize {
         let len = self.len();
-        let anchor_us = self.events[anchor].timestamp_us;
+        let anchor_ticks = self.events[anchor].timestamp_us;
         let holds = |e: &Event| {
-            let gap_us = e.timestamp_us.wrapping_sub(anchor_us).cast_unsigned();
-            pred((gap_us / MICROS_PER_SECOND.cast_unsigned()).cast_signed())
+            let gap_ticks = e.timestamp_us.wrapping_sub(anchor_ticks).cast_unsigned();
+            pred((gap_ticks / TICKS_PER_SEC).cast_signed())
         };
         if lo >= len || !holds(&self.events[lo]) {
             return lo;
@@ -1458,7 +1527,7 @@ impl<'a> Matcher<'a> {
         let mut cursors: Vec<StepCursor> = tail_steps
             .iter()
             .copied()
-            .map(StepCursor::for_init_step)
+            .map(|step| StepCursor::for_init_step(step, TICKS_PER_SEC))
             .collect();
         for b in 0..len {
             if self.consumes(last, b) && self.tail_end_cursor(tail_steps, &mut cursors, b).is_some()
@@ -1486,7 +1555,7 @@ impl<'a> Matcher<'a> {
         let mut cursors: Vec<StepCursor> = steps
             .iter()
             .copied()
-            .map(StepCursor::for_init_step)
+            .map(|step| StepCursor::for_init_step(step, TICKS_PER_SEC))
             .collect();
         for b in 0..len {
             if self.consumes(k, b)
@@ -1710,9 +1779,9 @@ impl<'a> Matcher<'a> {
         let mut cursors: Vec<StepCursor> = Vec::with_capacity(steps.len());
         if let Some((&last, init)) = steps.split_last() {
             for &step in init {
-                cursors.push(StepCursor::for_init_step(step));
+                cursors.push(StepCursor::for_init_step(step, TICKS_PER_SEC));
             }
-            cursors.push(StepCursor::for_range_last(last));
+            cursors.push(StepCursor::for_range_last(last, TICKS_PER_SEC));
         }
         for b in (0..len).filter(|&b| reach.get(b)) {
             for (lo, hi) in self.candidates_cursor(steps, &mut cursors, b) {
@@ -1747,7 +1816,7 @@ impl<'a> Matcher<'a> {
         let mut cursors: Vec<StepCursor> = tail_steps
             .iter()
             .copied()
-            .map(StepCursor::for_init_step)
+            .map(|step| StepCursor::for_init_step(step, TICKS_PER_SEC))
             .collect();
         let mut b = reach.next_set(0, len);
         while b < len {
@@ -3028,6 +3097,53 @@ mod differential_tests {
             started.elapsed()
         );
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        /// Differential test: `Matcher::<NANOS_PER_SEC>` matches the
+        /// backtracking reference NFA on nanosecond timestamps for match,
+        /// count, and matched-event extraction.
+        #[test]
+        fn nanos_matcher_matches_reference_nfa(
+            pattern_str in prop_oneof![
+                Just("(?1)(?t>=1)(?2)".to_string()),
+                Just("(?1)(?t<=1)(?2)".to_string()),
+                Just("(?1)(?t==1)(?2)".to_string()),
+                Just("(?1)(?t!=1)(?2)".to_string()),
+                Just("(?1).*(?t>=1)(?t<=2)(?2)".to_string()),
+                Just("(?1)(?t<1)(?2)(?t>=1)(?3)".to_string()),
+            ],
+            raw in prop::collection::vec((0i64..5, 0i64..3, 1u32..8), 0..14),
+        ) {
+            let pattern = parse_pattern(&pattern_str).unwrap();
+            let mut events: Vec<Event> = raw
+                .into_iter()
+                .map(|(sec, sub, mask)| {
+                    // Sub-second offsets spanning 0, 500_000_000, and 999_999_999 ns.
+                    let ns = sec * NANOS_PER_SECOND + match sub {
+                        0 => 0,
+                        1 => 500_000_000,
+                        _ => 999_999_999,
+                    };
+                    Event::new(ns, mask)
+                })
+                .collect();
+            crate::common::event::sort_events(&mut events);
+
+            let got_match = execute_pattern_with_unit(&pattern, &events, false, TimestampUnit::Nanos).unwrap();
+            let ref_match = reference_nfa::execute_pattern_nfa_with_unit(&pattern, &events, false, TimestampUnit::Nanos).unwrap();
+            prop_assert_eq!(got_match.matched, ref_match.matched);
+
+            let got_count = execute_pattern_with_unit(&pattern, &events, true, TimestampUnit::Nanos).unwrap();
+            let ref_count = reference_nfa::execute_pattern_nfa_with_unit(&pattern, &events, true, TimestampUnit::Nanos).unwrap();
+            prop_assert_eq!(got_count.count, ref_count.count);
+
+            let got_events = execute_pattern_events_with_unit(&pattern, &events, TimestampUnit::Nanos).unwrap();
+            let ref_events = reference_nfa::execute_pattern_events_with_unit(&pattern, &events, TimestampUnit::Nanos).unwrap();
+            prop_assert_eq!(got_events, ref_events);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3041,7 +3157,7 @@ mod memory_tests {
     fn failed_allocation_is_an_error() {
         let pattern = parse_pattern("(?1).(?2)").unwrap();
         let events = vec![Event::new(0, 0b01), Event::new(1, 0b10)];
-        let matcher = Matcher::new(&pattern, &events);
+        let matcher = Matcher::<MICROS_PER_SEC>::new(&pattern, &events);
         let err = matcher.try_vec(usize::MAX / 2, 0u64).unwrap_err();
         assert!(err.message.contains("out of memory"), "{err}");
         assert!(err.message.contains("3 steps against 2 events"), "{err}");
@@ -3181,6 +3297,83 @@ mod memory_tests {
         assert_eq!(
             execute_pattern_events(&pattern, &events).unwrap(),
             vec![5_000_000, 5_000_000]
+        );
+    }
+
+    #[test]
+    fn nanos_time_constraint_second_boundaries_and_overflow_guards() {
+        // 999_999_999 ns floors to 0 s; 1_000_000_000 ns floors to 1 s.
+        let ge1 = parse_pattern("(?1)(?t>=1)(?2)").unwrap();
+        let lt1 = parse_pattern("(?1)(?t<1)(?2)").unwrap();
+        let eq1 = parse_pattern("(?1)(?t==1)(?2)").unwrap();
+
+        // 999_999_999 ns elapsed (< 1 s).
+        let sub_sec = vec![Event::new(1, 0b01), Event::new(1_000_000_000, 0b10)];
+        assert!(
+            !execute_pattern_with_unit(&ge1, &sub_sec, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+        assert!(
+            execute_pattern_with_unit(&lt1, &sub_sec, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+        assert_eq!(
+            execute_pattern_events_with_unit(&lt1, &sub_sec, TimestampUnit::Nanos).unwrap(),
+            vec![1, 1_000_000_000]
+        );
+
+        // 1_000_000_000 ns elapsed (== 1 s).
+        let exact_1s = vec![Event::new(1, 0b01), Event::new(1_000_000_001, 0b10)];
+        assert!(
+            execute_pattern_with_unit(&ge1, &exact_1s, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+        assert!(
+            execute_pattern_with_unit(&eq1, &exact_1s, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+        assert!(
+            !execute_pattern_with_unit(&lt1, &exact_1s, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+
+        // Extreme i64::MIN -> i64::MAX gap = u64::MAX = 18_446_744_073.709551615 s.
+        // GateCursor must never overflow u64 multiplication at or above that threshold.
+        let extreme = vec![Event::new(i64::MIN, 0b01), Event::new(i64::MAX, 0b10)];
+        let at_least_max_sec = parse_pattern("(?1)(?t>=18446744073)(?2)").unwrap();
+        let ge_over = parse_pattern("(?1)(?t>=18446744074)(?2)").unwrap();
+        let strictly_over_max_sec = parse_pattern("(?1)(?t>18446744073)(?2)").unwrap();
+        let ge_i64_max = parse_pattern("(?1)(?t>=9223372036854775807)(?2)").unwrap();
+
+        assert!(
+            execute_pattern_with_unit(&at_least_max_sec, &extreme, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+        assert!(
+            !execute_pattern_with_unit(&ge_over, &extreme, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
+        );
+        assert!(
+            !execute_pattern_with_unit(
+                &strictly_over_max_sec,
+                &extreme,
+                false,
+                TimestampUnit::Nanos
+            )
+            .unwrap()
+            .matched
+        );
+        assert!(
+            !execute_pattern_with_unit(&ge_i64_max, &extreme, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched
         );
     }
 }

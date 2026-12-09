@@ -15,8 +15,8 @@ cargo build
 ./scripts/check.sh
 
 # Or run checks individually
-cargo test --lib                                     # 561 unit tests, no libduckdb needed
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features      # 561 unit + 38 integration + 1 doc-test
+cargo test --lib                                     # 585 unit tests, no libduckdb needed
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features      # 585 unit + 42 integration + 1 doc-test
 cargo clippy --all-targets --all-features            # Zero warnings required
 cargo fmt -- --check                                 # Format check
 ```
@@ -98,7 +98,7 @@ All checks must pass before submitting a PR:
 
 | Check | Command | What it validates |
 |---|---|---|
-| Tests | `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features` | 561 unit tests + 38 in-process integration tests + 1 doc-test |
+| Tests | `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features` | 585 unit tests + 42 in-process integration tests + 1 doc-test |
 | Lints | `cargo clippy --all-targets --all-features` | Zero warnings (pedantic + nursery + cargo) |
 | Format | `cargo fmt -- --check` | Code formatting |
 | Docs | `cargo doc --no-deps` | Documentation builds without warnings |

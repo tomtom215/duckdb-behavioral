@@ -23,11 +23,11 @@ to `main` is never cancelled by a later one; a pull request's superseded run is.
 |-----|---------|------|
 | **fmt** | Formatting verification | `cargo fmt --all -- --check` |
 | **clippy** | Zero-warning lint enforcement, including the unsafe-code lints; also type-checks every target, benchmarks included | `cargo clippy --all-targets --all-features -- -D warnings` |
-| **test** | 561 unit tests + 38 in-process integration tests, then the doc-test, on Linux, macOS, and Windows (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
+| **test** | 585 unit tests + 42 in-process integration tests, then the doc-test, on Linux, macOS, and Windows (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
 | **doc** | Documentation builds without warnings | `cargo doc --no-deps --document-private-items` with `-Dwarnings` |
 | **msrv** | Minimum Supported Rust Version (1.88) | the `setup-rust` action with `toolchain: "1.88"`, then `cargo check --all-targets --all-features` |
 | **cross-check** | The library compiles for platforms CI does not execute: DuckDB-WASM (not shipped), Windows x86_64 (served by the community channel), macOS x86_64 and Linux ARM64 (built, not run, by the release workflow) | `cargo check --target <target> --lib` for `wasm32-unknown-emscripten`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` |
-| **miri** | Undefined-behavior, uninitialized-byte, and Stacked Borrows verification on pure-Rust core and FFI string-slot layout tests | `cargo miri test --lib` (nightly) |
+| **miri** | Undefined-behavior, uninitialized-byte, and Stacked Borrows verification on pure-Rust core, `MockRegistrar` registration tests, `validity_words` bitmap tests, and FFI string-slot layout tests | `cargo miri test --lib` (nightly) |
 | **asan** | Memory-safety and leak checking on the pure-Rust unit + property test suite | `RUSTFLAGS="-Z sanitizer=address"` `cargo test --lib` (nightly) |
 | **fuzz-smoke** | 10-second per-target libFuzzer smoke on `parse`, `sequence`, and `funnel` on every PR | `cargo fuzz run` (nightly) |
 | **deny** | License, advisory, and source auditing for both the root crate and `fuzz/` | `cargo-deny` |
@@ -59,7 +59,7 @@ community-extensions CI does, then asserts results.
 | `make configure release` | The extension builds and is stamped for the stable C API (`C_STRUCT`, C API v1.2.0) |
 | `make test_release` | The SQL logic tests in `test/sql/` pass in DuckDB 2.0.1 |
 | `scripts/check-stable-api.py` (Linux) | The unstripped library calls only C API functions inside the stable prefix of `duckdb_ext_api_v1` (76 of 548 slots, highest 306, limit 357), so the C API v1.2.0 stamp stays true |
-| `scripts/compat-check.sh` | 21 asserted queries (25 on DuckDB 2.x, where the crash shapes of duckdb/duckdb#26109 also run) covering all 8 functions, `TIMESTAMPTZ`, NULLs, error messages, the exact overload count (540), and one `GROUP BY` run at 1 and 4 threads that must give identical rows |
+| `scripts/compat-check.sh` | 25 asserted queries (33 on DuckDB 2.x, where the crash shapes of duckdb/duckdb#26109 and `TIMESTAMPTZ_NS` checks also run) covering all 8 functions, `TIMESTAMPTZ`, `TIMESTAMP_NS`, NULLs, error messages, the exact overload count (794 on 1.x / 1,048 on 2.0+), and one `GROUP BY` run at 1 and 4 threads that must give identical rows |
 
 `build` runs these on Linux x86_64 and macOS ARM64. The `compat` job then loads
 the Linux binary into DuckDB v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6, and v2.0.0 (v2.0.1
@@ -160,8 +160,8 @@ DuckDB release the bindings target; review those pull requests against
 ./scripts/check.sh
 
 # Or one at a time
-cargo test --lib --locked                                  # 561 unit tests, no libduckdb
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 561 unit + 38 integration + 1 doc-test
+cargo test --lib --locked                                  # 585 unit tests, no libduckdb
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 585 unit + 42 integration + 1 doc-test
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --all -- --check
 RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items --locked

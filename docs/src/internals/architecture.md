@@ -13,7 +13,7 @@ src/
     mod.rs
     config.rs                  Error messages for per-group constant arguments and out-of-memory
     event.rs                   Event type (u32 bitmask, Copy, 16 bytes)
-    timestamp.rs               Interval-to-microseconds conversion
+    timestamp.rs               Interval-to-microseconds conversion + TimestampUnit (Micros / Nanos)
   pattern/
     mod.rs
     parser.rs                  Recursive descent parser for pattern strings
@@ -26,14 +26,14 @@ src/
   sequence_next_node.rs        Next event value after pattern match (one byte buffer per state)
   oracle_tests.rs              Test-only: window_funnel vs an exhaustive reference; order/combine invariance
   ffi/
-    mod.rs                     register_all() dispatcher
-    view.rs                    Safe views over DuckDB's raw handles: the only unsafe constructors
-    sessionize.rs              FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 2 overloads)
-    retention.rs               FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListVector
+    mod.rs                     register_all<R: Registrar>() dispatcher + dynamic TIMESTAMPTZ_NS probing
+    view.rs                    Safe views over DuckDB's raw handles (DataChunk, validity_words): the only unsafe constructors
+    sessionize.rs              FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 3/4 overloads)
+    retention.rs               FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListBuilder
     window_funnel.rs           FFI via quack-rs builder + FfiState + VectorReader/VectorWriter
-    window_funnel_events.rs    FFI sharing window_funnel update/combine + LIST(TIMESTAMP) finalize
+    window_funnel_events.rs    FFI sharing window_funnel update/combine + LIST(<ts>) finalize
     sequence.rs                FFI via quack-rs builder for sequence_match/count
-    sequence_match_events.rs   FFI via quack-rs builder + returns_logical(LIST(TIMESTAMP)) + ListVector
+    sequence_match_events.rs   FFI via quack-rs builder + returns_logical(LIST(<ts>)) + ListBuilder
     sequence_next_node.rs      FFI via quack-rs builder + Output<VarcharKind>
     version.rs                 behavioral_version() scalar via quack-rs ScalarFunctionBuilder
 ```
@@ -82,19 +82,22 @@ management. `FfiState<T>` handles heap allocation, null-checked access via
 DuckDB does not provide a `duckdb_aggregate_function_set_varargs` API. To support
 variable numbers of boolean condition parameters, each variadic function is
 registered as a **function set** with one overload per arity, and for each
-function with a timestamp argument one per timestamp type (`TIMESTAMP`,
-`TIMESTAMPTZ`; same int64 microseconds):
+function with a timestamp argument one per supported timestamp type (`TIMESTAMP`,
+`TIMESTAMPTZ`, `TIMESTAMP_NS` on all releases, plus `TIMESTAMPTZ_NS` on DuckDB
+2.0+, probed dynamically at load time via
+`LogicalType::try_new(TypeId::TimestampTzNs)`):
 
-| Function | Conditions | Overloads |
+| Function | Conditions | Overloads (DuckDB 1.x / 2.0+) |
 |---|---|---|
 | `retention` (no timestamp) | 2 to 32 | 31 |
-| `sequence_match`, `sequence_count`, `sequence_match_events` | 2 to 32 | 62 each |
-| `window_funnel`, `window_funnel_events` | 1 to 32, with and without a mode `VARCHAR` | 128 each |
-| `sequence_next_node` | base condition + 1 to 32 event conditions | 64 |
+| `sequence_match`, `sequence_count`, `sequence_match_events` | 2 to 32 | 93 / 124 each |
+| `window_funnel`, `window_funnel_events` | 1 to 32, with and without a mode `VARCHAR` | 192 / 256 each |
+| `sequence_next_node` | base condition + 1 to 32 event conditions | 96 / 128 |
 
-The `sessionize` function has a fixed two-parameter signature (two overloads,
-one per timestamp type) and does not require a variadic function set; neither
-does the `behavioral_version()` scalar. In all, 540 overloads.
+The `sessionize` function has a fixed two-parameter signature (3 overloads on
+DuckDB 1.x, 4 on DuckDB 2.0+, one per supported timestamp type) and does not
+require a variadic arity loop; neither does the `behavioral_version()` scalar.
+In all, 794 overloads on DuckDB 1.x and 1,048 on DuckDB 2.0+.
 
 ### Entry Point via quack-rs
 
@@ -116,20 +119,24 @@ a Rust SDK for DuckDB loadable extensions. It provides:
   and `.returns_logical(LogicalType)` for parameterized types like `LIST(T)`.
 - **`FfiState<T>`**: Null-checked state management with `with_state_mut()`
   returning `Option<&mut T>`, safe init/destroy lifecycle.
-- **`VectorReader`**: Safe input reading (`read_bool()`, `try_read_str()`,
-  `read_i64()`, `read_interval()`, `is_valid()`, `all_valid()`, `as_slice()`).
+- **`DataChunk` / `VectorReader`**: Safe chunk and input reading
+  (`DataChunk::from_raw`, `read_bool()`, `try_read_str()`, `read_i64()`,
+  `read_interval()`, `is_valid()`, `all_valid()`, `validity_words()`,
+  `as_slice()`).
 - **`VectorWriter`**: Safe output writing (`write_i32()`, `write_bool()`,
   `write_varchar()` with zero-allocation inline ≤12 B writes, `set_null()` with
   automatic validity bitmap setup).
 - **`ListBuilder` / `ListVector`**: Safe bounded LIST output (`with_element_limit`,
   `push_row`, `try_finish`) replacing raw `duckdb_list_vector_*` pointer arithmetic.
-- **`LogicalType::list()`**: RAII construction of `LIST(T)` types for
-  `returns_logical()`.
+- **`LogicalType::list()` / `LogicalType::try_new()`**: RAII construction of
+  `LIST(T)` types for `returns_logical()` and safe runtime probing of
+  DuckDB 2.0+ `TIMESTAMPTZ_NS` using only stable C API slots.
 - **`aggregate_{update,combine,finalize}_callback!`**: Macros that generate
   the `extern "C"` callbacks with a panic guard, reporting a panic as a SQL
   error.
-- **`AggregateTestHarness`** (`quack-rs-tools`): Unit-test harness for verifying
-  combine config-propagation without E2E testing.
+- **`AggregateTestHarness` & `MockRegistrar`** (`quack-rs-tools`): Unit-test
+  harnesses for verifying combine config-propagation (`aggregate_with_combine`)
+  and pure-Rust `Registrar` registration contracts (also executed under Miri).
 - **`testing::InMemoryDb`** (`quack-rs-tools`, dev-only `bundled-test-prebuilt`
   feature): used by `tests/extension_load.rs` to `LOAD` the built extension
   in-process.
@@ -138,9 +145,10 @@ All 8 aggregate functions use quack-rs builders for registration: the seven
 variadic functions via `AggregateFunctionSetBuilder` (including `retention`,
 `window_funnel_events`, and `sequence_match_events`, which use
 `.returns_logical(LogicalType::list(...))` for their `LIST(T)` return types),
-and `sessionize` via the same builder with a fixed argument list (two
-overloads, one per timestamp type) — DuckDB windows any aggregate, so no
-window-specific registration exists.
+and `sessionize` via the same builder with a fixed argument list (one
+overload per supported timestamp type) — DuckDB windows any aggregate, so no
+window-specific registration exists. All registration helpers are generic over
+`R: quack_rs::connection::Registrar`.
 The in-process extension-load tests sit behind the `e2e` feature, which makes
 `quack-rs-tools` depend on the `duckdb` crate so that they link a prebuilt libduckdb
 (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`); without it the unit tests build

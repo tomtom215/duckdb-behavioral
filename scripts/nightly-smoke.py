@@ -59,12 +59,20 @@ CHECKS = [
               FROM {EVENTS})""",
         [1, 2, 3],
     ),
+    (
+        "timestamp_ns-strict-increase",
+        """SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b')
+           FROM (VALUES ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'a'),
+                        ('2024-01-01 00:00:00.000000400'::TIMESTAMP_NS, 'b')) t(ts, e)""",
+        2,
+    ),
 ]
 
 
 # Query shapes that crashed every C API aggregate before DuckDB 2.0.0
-# (duckdb/duckdb#26109, fixed by duckdb/duckdb#26455). The nightly is 2.x, so
-# a regression of the fix would kill this process rather than fail a check.
+# (duckdb/duckdb#26109, fixed by duckdb/duckdb#26455), plus DuckDB 2.0+
+# TIMESTAMPTZ_NS. The nightly is 2.x, so a regression of the fix would kill
+# this process rather than fail a check.
 FUNNEL = "window_funnel(INTERVAL '1 hour', ts, e = 'a', e = 'b', e = 'c'"
 CRASH_SHAPES = [
     ("shape-order-by-in-call", f"SELECT {FUNNEL} ORDER BY ts) FROM {EVENTS}", 3),
@@ -84,6 +92,13 @@ CRASH_SHAPES = [
         "shape-partition-without-order",
         f"SELECT list(r) FROM (SELECT {FUNNEL}) OVER (PARTITION BY 1) AS r FROM {EVENTS})",
         [3, 3, 3],
+    ),
+    (
+        "timestamptz_ns-strict-increase",
+        """SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b')
+           FROM (VALUES ('2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS, 'a'),
+                        ('2024-01-01 00:00:00.000000400+00'::TIMESTAMPTZ_NS, 'b')) t(ts, e)""",
+        2,
     ),
 ]
 

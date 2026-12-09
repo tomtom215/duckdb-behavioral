@@ -157,28 +157,45 @@ fn load_extension() -> InMemoryDb {
     db
 }
 
+/// Parses the running `DuckDB` major version from `pragma_version()`.
+fn duckdb_major_version(db: &InMemoryDb) -> u32 {
+    let version: String = db
+        .query_one("SELECT library_version FROM pragma_version()")
+        .unwrap();
+    version
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or_else(|| panic!("unparsable DuckDB version {version:?}"))
+}
+
 /// The extension loads without error and registers every overload of the
 /// eight aggregate functions plus the `behavioral_version()` diagnostic
 /// scalar. A missing registration here is exactly the class of bug that passed
 /// the unit suite while shipping a broken extension.
 ///
-/// The counts are exact: each function registers one overload per condition
-/// count and per timestamp type (`TIMESTAMP` and `TIMESTAMPTZ`), so a changed
-/// `overloads(range, ..)` bound or a dropped timestamp type moves a number.
+/// The counts are exact: each timestamp-taking function registers one overload
+/// per condition count and per supported timestamp type (`TIMESTAMP`,
+/// `TIMESTAMPTZ`, `TIMESTAMP_NS` on `DuckDB` 1.x; plus `TIMESTAMPTZ_NS` on
+/// `DuckDB` 2.0+), so a changed `overloads(range, ..)` bound or a dropped
+/// timestamp type moves a number.
 #[test]
 fn loads_and_registers_all_functions() {
     let db = load_extension();
+    let ts_types: i64 = if duckdb_major_version(&db) >= 2 { 4 } else { 3 };
     let expected: [(&str, i64); 9] = [
-        ("sessionize", 2),             // 1 signature x 2 timestamp types
-        ("retention", 31),             // 2..=32 conditions
-        ("window_funnel", 128),        // 1..=32 conditions x {no mode, mode} x 2 types
-        ("window_funnel_events", 128), // as window_funnel
-        ("sequence_match", 62),        // 2..=32 conditions x 2 types
-        ("sequence_count", 62),
-        ("sequence_match_events", 62),
-        ("sequence_next_node", 64), // 1..=32 event conditions x 2 types
+        ("sessionize", ts_types),                // 1 signature x ts_types
+        ("retention", 31),                       // 2..=32 conditions
+        ("window_funnel", 64 * ts_types),        // 1..=32 conditions x {no mode, mode} x ts_types
+        ("window_funnel_events", 64 * ts_types), // as window_funnel
+        ("sequence_match", 31 * ts_types),       // 2..=32 conditions x ts_types
+        ("sequence_count", 31 * ts_types),
+        ("sequence_match_events", 31 * ts_types),
+        ("sequence_next_node", 32 * ts_types), // 1..=32 event conditions x ts_types
         ("behavioral_version", 1),
     ];
+    let expected_total = 32 + 254 * ts_types; // 794 on 1.x, 1048 on 2.0+
     let mut total = 0;
     for (func, overloads) in expected {
         let count: i64 = db
@@ -190,7 +207,7 @@ fn loads_and_registers_all_functions() {
         total += count;
     }
     assert_eq!(
-        total, 540,
+        total, expected_total,
         "total overloads (CLAUDE.md, scripts/compat-check.sh)"
     );
 }
@@ -818,17 +835,8 @@ fn window_funnel_as_windowed_aggregate() {
 #[test]
 fn issue_26109_query_shapes_work_on_duckdb_2() {
     let db = load_extension();
-    let version: String = db
-        .query_one("SELECT library_version FROM pragma_version()")
-        .unwrap();
-    let major: u32 = version
-        .trim_start_matches('v')
-        .split('.')
-        .next()
-        .and_then(|m| m.parse().ok())
-        .unwrap_or_else(|| panic!("unparsable DuckDB version {version:?}"));
-    if major < 2 {
-        eprintln!("skipped: DuckDB {version} crashes on these shapes (duckdb/duckdb#26109)");
+    if duckdb_major_version(&db) < 2 {
+        eprintln!("skipped: DuckDB 1.x crashes on these shapes (duckdb/duckdb#26109)");
         return;
     }
     db.execute_batch(
@@ -1764,4 +1772,406 @@ fn null_timestamp_rows_validate_and_preserve_configs() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("month-based"), "{err}");
+}
+
+/// Native `TIMESTAMP_NS` support across all 7 timestamp-taking functions:
+/// sub-microsecond precision is preserved (not truncated to microseconds),
+/// `*_events` functions return `TIMESTAMP_NS[]`, interval boundaries and
+/// `(?t op S)` constraints operate at exact nanosecond resolution, and huge
+/// or `±infinity` spans saturate safely without overflow.
+#[test]
+fn timestamp_ns_is_accepted_with_submicrosecond_precision() {
+    let db = load_extension();
+    db.execute_batch(
+        "CREATE TABLE ns_sub(ts TIMESTAMP_NS, ev VARCHAR);
+         INSERT INTO ns_sub VALUES
+           ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'a'),
+           ('2024-01-01 00:00:00.000000400'::TIMESTAMP_NS, 'b');",
+    )
+    .unwrap();
+
+    // Sub-microsecond separation under strict_increase MUST reach step 2
+    // (a microsecond cast would collapse both to .000000 and return 1).
+    let steps: i32 = db
+        .query_one(
+            "SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b')
+             FROM ns_sub",
+        )
+        .unwrap();
+    assert_eq!(steps, 2);
+
+    // window_funnel_events returns exact TIMESTAMP_NS[] values & type.
+    let (ev_eq, ev_ty): (bool, String) = db
+        .conn()
+        .query_row(
+            "SELECT window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b')
+                    = ['2024-01-01 00:00:00.000000001'::TIMESTAMP_NS,
+                       '2024-01-01 00:00:00.000000400'::TIMESTAMP_NS],
+                    typeof(window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b'))
+             FROM ns_sub",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        ev_eq,
+        "window_funnel_events must preserve nanosecond precision"
+    );
+    assert_eq!(ev_ty, "TIMESTAMP_NS[]");
+
+    // sessionize: 0s gap splits sub-microsecond timestamps; 1 µs gap (1_000 ns)
+    // keeps 1_000 ns together and splits at 1_001 ns.
+    let sub_sessions: Vec<i64> = db
+        .conn()
+        .prepare(
+            "SELECT sessionize(ts, INTERVAL '0 seconds') OVER (ORDER BY ts) FROM ns_sub ORDER BY ts",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(sub_sessions, vec![1, 2]);
+
+    let exact_us_sessions: Vec<i64> = db
+        .conn()
+        .prepare(
+            "SELECT sessionize(ts, INTERVAL '1 microsecond') OVER (ORDER BY ts)
+             FROM (VALUES
+               ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS),
+               ('2024-01-01 00:00:00.000001001'::TIMESTAMP_NS),
+               ('2024-01-01 00:00:00.000002002'::TIMESTAMP_NS)) t(ts)
+             ORDER BY ts",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(exact_us_sessions, vec![1, 1, 2]);
+    assert_timestamp_ns_sequence_and_bounds(&db);
+}
+
+/// Helper for [`timestamp_ns_is_accepted_with_submicrosecond_precision`]:
+/// verifies `sequence_*` nanosecond second-boundaries, `sequence_next_node`
+/// sub-microsecond ordering, and huge-interval saturation without overflow.
+fn assert_timestamp_ns_sequence_and_bounds(db: &InMemoryDb) {
+    // sequence_match / sequence_count / sequence_match_events: 999_999_999 ns
+    // floors to 0s (< 1s), while 1_000_000_000 ns floors to 1s (>= 1s).
+    db.execute_batch(
+        "CREATE TABLE ns_seq(ts TIMESTAMP_NS, a BOOLEAN, b BOOLEAN);
+         INSERT INTO ns_seq VALUES
+           ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, true,  false),
+           ('2024-01-01 00:00:01.000000000'::TIMESTAMP_NS, false, true),
+           ('2024-01-01 00:00:01.000000001'::TIMESTAMP_NS, false, true);",
+    )
+    .unwrap();
+    let (seq_ok, seq_cnt, seq_ev_eq, seq_ev_ty): (bool, i64, bool, String) = db
+        .conn()
+        .query_row(
+            "SELECT sequence_match('(?1)(?t>=1)(?2)', ts, a, b),
+                    sequence_count('(?1)(?t>=1)(?2)', ts, a, b),
+                    sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b)
+                      = ['2024-01-01 00:00:00.000000001'::TIMESTAMP_NS,
+                         '2024-01-01 00:00:01.000000001'::TIMESTAMP_NS],
+                    typeof(sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b))
+             FROM ns_seq",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert!(seq_ok);
+    assert_eq!(seq_cnt, 1);
+    assert!(
+        seq_ev_eq,
+        "sequence_match_events must skip 999_999_999 ns and match 1_000_000_000 ns"
+    );
+    assert_eq!(seq_ev_ty, "TIMESTAMP_NS[]");
+
+    // sequence_next_node respects sub-microsecond ordering.
+    let next_page: String = db
+        .query_one(
+            "SELECT sequence_next_node('forward', 'first_match', ts, page, page = 'home', page = 'home')
+             FROM (VALUES
+               ('2024-01-01 00:00:00.000000400'::TIMESTAMP_NS, 'checkout'),
+               ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'home'),
+               ('2024-01-01 00:00:00.000000200'::TIMESTAMP_NS, 'product')) t(ts, page)",
+        )
+        .unwrap();
+    assert_eq!(next_page, "product");
+
+    // Huge intervals (> i64::MAX ns and > u64::MAX ns) must not overflow under
+    // release overflow-checks = true.
+    let (wf_300y, wf_huge): (i32, i32) = db
+        .conn()
+        .query_row(
+            "SELECT window_funnel(INTERVAL '109500 days', ts, ev = 'a', ev = 'b'),
+                    window_funnel(INTERVAL '1000000 days', ts, ev = 'a', ev = 'b')
+             FROM ns_sub",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((wf_300y, wf_huge), (2, 2));
+
+    let sess_huge: Vec<i64> = db
+        .conn()
+        .prepare(
+            "SELECT sessionize(ts, INTERVAL '1000000 days') OVER (ORDER BY ts) FROM ns_sub ORDER BY ts",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(sess_huge, vec![1, 1]);
+}
+
+/// Dynamic `TIMESTAMPTZ_NS` support on `DuckDB` 2.0+: all 7 timestamp-taking
+/// functions accept `TIMESTAMPTZ_NS` natively, preserve sub-microsecond
+/// precision, return `TIMESTAMPTZ_NS[]` from `*_events`, agree with
+/// `TIMESTAMP_NS` under UTC, preserve instant order across DST, and stay
+/// deterministic across parallel threads.
+#[test]
+fn timestamptz_ns_is_accepted_everywhere_on_duckdb_2() {
+    let db = load_extension();
+    if duckdb_major_version(&db) < 2 {
+        eprintln!("skipped: TIMESTAMPTZ_NS was added in DuckDB 2.0.0");
+        return;
+    }
+
+    db.execute_batch(
+        "SET TimeZone = 'UTC';
+         CREATE TABLE tz_ns_sub(ts TIMESTAMPTZ_NS, ev VARCHAR);
+         INSERT INTO tz_ns_sub VALUES
+           ('2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS, 'a'),
+           ('2024-01-01 00:00:00.000000400+00'::TIMESTAMPTZ_NS, 'b');",
+    )
+    .unwrap();
+
+    // Sub-microsecond strict_increase + exact TIMESTAMPTZ_NS[] return type.
+    let (steps, ev_eq, is_tz_ns_list, not_naive_ns): (i32, bool, bool, bool) = db
+        .conn()
+        .query_row(
+            "SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b'),
+                    window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b')
+                      = ['2024-01-01 00:00:00.000000001+00'::TIMESTAMPTZ_NS,
+                         '2024-01-01 00:00:00.000000400+00'::TIMESTAMPTZ_NS],
+                    typeof(window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b'))
+                      = typeof([]::TIMESTAMPTZ_NS[]),
+                    typeof(window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, ev = 'a', ev = 'b'))
+                      <> typeof([]::TIMESTAMP_NS[])
+             FROM tz_ns_sub",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(steps, 2);
+    assert!(ev_eq);
+    assert!(
+        is_tz_ns_list,
+        "window_funnel_events must return TIMESTAMPTZ_NS[]"
+    );
+    assert!(not_naive_ns);
+
+    assert_timestamptz_ns_parity_and_parallel(&db);
+}
+
+/// Helper for [`timestamptz_ns_is_accepted_everywhere_on_duckdb_2`]: verifies
+/// full UTC nanosecond parity with `TIMESTAMP_NS`, DST ordering, and parallel
+/// combine determinism.
+fn assert_timestamptz_ns_parity_and_parallel(db: &InMemoryDb) {
+    // Full UTC parity with TIMESTAMP_NS across all 7 timestamp-taking functions
+    // (explicit fractional nanoseconds exercise sub-microsecond parity and
+    // avoid DuckDB's string-without-fraction cast quirk, duckdb/duckdb#29325).
+    db.execute_batch(
+        "CREATE TABLE tz_ns AS
+         SELECT ((TIMESTAMP '2024-01-01 00:00:00' + to_seconds(i * 7))::VARCHAR
+                   || '.000000123')::TIMESTAMP_NS AS ts_ns,
+                ((TIMESTAMP '2024-01-01 00:00:00' + to_seconds(i * 7))::VARCHAR
+                   || '.000000123+00')::TIMESTAMPTZ_NS AS tstz_ns,
+                i % 3 = 0 AS a,
+                i % 3 = 1 AS b,
+                (i % 5)::VARCHAR AS v
+         FROM range(200) r(i);",
+    )
+    .unwrap();
+    let (same, seq_ev_is_tz_ns): (bool, bool) = db
+        .conn()
+        .query_row(
+            "SELECT
+               window_funnel(INTERVAL '1 minute', ts_ns, a, b)
+                 = window_funnel(INTERVAL '1 minute', tstz_ns, a, b)
+               AND window_funnel(INTERVAL '1 minute', 'strict_order', ts_ns, a, b)
+                 = window_funnel(INTERVAL '1 minute', 'strict_order', tstz_ns, a, b)
+               AND window_funnel_events(INTERVAL '1 minute', ts_ns, a, b)
+                 = window_funnel_events(INTERVAL '1 minute', tstz_ns, a, b)::TIMESTAMP_NS[]
+               AND sequence_match('(?1)(?t<10)(?2)', ts_ns, a, b)
+                 = sequence_match('(?1)(?t<10)(?2)', tstz_ns, a, b)
+               AND sequence_count('(?1)(?t<10)(?2)', ts_ns, a, b)
+                 = sequence_count('(?1)(?t<10)(?2)', tstz_ns, a, b)
+               AND sequence_match_events('(?1).*(?2)', ts_ns, a, b)
+                 = sequence_match_events('(?1).*(?2)', tstz_ns, a, b)::TIMESTAMP_NS[]
+               AND sequence_next_node('forward', 'first_match', ts_ns, v, a, a, b)
+                 IS NOT DISTINCT FROM
+                   sequence_next_node('forward', 'first_match', tstz_ns, v, a, a, b),
+               typeof(sequence_match_events('(?1).*(?2)', tstz_ns, a, b))
+                 = typeof([]::TIMESTAMPTZ_NS[])
+             FROM tz_ns",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(same, "TIMESTAMPTZ_NS must match TIMESTAMP_NS under UTC");
+    assert!(
+        seq_ev_is_tz_ns,
+        "sequence_match_events must return TIMESTAMPTZ_NS[]"
+    );
+
+    let sessions_differ: i64 = db
+        .query_one(
+            "SELECT count(*) FROM (
+               SELECT sessionize(ts_ns, INTERVAL '20 seconds') OVER (ORDER BY ts_ns) AS s1,
+                      sessionize(tstz_ns, INTERVAL '20 seconds') OVER (ORDER BY tstz_ns) AS s2
+               FROM tz_ns) WHERE s1 <> s2",
+        )
+        .unwrap();
+    assert_eq!(sessions_differ, 0);
+
+    // Instant order preserved across America/New_York DST fall-back.
+    db.execute_batch(
+        "SET TimeZone = 'America/New_York';
+         CREATE TABLE dst_ns AS SELECT * FROM (VALUES
+           ('2020-11-01 05:30:00.000000001+00'::TIMESTAMPTZ_NS, true,  false),
+           ('2020-11-01 06:10:00.000000400+00'::TIMESTAMPTZ_NS, false, true)) t(ts, a, b);",
+    )
+    .unwrap();
+    let dst_ok: bool = db
+        .query_one(
+            "SELECT sequence_match('(?1)(?t>=2400)(?2)', ts, a, b)
+                AND window_funnel(INTERVAL '1 hour', 'strict_increase', ts, a, b) = 2
+             FROM dst_ns",
+        )
+        .unwrap();
+    assert!(dst_ok);
+
+    // Parallel combine determinism on TIMESTAMPTZ_NS (threads=1 vs threads=4).
+    db.execute_batch(
+        "SET TimeZone = 'UTC';
+         CREATE TABLE par_tz_ns AS
+         SELECT (i % 100) AS g,
+                ((TIMESTAMP '2024-01-01 00:00:00' + to_seconds((i // 100) % 25))::VARCHAR
+                   || '.000000123+00')::TIMESTAMPTZ_NS AS ts,
+                (i * 7) % 3 = 0 AS c1,
+                (i * 11) % 3 = 1 AS c2
+         FROM range(6000) r(i);",
+    )
+    .unwrap();
+    let hash_for = |threads: i32| -> String {
+        db.execute_batch(&format!("SET threads = {threads}"))
+            .unwrap();
+        db.query_one(
+            "SELECT md5(string_agg(f::VARCHAR || ':' || n::VARCHAR, ',' ORDER BY g)) FROM (
+               SELECT g,
+                      window_funnel(INTERVAL '1 minute', ts, c1, c2) AS f,
+                      sequence_count('(?1)(?t<=10)(?2)', ts, c1, c2) AS n
+               FROM par_tz_ns GROUP BY g)",
+        )
+        .unwrap()
+    };
+    assert_eq!(hash_for(1), hash_for(4));
+}
+
+/// Adding `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` overloads must not cause binder
+/// ambiguity for `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, or typed `NULL`s.
+#[test]
+fn implicit_casts_from_date_and_coarser_timestamps_remain_unambiguous() {
+    let db = load_extension();
+    db.execute_batch(
+        "CREATE TABLE coarse(d DATE, ts_s TIMESTAMP_S, ts_ms TIMESTAMP_MS, ev VARCHAR);
+         INSERT INTO coarse VALUES
+           (DATE '2024-01-01', '2024-01-01 00:00:00'::TIMESTAMP_S, '2024-01-01 00:00:00.000'::TIMESTAMP_MS, 'a'),
+           (DATE '2024-01-02', '2024-01-01 00:05:00'::TIMESTAMP_S, '2024-01-01 00:05:00.500'::TIMESTAMP_MS, 'b');",
+    )
+    .unwrap();
+    for col in ["d", "ts_s", "ts_ms"] {
+        let ok: bool = db
+            .query_one(&format!(
+                "SELECT window_funnel(INTERVAL '2 days', {col}, ev = 'a', ev = 'b') = 2
+                    AND len(window_funnel_events(INTERVAL '2 days', {col}, ev = 'a', ev = 'b')) = 2
+                    AND sequence_match('(?1)(?2)', {col}, ev = 'a', ev = 'b')
+                    AND sequence_count('(?1)(?2)', {col}, ev = 'a', ev = 'b') = 1
+                    AND len(sequence_match_events('(?1)(?2)', {col}, ev = 'a', ev = 'b')) = 2
+                    AND sequence_next_node('forward', 'head', {col}, ev, ev = 'a', ev = 'a') = 'b'
+                 FROM coarse"
+            ))
+            .unwrap_or_else(|e| panic!("column `{col}` failed binding: {e}"));
+        assert!(ok, "column `{col}` produced unexpected result");
+        let sess: i64 = db
+            .query_one(&format!(
+                "SELECT max(s) FROM (SELECT sessionize({col}, INTERVAL '2 days') OVER (ORDER BY {col}) AS s FROM coarse)"
+            ))
+            .unwrap_or_else(|e| panic!("sessionize({col}) failed binding: {e}"));
+        assert_eq!(sess, 1, "sessionize({col})");
+    }
+}
+
+/// Nullable boolean condition columns spanning multiple 64-row validity words
+/// (an all-NULL word, sparse NULLs at word boundaries 63/64/129, and mixed
+/// all-valid + nullable sibling columns) exercise `Bools::any_true_in` and
+/// `ConditionCols::mask` (`VectorReader::validity_words`).
+#[test]
+fn nullable_boolean_conditions_exercise_validity_words() {
+    let db = load_extension();
+    // 200 rows (> 3 64-bit validity words):
+    // - c1: NULL for rows 0..64 (entire word 0 is 0), TRUE only at row 64 (word 1 bit 0)
+    // - c2: all non-NULL (all-valid sibling column), TRUE only at row 129 (word 2 bit 1)
+    // - c3: sparse NULLs on odd rows, TRUE at row 190
+    db.execute_batch(
+        "CREATE TABLE null_conds AS
+         SELECT i,
+                TIMESTAMP '2024-01-01 00:00:00' + to_seconds(i) AS ts,
+                CASE WHEN i < 64 THEN NULL WHEN i = 64 THEN true ELSE false END AS c1,
+                (i = 129) AS c2,
+                CASE WHEN i % 2 = 1 THEN NULL WHEN i = 190 THEN true ELSE false END AS c3,
+                'v' || i AS v
+         FROM range(200) r(i);",
+    )
+    .unwrap();
+
+    let (ret, wf, wfe_len, sm, sc, nn): (String, i32, i64, bool, i64, String) = db
+        .conn()
+        .query_row(
+            "SELECT retention(c1, c2, c3)::VARCHAR,
+                    window_funnel(INTERVAL '1 hour', ts, c1, c2, c3),
+                    len(window_funnel_events(INTERVAL '1 hour', ts, c1, c2, c3)),
+                    sequence_match('(?1)(?2)(?3)', ts, c1, c2, c3),
+                    sequence_count('(?1)(?2)(?3)', ts, c1, c2, c3),
+                    sequence_next_node('forward', 'first_match', ts, v, c1, c1)
+             FROM null_conds",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(ret, "[true, true, true]");
+    assert_eq!(wf, 3);
+    assert_eq!(wfe_len, 3);
+    assert!(sm);
+    assert_eq!(sc, 1);
+    assert_eq!(nn, "v65");
+
+    // All-NULL column across multiple words must count as false everywhere.
+    let all_null_ret: String = db
+        .query_one("SELECT retention(c1, NULL::BOOLEAN, c2)::VARCHAR FROM null_conds")
+        .unwrap();
+    assert_eq!(all_null_ret, "[true, false, true]");
 }

@@ -47,6 +47,7 @@
 //!   predecessor is skipped instead of stopping the scan.
 
 use crate::common::event::{Event, sort_events};
+use crate::common::timestamp::TimestampUnit;
 
 /// Funnel matching mode as a bitmask, controlling how strictly the event
 /// sequence is enforced.
@@ -785,6 +786,10 @@ pub struct WindowFunnelState {
     pub window_set: bool,
     /// Whether `mode` came from a row's non-`NULL` mode argument.
     pub mode_set: bool,
+    /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
+    /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
+    /// Fits in the existing trailing struct padding (0 extra bytes).
+    pub timestamp_unit: TimestampUnit,
 }
 
 impl WindowFunnelState {
@@ -798,6 +803,7 @@ impl WindowFunnelState {
             mode: FunnelMode::DEFAULT,
             window_set: false,
             mode_set: false,
+            timestamp_unit: TimestampUnit::Micros,
         }
     }
 
@@ -862,6 +868,7 @@ impl WindowFunnelState {
             self.mode = other.mode;
             self.mode_set = other.mode_set;
         }
+        self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
     }
 
     /// Computes the number of funnel steps reached (0..=`num_conditions`).
@@ -934,7 +941,7 @@ impl WindowFunnelState {
             levels: [Level::EMPTY; N],
             dirty: 0,
             first_event: false,
-            window: u64::try_from(self.window_size_us).unwrap_or(0),
+            window: self.timestamp_unit.micros_to_ticks_u64(self.window_size_us),
             steps,
             mode,
             strict_increase: mode.has(FunnelMode::STRICT_INCREASE)
@@ -1048,6 +1055,73 @@ mod tests {
         state.num_conditions = 3;
         state.update(make_event(0, &[false, false, false]), 3);
         assert_eq!(state.finalize(), 0);
+    }
+
+    #[test]
+    fn test_nanos_submicrosecond_strict_increase_and_window_boundary() {
+        // 1 ns vs 400 ns under strict_increase must reach step 2 (not collapse to 1).
+        let mut state = WindowFunnelState::new();
+        state.timestamp_unit = TimestampUnit::Nanos;
+        state.window_size_us = 1; // 1_000 ns
+        state.window_set = true;
+        state.mode = FunnelMode::STRICT_INCREASE;
+        state.mode_set = true;
+        state.update(make_event(1, &[true, false]), 2);
+        state.update(make_event(400, &[false, true]), 2);
+        assert_eq!(state.finalize(), 2);
+        assert_eq!(state.finalize_events(), vec![1, 400]);
+
+        // Exact same nanosecond fails strict_increase.
+        let mut tie = WindowFunnelState::new();
+        tie.timestamp_unit = TimestampUnit::Nanos;
+        tie.window_size_us = 1;
+        tie.mode = FunnelMode::STRICT_INCREASE;
+        tie.update(make_event(400, &[true, false]), 2);
+        tie.update(make_event(400, &[false, true]), 2);
+        assert_eq!(tie.finalize(), 1);
+        assert_eq!(tie.finalize_events(), vec![400]);
+
+        // Exact window boundary: 1_000 ns inclusive, 1_001 ns expired.
+        let mut boundary = WindowFunnelState::new();
+        boundary.timestamp_unit = TimestampUnit::Nanos;
+        boundary.window_size_us = 1; // 1_000 ns
+        boundary.update(make_event(1, &[true, false]), 2);
+        boundary.update(make_event(1_001, &[false, true]), 2);
+        assert_eq!(boundary.finalize(), 2);
+
+        let mut expired = WindowFunnelState::new();
+        expired.timestamp_unit = TimestampUnit::Nanos;
+        expired.window_size_us = 1; // 1_000 ns
+        expired.update(make_event(1, &[true, false]), 2);
+        expired.update(make_event(1_002, &[false, true]), 2);
+        assert_eq!(expired.finalize(), 1);
+    }
+
+    #[test]
+    fn test_nanos_large_window_and_combine_into_fresh_target() {
+        use crate::common::timestamp::MICROS_PER_DAY;
+
+        // 300-year window (> i64::MAX ns, fits in u64 ns) across signed epoch
+        // boundary propagated into a fresh target.
+        let mut source = WindowFunnelState::new();
+        source.timestamp_unit = TimestampUnit::Nanos;
+        source.window_size_us = 109_500 * MICROS_PER_DAY;
+        source.window_set = true;
+        source.update(make_event(-4_000_000_000_000_000_000, &[true, false]), 2);
+        source.update(make_event(4_000_000_000_000_000_000, &[false, true]), 2);
+
+        let mut fresh = WindowFunnelState::new();
+        fresh.combine_in_place(&source);
+        assert_eq!(fresh.timestamp_unit, TimestampUnit::Nanos);
+        assert_eq!(fresh.finalize(), 2);
+
+        // 1_000_000-day window (> u64::MAX ns): saturates cleanly across full i64 span.
+        let mut huge = WindowFunnelState::new();
+        huge.timestamp_unit = TimestampUnit::Nanos;
+        huge.window_size_us = 1_000_000 * MICROS_PER_DAY;
+        huge.update(make_event(i64::MIN, &[true, false]), 2);
+        huge.update(make_event(i64::MAX, &[false, true]), 2);
+        assert_eq!(huge.finalize(), 2);
     }
 
     #[test]

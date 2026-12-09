@@ -11,14 +11,18 @@
 //! panic-safe [`quack_rs::scalar_callback!`] macro.
 
 use super::view::{Output, VarcharKind};
-use libduckdb_sys::duckdb_data_chunk_get_size;
+use libduckdb_sys::idx_t;
+use quack_rs::connection::Registrar;
+use quack_rs::data_chunk::DataChunk;
+use quack_rs::error::ExtensionError;
 use quack_rs::scalar::ScalarFunctionBuilder;
 use quack_rs::scalar_callback;
 use quack_rs::types::TypeId;
 
 scalar_callback!(version_callback, |_info, input, output| {
     // SAFETY: `input` is the chunk of the running scalar callback.
-    let rows = unsafe { duckdb_data_chunk_get_size(input) };
+    let chunk = unsafe { DataChunk::from_raw(input) };
+    let rows = idx_t::try_from(chunk.size()).expect("chunk size fits in idx_t");
     // SAFETY: `output` is the callback's VARCHAR result vector with room for
     // one value per input row.
     let mut out = unsafe { Output::<VarcharKind>::from_raw(output, rows, 0) };
@@ -38,9 +42,7 @@ scalar_callback!(version_callback, |_info, input, output| {
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_behavioral_version(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_behavioral_version<R: Registrar>(con: &R) -> Result<(), ExtensionError> {
     let builder = ScalarFunctionBuilder::new("behavioral_version")
         .returns(TypeId::Varchar)
         .function(version_callback);

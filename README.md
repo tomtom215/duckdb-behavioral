@@ -105,11 +105,15 @@ a C compiler and Python 3.
 | `sequence_match_events` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]` | When did each pattern step happen? |
 | `sequence_next_node` | `(VARCHAR, VARCHAR, TIMESTAMP, VARCHAR, BOOLEAN, ...)` | `VARCHAR` | What did the user do right after (or before) a pattern? |
 
-Every `TIMESTAMP` argument also accepts `TIMESTAMPTZ`. `behavioral_version()`
-returns the loaded version. `window_funnel` and `window_funnel_events` take 1 to
-32 conditions, `retention` and the `sequence_*` pattern functions 2 to 32, and
-`sequence_next_node` a base condition plus 1 to 32 event conditions (DuckDB's
-own error for a 33rd lists every overload; the limit is 32).
+Every `TIMESTAMP` argument also accepts `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB
+1.3.2+), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically at load time);
+`window_funnel_events` and `sequence_match_events` return the matching list type
+(`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
+`behavioral_version()` returns the loaded version. `window_funnel` and
+`window_funnel_events` take 1 to 32 conditions, `retention` and the `sequence_*`
+pattern functions 2 to 32, and `sequence_next_node` a base condition plus 1 to
+32 event conditions (DuckDB's own error for a 33rd lists every overload; the
+limit is 32).
 
 What to expect from all of them:
 
@@ -124,10 +128,11 @@ What to expect from all of them:
   ClickHouse's own results depend on row order in two cases; see
   [ClickHouse parity](#clickhouse-parity).
 - **Overflow-safe at the edges.** Gaps touching DuckDB's `±infinity` timestamp
-  sentinels (`i64::MIN + 1` / `i64::MAX` microseconds) are computed in unsigned
-  64-bit arithmetic without signed wrap-around (`infinity - infinity` is `0`,
-  and finite-to-`±infinity` uses the sentinel microsecond distance rather than
-  symbolic `+∞`).
+  sentinels (`i64::MIN + 1` / `i64::MAX` ticks in either microsecond or
+  nanosecond timestamps) are computed in unsigned 64-bit arithmetic without
+  signed wrap-around (`infinity - infinity` is `0`, finite-to-`±infinity` uses
+  the sentinel tick distance rather than symbolic `+∞`, and huge `INTERVAL`
+  values saturate cleanly when scaled to nanoseconds).
 
 Reference pages, with edge cases per function:
 [Function Reference](https://tomtom215.github.io/duckdb-behavioral/functions/sessionize.html).
@@ -307,11 +312,6 @@ depend on thread count or row order.
 
 ## Known limitations
 
-- **`TIMESTAMPTZ_NS` columns need a cast.** DuckDB 2.0.0+ added the type and gave
-  it no implicit cast to `TIMESTAMP` or `TIMESTAMPTZ` (`TIMESTAMP_NS` has one,
-  rounding to the nearest microsecond on DuckDB 2.0+), so passing `TIMESTAMPTZ_NS`
-  to any function here is a binder error. Write `ts::TIMESTAMPTZ` (rounded to the
-  nearest microsecond; checked on DuckDB 2.0.0 and 2.0.1 LTS).
 - **Crashes in DuckDB's C API aggregate path before 2.0.** Some query shapes
   make DuckDB read out of bounds for *every* C API aggregate, not just this
   extension ([duckdb/duckdb#26109](https://github.com/duckdb/duckdb/issues/26109),
@@ -424,7 +424,8 @@ Deliberate differences, each because ClickHouse is defective or depends on row o
   `(?N)` or `.` is an error here.
 
 Also: NULL conditions count as false (ClickHouse skips the row), timestamps are
-microseconds with `(?t)` thresholds in seconds, windows are `INTERVAL`s, and
+microseconds (`TIMESTAMP` / `TIMESTAMPTZ`) or nanoseconds (`TIMESTAMP_NS` /
+`TIMESTAMPTZ_NS`) with `(?t)` thresholds in whole seconds, windows are `INTERVAL`s, and
 `retention` over zero rows returns `[]`. The complete list is in
 [ClickHouse Compatibility](https://tomtom215.github.io/duckdb-behavioral/internals/clickhouse-compatibility.html).
 
@@ -432,9 +433,9 @@ microseconds with `(?t)` thresholds in seconds, windows are `INTERVAL`s, and
 
 | | |
 |---|---|
-| Unit tests | 561, plus 1 doc-test, including 40 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
-| Integration tests | 38, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, `±infinity` timestamps, and parallel determinism |
-| End-to-end | `make test_release` (8 SQL logic files in `test/sql/`) and 21 asserted queries (`scripts/compat-check.sh`; 25 on DuckDB 2.x, where the crash shapes above also run) on Linux and macOS in DuckDB 2.0.1, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 |
+| Unit tests | 585, plus 1 doc-test, including 42 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
+| Integration tests | 42, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, `TIMESTAMP_NS` / `TIMESTAMPTZ_NS` nanosecond precision, `±infinity` timestamps, and parallel determinism |
+| End-to-end | `make test_release` (8 SQL logic files in `test/sql/`) and 25 asserted queries (`scripts/compat-check.sh`; 33 on DuckDB 2.x, where the crash shapes above and `TIMESTAMPTZ_NS` checks also run) on Linux and macOS in DuckDB 2.0.1, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 |
 | Differential | Against ClickHouse, see above |
 | Mutation testing | cargo-mutants: 93.9% of viable mutants detected across the 9 non-FFI modules (0.10.0 audit, before the test changes in this release) |
 | Lints | Clippy pedantic + nursery + cargo groups with `-D warnings`; `unsafe_code` denied outside `src/ffi`, every `unsafe` block one operation with a `// SAFETY:` note (lint-enforced) |

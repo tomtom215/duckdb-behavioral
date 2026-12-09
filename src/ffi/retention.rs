@@ -14,6 +14,8 @@
 use super::view::{BoolListKind, Bools, Combine, FinalizeList, States, Update};
 use crate::retention::RetentionState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::{LogicalType, TypeId};
 
 /// Minimum number of boolean condition parameters for retention.
@@ -32,9 +34,7 @@ impl quack_rs::aggregate::AggregateState for RetentionState {}
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_retention(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_retention<R: Registrar>(con: &R) -> Result<(), ExtensionError> {
     let builder = AggregateFunctionSetBuilder::new("retention")
         .returns_logical(LogicalType::list(TypeId::Boolean))
         .overloads(MIN_CONDITIONS..=MAX_CONDITIONS, |n, builder| {
@@ -93,9 +93,10 @@ quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
             if (state.conditions_met >> bit) & 1 != 0 {
                 continue;
             }
-            // A NULL condition counts as false.
+            // A NULL condition counts as false. On nullable columns,
+            // `any_true_in` scans word-level validity bitmaps (`validity_words`).
             let hit = slice.map_or_else(
-                || run.clone().any(|row| col.is_true(row)),
+                || col.any_true_in(run.clone()),
                 |slice| slice[run.clone()].iter().any(|&b| b != 0),
             );
             if hit {
@@ -205,5 +206,19 @@ mod tests {
             |s, conditions| s.update(&conditions),
         );
         assert_eq!(state.finalize(), vec![true, true, true]);
+    }
+
+    #[test]
+    fn test_retention_aggregate_with_combine() {
+        let state = AggregateTestHarness::<RetentionState>::aggregate_with_combine(
+            [
+                [true, false, false, true],
+                [false, true, false, false],
+                [false, false, false, true],
+            ],
+            |s, conditions| s.update(&conditions),
+            |src, tgt| *tgt = tgt.combine(src),
+        );
+        assert_eq!(state.finalize(), vec![true, true, false, true]);
     }
 }

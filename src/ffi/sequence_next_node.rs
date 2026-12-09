@@ -10,11 +10,13 @@
 //! format).
 
 use super::view::{
-    Combine, FastConditions, Finalize, States, Update, VarcharKind, Varchars, condition_mask,
+    Combine, ConditionCols, FastConditions, Finalize, States, Update, VarcharKind, Varchars,
 };
 use crate::common::config::{conflict_message, out_of_memory_static};
 use crate::sequence_next_node::{Base, Direction, SequenceNextNodeState, StoreError};
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::TypeId;
 
 /// Minimum number of event condition boolean parameters.
@@ -33,7 +35,9 @@ impl quack_rs::aggregate::AggregateState for SequenceNextNodeState {}
 
 /// Registers the `sequence_next_node` function with `DuckDB`.
 ///
-/// Signature: `sequence_next_node(VARCHAR, VARCHAR, TIMESTAMP, VARCHAR, BOOLEAN, BOOLEAN [, ...]) -> VARCHAR`
+/// Signature:
+/// `sequence_next_node(VARCHAR, VARCHAR, ts, VARCHAR, BOOLEAN, BOOLEAN [, ...]) -> VARCHAR`
+/// (where `ts` is `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS`).
 ///
 /// Parameters:
 /// - `direction`: `'forward'` or `'backward'`
@@ -46,14 +50,16 @@ impl quack_rs::aggregate::AggregateState for SequenceNextNodeState {}
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_sequence_next_node(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_sequence_next_node<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
     let mut builder =
         AggregateFunctionSetBuilder::new("sequence_next_node").returns(TypeId::Varchar);
-    // The same overloads for TIMESTAMP and TIMESTAMPTZ (both int64
-    // microseconds since the epoch, read identically).
-    for ts in super::TIMESTAMP_TYPES {
+    // All supported timestamp types (TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS,
+    // and TIMESTAMPTZ_NS on DuckDB 2.0+) store signed i64 ticks; this function
+    // only sorts events chronologically, so one callback serves all of them.
+    for &ts in ts_types {
         builder = builder.overloads(
             MIN_EVENT_CONDITIONS..=MAX_EVENT_CONDITIONS,
             move |n, builder| {
@@ -106,7 +112,8 @@ fn update(call: Update<SequenceNextNodeState>) {
     let directions = unsafe { chunk.varchars(0) };
     // SAFETY: column 1 is registered as VARCHAR (base).
     let bases = unsafe { chunk.varchars(1) };
-    // SAFETY: column 2 is registered as TIMESTAMP or TIMESTAMPTZ.
+    // SAFETY: column 2 is registered as TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS,
+    // or TIMESTAMPTZ_NS.
     let timestamps = unsafe { chunk.timestamps(2) };
     // SAFETY: column 3 is registered as VARCHAR (the event value).
     let values = unsafe { chunk.varchars(3) };
@@ -117,6 +124,8 @@ fn update(call: Update<SequenceNextNodeState>) {
     let ts_slice = timestamps.as_slice_if_all_valid();
     let base_slice = base_conditions.as_u8_slice_if_all_valid();
     let fast_conds = FastConditions::try_new(&event_conditions);
+    let nullable_conds = (ts_slice.is_none() || base_slice.is_none() || fast_conds.is_none())
+        .then(|| ConditionCols::new(&event_conditions, chunk.rows()));
 
     // Last direction and base strings parsed in this chunk, with parses.
     let mut cache = NextNodeConfigCache::default();
@@ -167,12 +176,12 @@ fn update(call: Update<SequenceNextNodeState>) {
                     return;
                 }
             }
-        } else {
+        } else if let Some(conds) = nullable_conds.as_ref() {
             for i in run {
                 let Some(timestamp_us) = timestamps.get(i) else {
                     continue;
                 };
-                let bitmask = condition_mask(&event_conditions, i);
+                let bitmask = conds.mask(i);
                 let Ok(value) = values.try_get(i) else {
                     info.set_error("sequence_next_node: event value is not valid UTF-8");
                     return;
@@ -498,5 +507,24 @@ mod tests {
         // With forward/head and base_condition on A, next node after match should be B.
         let result = state.finalize();
         assert_eq!(result.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn test_next_node_aggregate_with_combine() {
+        let mut state = AggregateTestHarness::<SequenceNextNodeState>::aggregate_with_combine(
+            [
+                NextNodeEvent::new(1, Some(Arc::from("home")), true, 0b01),
+                NextNodeEvent::new(400, Some(Arc::from("product")), false, 0b10),
+                NextNodeEvent::new(700, Some(Arc::from("checkout")), false, 0b00),
+            ],
+            |s, event| {
+                s.set_direction(Direction::Forward);
+                s.set_base(Base::FirstMatch);
+                s.num_steps = 2;
+                s.update(event);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert_eq!(state.finalize().as_deref(), Some("checkout"));
     }
 }

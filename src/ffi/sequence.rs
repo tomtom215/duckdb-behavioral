@@ -8,13 +8,16 @@
 //! and [`quack_rs::vector::VectorReader`] for safe vector reading.
 
 use super::view::{
-    BoolKind, Combine, FastConditions, Finalize, I64Kind, States, Update, Varchars, condition_mask,
+    BoolKind, Combine, ConditionCols, FastConditions, Finalize, I64Kind, States, Update, Varchars,
 };
 use crate::common::config::{conflict_message, out_of_memory_static};
 use crate::common::event::Event;
+use crate::common::timestamp::TimestampUnit;
 use crate::pattern::parser::{CompiledPattern, parse_pattern};
 use crate::sequence::SequenceState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::TypeId;
 use std::sync::Arc;
 
@@ -33,20 +36,25 @@ impl quack_rs::aggregate::AggregateState for SequenceState {}
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_sequence_match(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_sequence_match<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
     let mut builder = AggregateFunctionSetBuilder::new("sequence_match").returns(TypeId::Boolean);
-    // The same overloads for TIMESTAMP and TIMESTAMPTZ (both int64
-    // microseconds since the epoch, read identically).
-    for ts in super::TIMESTAMP_TYPES {
+    // Register overloads for every supported timestamp type (TIMESTAMP,
+    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+).
+    for &ts in ts_types {
+        let update_fn = match super::timestamp_unit_for(ts) {
+            TimestampUnit::Micros => sequence_match_update as quack_rs::aggregate::UpdateFn,
+            TimestampUnit::Nanos => sequence_match_update_ns as quack_rs::aggregate::UpdateFn,
+        };
         builder = builder.overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
             let mut b = builder.param(TypeId::Varchar).param(ts);
             for _ in 0..n {
                 b = b.param(TypeId::Boolean);
             }
             b.ffi_state::<SequenceState>()
-                .update(sequence_match_update)
+                .update(update_fn)
                 .combine(sequence_match_combine)
                 .finalize(match_state_finalize)
         });
@@ -65,20 +73,25 @@ pub fn register_sequence_match(
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_sequence_count(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_sequence_count<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
     let mut builder = AggregateFunctionSetBuilder::new("sequence_count").returns(TypeId::BigInt);
-    // The same overloads for TIMESTAMP and TIMESTAMPTZ (both int64
-    // microseconds since the epoch, read identically).
-    for ts in super::TIMESTAMP_TYPES {
+    // Register overloads for every supported timestamp type (TIMESTAMP,
+    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+).
+    for &ts in ts_types {
+        let update_fn = match super::timestamp_unit_for(ts) {
+            TimestampUnit::Micros => sequence_count_update as quack_rs::aggregate::UpdateFn,
+            TimestampUnit::Nanos => sequence_count_update_ns as quack_rs::aggregate::UpdateFn,
+        };
         builder = builder.overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
             let mut b = builder.param(TypeId::Varchar).param(ts);
             for _ in 0..n {
                 b = b.param(TypeId::Boolean);
             }
             b.ffi_state::<SequenceState>()
-                .update(sequence_count_update)
+                .update(update_fn)
                 .combine(sequence_count_combine)
                 .finalize(count_state_finalize)
         });
@@ -173,13 +186,25 @@ quack_rs::aggregate_finalize_callback!(
 quack_rs::aggregate_update_callback!(sequence_match_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, "sequence_match");
+    update_impl(call, TimestampUnit::Micros, "sequence_match");
+});
+
+quack_rs::aggregate_update_callback!(sequence_match_update_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampUnit::Nanos, "sequence_match");
 });
 
 quack_rs::aggregate_update_callback!(sequence_count_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, "sequence_count");
+    update_impl(call, TimestampUnit::Micros, "sequence_count");
+});
+
+quack_rs::aggregate_update_callback!(sequence_count_update_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampUnit::Nanos, "sequence_count");
 });
 
 quack_rs::aggregate_combine_callback!(sequence_match_combine, |info, source, target, count| {
@@ -219,7 +244,8 @@ fn quote_pattern(pattern: &str) -> String {
 /// validated (a malformed pattern aborts the query with the parser's
 /// position-annotated message); a different pattern later in the group is an
 /// error. `func` names the SQL function in error messages.
-pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
+#[inline]
+pub(super) fn update_impl(call: Update<SequenceState>, unit: TimestampUnit, func: &str) {
     let Update {
         info,
         chunk,
@@ -227,12 +253,15 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
     } = call;
     // SAFETY: column 0 is registered as VARCHAR (the pattern).
     let patterns = unsafe { chunk.varchars(0) };
-    // SAFETY: column 1 is registered as TIMESTAMP or TIMESTAMPTZ.
+    // SAFETY: column 1 is registered as TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS,
+    // or TIMESTAMPTZ_NS.
     let timestamps = unsafe { chunk.timestamps(1) };
     // SAFETY: every column after the timestamp is registered as BOOLEAN.
     let conditions = unsafe { chunk.bool_range(2..chunk.cols()) };
     let ts_slice = timestamps.as_slice_if_all_valid();
     let fast_conds = FastConditions::try_new(&conditions);
+    let nullable_conds = (ts_slice.is_none() || fast_conds.is_none())
+        .then(|| ConditionCols::new(&conditions, chunk.rows()));
     // The last distinct pattern in this chunk: its raw slot, text and
     // compiled form.
     let mut last_pattern: Option<([u8; 16], Arc<str>, Arc<CompiledPattern>)> = None;
@@ -248,6 +277,7 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
         let Some(state) = states.get_mut(run.start) else {
             continue;
         };
+        state.timestamp_unit = unit;
 
         // 1. Patterns. Validate and record every non-NULL pattern across ALL
         //    rows of the run — including NULL-timestamp rows (CORR-3) — so
@@ -293,11 +323,11 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
                             (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
                         }),
                 );
-        } else {
+        } else if let Some(conds) = nullable_conds.as_ref() {
             state.events.extend(run.filter_map(|i| {
                 let timestamp_us = timestamps.get(i)?;
                 state.has_valid_row = true;
-                let bitmask = condition_mask(&conditions, i);
+                let bitmask = conds.mask(i);
                 // Only events with a true condition can match a `(?N)` step (as
                 // in `SequenceState::update`).
                 (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
@@ -489,5 +519,41 @@ mod tests {
 
         assert_eq!(matched, count > 0);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn test_sequence_aggregate_with_combine_micros_and_nanos() {
+        let mut micros = AggregateTestHarness::<SequenceState>::aggregate_with_combine(
+            [
+                Event::new(0, 0b01),
+                Event::new(2_000_000, 0b10),
+                Event::new(5_000_000, 0b01),
+                Event::new(6_000_000, 0b10),
+            ],
+            |s, event| {
+                s.set_pattern("(?1)(?t>=1)(?2)");
+                s.update(event);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert!(micros.finalize_match().unwrap());
+        assert_eq!(micros.finalize_count().unwrap(), 2);
+
+        let mut nanos = AggregateTestHarness::<SequenceState>::aggregate_with_combine(
+            [
+                Event::new(1, 0b01),
+                Event::new(1_000_000_000, 0b10), // 999_999_999 ns = 0 s -> does not satisfy >=1
+                Event::new(1_000_000_001, 0b10), // 1_000_000_000 ns = 1 s -> matches
+            ],
+            |s, event| {
+                s.timestamp_unit = TimestampUnit::Nanos;
+                s.set_pattern("(?1)(?t>=1)(?2)");
+                s.update(event);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert_eq!(nanos.timestamp_unit, TimestampUnit::Nanos);
+        assert!(nanos.finalize_match().unwrap());
+        assert_eq!(nanos.finalize_count().unwrap(), 1);
     }
 }

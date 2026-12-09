@@ -46,6 +46,8 @@
 //! if the gap between `left.last_ts` and `right.first_ts` exceeds the threshold.
 //! This enables O(n log n) windowed evaluation via segment trees.
 
+use crate::common::timestamp::TimestampUnit;
+
 /// Sessionize state tracking session BOUNDARIES (gaps exceeding threshold).
 ///
 /// `boundaries` counts the number of gaps within this segment that exceed
@@ -58,18 +60,20 @@
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SessionizeBoundaryState {
-    /// Earliest timestamp in this segment (microseconds since epoch).
+    /// Earliest timestamp in this segment (ticks in [`timestamp_unit`](Self::timestamp_unit)
+    /// since epoch).
     pub first_ts: Option<i64>,
-    /// Latest timestamp in this segment (microseconds since epoch).
+    /// Latest timestamp in this segment (ticks in [`timestamp_unit`](Self::timestamp_unit)
+    /// since epoch).
     pub last_ts: Option<i64>,
     /// Number of session BOUNDARIES (gaps exceeding threshold) in this segment.
     pub boundaries: i64,
     /// Gap threshold in microseconds, as set for the row being added.
     pub threshold_us: i64,
-    /// Gap threshold of this segment's first row. A row starts a new session
-    /// when its gap to the previous row exceeds the row's own threshold, so
-    /// the boundary between two combined segments is judged by the right
-    /// segment's first row.
+    /// Gap threshold of this segment's first row (microseconds). A row starts
+    /// a new session when its gap to the previous row exceeds the row's own
+    /// threshold, so the boundary between two combined segments is judged by
+    /// the right segment's first row.
     pub first_threshold_us: i64,
     /// Whether the rightmost row in this segment had a `NULL` timestamp or
     /// `NULL` gap. Used by the FFI finalize to emit `NULL` for such rows.
@@ -79,6 +83,11 @@ pub struct SessionizeBoundaryState {
     /// so combining a non-empty segment with an empty segment never overwrites
     /// `current_row_null`.
     pub has_rows: bool,
+    /// Unit of timestamps stored in [`first_ts`](Self::first_ts) and
+    /// [`last_ts`](Self::last_ts) (`Micros` for `TIMESTAMP`/`TIMESTAMPTZ`,
+    /// `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`). Fits in the existing
+    /// trailing struct padding (0 extra bytes).
+    pub timestamp_unit: TimestampUnit,
 }
 
 impl SessionizeBoundaryState {
@@ -93,6 +102,7 @@ impl SessionizeBoundaryState {
             first_threshold_us: 0,
             current_row_null: false,
             has_rows: false,
+            timestamp_unit: TimestampUnit::Micros,
         }
     }
 
@@ -131,7 +141,7 @@ impl SessionizeBoundaryState {
                 // u64, and two's-complement wrapping_sub reinterpreted as u64
                 // IS that gap. Guarding `timestamp_us >= prev` and negative
                 // `threshold_us` keeps direct Rust callers safe from wraparound.
-                let threshold = u64::try_from(self.threshold_us).unwrap_or(0);
+                let threshold = self.timestamp_unit.micros_to_ticks_u64(self.threshold_us);
                 if timestamp_us >= prev
                     && timestamp_us.wrapping_sub(prev).cast_unsigned() > threshold
                 {
@@ -168,6 +178,7 @@ impl SessionizeBoundaryState {
             (None, _) => {
                 let mut result = other.clone();
                 result.has_rows = true;
+                result.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
                 result
             }
             (Some(_), None) => {
@@ -175,14 +186,17 @@ impl SessionizeBoundaryState {
                 let mut result = self.clone();
                 result.current_row_null = other.current_row_null;
                 result.has_rows = true;
+                result.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
                 result
             }
             (Some(_), Some(other_first)) => {
+                let timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
                 let cross_boundary = self.last_ts.map_or(0, |self_last| {
                     if other_first < self_last {
                         0
                     } else {
-                        let threshold = u64::try_from(other.first_threshold_us).unwrap_or(0);
+                        let threshold =
+                            timestamp_unit.micros_to_ticks_u64(other.first_threshold_us);
                         i64::from(other_first.wrapping_sub(self_last).cast_unsigned() > threshold)
                     }
                 });
@@ -198,6 +212,7 @@ impl SessionizeBoundaryState {
                     first_threshold_us: self.first_threshold_us,
                     current_row_null: other.current_row_null,
                     has_rows: true,
+                    timestamp_unit,
                 }
             }
         }
@@ -1036,5 +1051,56 @@ mod infinity_tests {
             2,
             "infinite cross-segment gap is a boundary"
         );
+    }
+
+    #[test]
+    fn test_nanos_submicrosecond_and_exact_boundaries() {
+        // Sub-microsecond gap (399 ns) with 0s threshold opens a new session.
+        let mut zero = SessionizeBoundaryState::new();
+        zero.timestamp_unit = TimestampUnit::Nanos;
+        zero.threshold_us = 0;
+        zero.update(1);
+        zero.update(400);
+        assert_eq!(zero.finalize(), 2);
+
+        // 1 microsecond threshold = exactly 1_000 ns.
+        let mut exact = SessionizeBoundaryState::new();
+        exact.timestamp_unit = TimestampUnit::Nanos;
+        exact.threshold_us = 1;
+        exact.update(1);
+        exact.update(1_001); // gap == 1_000 ns -> same session
+        assert_eq!(exact.finalize(), 1);
+        exact.update(2_002); // gap == 1_001 ns -> new session
+        assert_eq!(exact.finalize(), 2);
+    }
+
+    #[test]
+    fn test_nanos_large_intervals_and_combine_propagation() {
+        use crate::common::timestamp::MICROS_PER_DAY;
+
+        // 300-year gap threshold (> i64::MAX ns, fits in u64 ns): exact without overflow.
+        let mut left = SessionizeBoundaryState::new();
+        left.timestamp_unit = TimestampUnit::Nanos;
+        left.threshold_us = 109_500 * MICROS_PER_DAY;
+        left.update(-8_000_000_000_000_000_000); // ~1716
+        let mut right = SessionizeBoundaryState::new();
+        right.timestamp_unit = TimestampUnit::Nanos;
+        right.threshold_us = 109_500 * MICROS_PER_DAY;
+        right.update(7_000_000_000_000_000_000); // ~2191 (gap 15e18 ns > 9.46e18 ns)
+
+        // Combining into a fresh default target preserves TimestampUnit::Nanos.
+        let combined = SessionizeBoundaryState::new()
+            .combine(&left)
+            .combine(&right);
+        assert_eq!(combined.timestamp_unit, TimestampUnit::Nanos);
+        assert_eq!(combined.finalize(), 2);
+
+        // 1_000_000-day threshold (> u64::MAX ns): saturates cleanly, no new session.
+        let mut huge = SessionizeBoundaryState::new();
+        huge.timestamp_unit = TimestampUnit::Nanos;
+        huge.threshold_us = 1_000_000 * MICROS_PER_DAY;
+        huge.update(i64::MIN);
+        huge.update(i64::MAX);
+        assert_eq!(huge.finalize(), 1);
     }
 }

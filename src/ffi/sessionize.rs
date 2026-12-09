@@ -4,9 +4,10 @@
 //! FFI registration for the `sessionize` aggregate/window function.
 //!
 //! `sessionize` is registered as a plain aggregate function set via
-//! [`quack_rs::aggregate::AggregateFunctionSetBuilder`]: two overloads with the
-//! same fixed arguments, one for `TIMESTAMP` and one for `TIMESTAMPTZ` (the
-//! other modules add one overload per condition count). `DuckDB`'s
+//! [`quack_rs::aggregate::AggregateFunctionSetBuilder`]: one overload per
+//! supported timestamp type (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and
+//! dynamically `TIMESTAMPTZ_NS` on `DuckDB` 2.0+), all taking `(ts, INTERVAL)`
+//! (the other modules add one overload per condition count). `DuckDB`'s
 //! windowing machinery drives any aggregate through the same
 //! update/combine/finalize callbacks when it appears in an `OVER` clause —
 //! there is no window-specific registration. The segment-tree evaluation is
@@ -21,16 +22,19 @@
 
 use super::view::{Combine, Finalize, I64Kind, States, Update};
 use crate::common::config::invalid_interval_message;
-use crate::common::timestamp::interval_to_micros;
+use crate::common::timestamp::{TimestampUnit, interval_to_micros};
 use crate::sessionize::SessionizeBoundaryState;
 use quack_rs::aggregate::{AggregateFunctionSetBuilder, AggregateOverloadBuilder};
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::TypeId;
 
 impl quack_rs::aggregate::AggregateState for SessionizeBoundaryState {}
 
 /// Registers the `sessionize` function with `DuckDB`.
 ///
-/// Signature: `sessionize(TIMESTAMP | TIMESTAMPTZ, INTERVAL) → BIGINT`
+/// Signature:
+/// `sessionize(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS, INTERVAL) → BIGINT`
 ///
 /// Used as a window function:
 /// ```sql
@@ -42,20 +46,25 @@ impl quack_rs::aggregate::AggregateState for SessionizeBoundaryState {}
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_sessionize(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
-    // One overload per timestamp type (TIMESTAMP and TIMESTAMPTZ are both
-    // int64 microseconds since the epoch, read identically).
-    let builder = super::TIMESTAMP_TYPES.into_iter().fold(
+pub fn register_sessionize<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
+    // One overload per supported timestamp type: TIMESTAMP / TIMESTAMPTZ use
+    // microsecond ticks, TIMESTAMP_NS / TIMESTAMPTZ_NS use nanosecond ticks.
+    let builder = ts_types.iter().copied().fold(
         AggregateFunctionSetBuilder::new("sessionize").returns(TypeId::BigInt),
         |set, ts| {
+            let update_fn: quack_rs::aggregate::UpdateFn = match super::timestamp_unit_for(ts) {
+                TimestampUnit::Micros => state_update,
+                TimestampUnit::Nanos => state_update_ns,
+            };
             set.overload(
                 AggregateOverloadBuilder::new()
                     .param(ts)
                     .param(TypeId::Interval)
                     .ffi_state::<SessionizeBoundaryState>()
-                    .update(state_update)
+                    .update(update_fn)
                     .combine(state_combine)
                     .finalize(state_finalize),
             )
@@ -68,24 +77,33 @@ pub fn register_sessionize(
     unsafe { con.register_aggregate_set(builder) }
 }
 
-// SAFETY (the three callbacks below): DuckDB calls each with the handles the
+// SAFETY (the callbacks below): DuckDB calls each with the handles the
 // `Update`, `Combine` and `Finalize` constructors require, for the aggregate
 // registered in `register_sessionize`: `FfiState<SessionizeBoundaryState>`
-// states, arguments (TIMESTAMP | TIMESTAMPTZ, INTERVAL), a BIGINT result.
+// states, arguments (TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS,
+// INTERVAL), a BIGINT result.
 quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
-    update(call);
+    update(call, TimestampUnit::Micros);
 });
 
-/// `update`: adds each row's timestamp to its state.
-fn update(call: Update<SessionizeBoundaryState>) {
+quack_rs::aggregate_update_callback!(state_update_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
+    update(call, TimestampUnit::Nanos);
+});
+
+/// `update`: adds each row's timestamp (in `unit` ticks) to its state.
+#[inline]
+fn update(call: Update<SessionizeBoundaryState>, unit: TimestampUnit) {
     let Update {
         info,
         chunk,
         mut states,
     } = call;
-    // SAFETY: column 0 is registered as TIMESTAMP or TIMESTAMPTZ.
+    // SAFETY: column 0 is registered as TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS,
+    // or TIMESTAMPTZ_NS.
     let timestamps = unsafe { chunk.timestamps(0) };
     // SAFETY: column 1 is registered as INTERVAL.
     let gaps = unsafe { chunk.intervals(1) };
@@ -94,6 +112,7 @@ fn update(call: Update<SessionizeBoundaryState>) {
         let Some(state) = states.get_mut(i) else {
             continue;
         };
+        state.timestamp_unit = unit;
 
         // Validate any non-NULL gap even on NULL-timestamp rows (CORR-3), so
         // month-based, overflowing, or negative intervals cannot slip past
@@ -285,5 +304,23 @@ mod tests {
 
         assert_eq!(r1, r2, "combine must be associative");
         assert_eq!(r1, 3, "gaps at 1s→5s and 6s→20s open two boundaries");
+    }
+
+    #[test]
+    fn test_sessionize_aggregate_with_combine_nanos() {
+        // Two ordered elements: index 0 goes to left segment, index 1 to right;
+        // both combine into a fresh default target (exercising Pitfall L1 for
+        // threshold_us and TimestampUnit::Nanos).
+        let state = AggregateTestHarness::<SessionizeBoundaryState>::aggregate_with_combine(
+            [1_i64, 1_002_i64], // 1_001 ns gap > 1 µs (1_000 ns)
+            |s, ts_ns| {
+                s.timestamp_unit = TimestampUnit::Nanos;
+                s.threshold_us = 1;
+                s.update(ts_ns);
+            },
+            ffi_combine,
+        );
+        assert_eq!(state.timestamp_unit, TimestampUnit::Nanos);
+        assert_eq!(state.finalize(), 2);
     }
 }

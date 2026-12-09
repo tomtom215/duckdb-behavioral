@@ -11,12 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Upgrades the extension to `quack-rs 0.21.0`, `quack-rs-tools 0.21.0`, and
 `libduckdb-sys 1.20001.0` targeting DuckDB v2.0.1 LTS (*Cyanoptera*), while
-preserving single-binary `C_STRUCT v1.2.0` compatibility back to DuckDB v1.3.2
-(540 SQL overloads unchanged). Fixes silent correctness bugs in `sessionize`,
-1-step `window_funnel_events`, and `NULL`-timestamp configuration validation;
-hardens FFI soundness and pattern-engine DoS resistance to `O(s · n)` worst-case
-time; and upgrades the CI pipeline with Miri, ASan/LSan, PR fuzz smoke, Windows
-CI testing, and `fuzz/` `cargo-deny` auditing.
+preserving single-binary `C_STRUCT v1.2.0` compatibility back to DuckDB v1.3.2.
+Adds native nanosecond timestamp support (`TIMESTAMP_NS` on all releases and
+dynamically runtime-probed `TIMESTAMPTZ_NS` on DuckDB 2.0+ — 794 SQL overloads
+on DuckDB 1.x / 1,048 on DuckDB 2.0+); fixes silent correctness bugs in
+`sessionize`, 1-step `window_funnel_events`, and `NULL`-timestamp configuration
+validation; hardens FFI soundness and pattern-engine DoS resistance to
+`O(s · n)` worst-case time; and upgrades the CI pipeline with Miri, ASan/LSan,
+PR fuzz smoke, Windows CI testing, and `fuzz/` `cargo-deny` auditing.
+
+### Added
+
+- **Native nanosecond timestamps (`TIMESTAMP_NS` + dynamic `TIMESTAMPTZ_NS`)**:
+  All 7 timestamp-taking functions (`sessionize`, `window_funnel`,
+  `window_funnel_events`, `sequence_match`, `sequence_count`,
+  `sequence_match_events`, `sequence_next_node`) now accept `TIMESTAMP_NS`
+  natively on DuckDB 1.3.2+ and `TIMESTAMPTZ_NS` on DuckDB 2.0+ (probed
+  dynamically at load time via `LogicalType::try_new(TypeId::TimestampTzNs)`
+  using only stable C API slots). `window_funnel_events` and
+  `sequence_match_events` return `TIMESTAMP_NS[]` / `TIMESTAMPTZ_NS[]` matching
+  their input column type. Sub-microsecond precision is preserved end-to-end
+  with saturating `u64` scaling of `INTERVAL` microseconds (`× 1_000`),
+  `1_000_000_000` ticks/sec for sequence `(?t)` constraints, and zero overhead
+  on the microsecond (`TIMESTAMP` / `TIMESTAMPTZ`) hot path.
 
 ### Fixed
 
@@ -82,9 +99,15 @@ CI testing, and `fuzz/` `cargo-deny` auditing.
   `libduckdb-sys 1.20001.0` (DuckDB v2.0.1 LTS)**:
   - Explicit `EntryPointOptions::new().abi_policy(AbiPolicy::Strict).registration(Registration::Transactional)`
     with `QUACK_RS_REQUIRE_STRICT_ABI=1` enforced across CI, E2E, and release.
-  - Migrated test harnesses, `description.yml` validation, release-profile
+  - Migrated test harnesses (`AggregateTestHarness` including
+    `aggregate_with_combine`, pure-Rust Miri-executed `MockRegistrar`
+    registration tests), `description.yml` validation, release-profile
     validation, and metadata stamping in `tests/extension_load.rs` to
     `quack-rs-tools 0.21.0`.
+  - Made `ffi::register_all` and every per-function `register_*` generic over
+    `R: quack_rs::connection::Registrar`; adopted `DataChunk::from_raw` in
+    `ffi/view.rs` and `ffi/version.rs` and `VectorReader::validity_words()` for
+    word-level validity checks on nullable boolean condition columns.
   - Enabled `[profile.release] overflow-checks = true`, Cargo `resolver = "3"`,
     `allow_attributes_without_reason = "warn"`, and removed blanket integer-cast
     lint allows across `src/` and `benches/`.

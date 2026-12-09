@@ -648,3 +648,64 @@ proptest! {
         prop_assert_eq!(tree.finalize(), want);
     }
 }
+
+// ── nanosecond unit combine & reference invariance ───────────────────────
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    /// `window_funnel` in `TimestampUnit::Nanos` preserves sub-microsecond
+    /// ordering, exact `window_us * 1_000` nanosecond window bounds, and
+    /// propagates `TimestampUnit::Nanos` across arbitrary combine trees and
+    /// fresh default targets.
+    #[test]
+    fn nanos_funnel_matches_reference_and_combines(
+        steps in 1usize..=4,
+        raw in vec((0i64..4, 0i64..1000, 0u32..16), 0..10),
+        window_us in prop::sample::select(vec![0i64, 1, 2, 1_000_000, 2_000_000]),
+        mode in mode_bits(),
+        seed in any::<u64>(),
+    ) {
+        use crate::common::timestamp::TimestampUnit;
+        let mut rng = Rng(seed);
+        let mask = (1u32 << steps) - 1;
+        let events: Vec<Event> = raw
+            .into_iter()
+            .map(|(us, ns, c)| Event::new(us * 1_000 + ns, c & mask))
+            .collect();
+        let make = || {
+            let mut s = WindowFunnelState::new();
+            s.timestamp_unit = TimestampUnit::Nanos;
+            s.window_size_us = window_us;
+            s.window_set = true;
+            s.mode = FunnelMode::from_bits(mode);
+            s.mode_set = true;
+            s
+        };
+        let mut whole = make();
+        for &e in &events {
+            whole.update(e, steps);
+        }
+        let got_steps = whole.clone().finalize();
+        let got_path = whole.finalize_events();
+        let (want, _) = funnel_reference(&events, steps, window_us * 1_000, Flags::from_bits(mode));
+        prop_assert_eq!(got_steps, i64::try_from(want).unwrap());
+        prop_assert_eq!(got_path.len(), want);
+
+        let mut shuffled = events;
+        rng.shuffle(&mut shuffled);
+        let k = 1 + rng.below(3);
+        let mut parts: Vec<WindowFunnelState> = (0..k).map(|_| make()).collect();
+        for &e in &shuffled {
+            let p = rng.below(k);
+            parts[p].update(e, steps);
+        }
+        let mut tree = random_tree(&mut rng, parts, WindowFunnelState::combine_in_place);
+        let mut fresh = WindowFunnelState::new();
+        fresh.combine_in_place(&tree);
+        tree = fresh;
+        prop_assert_eq!(tree.timestamp_unit, TimestampUnit::Nanos);
+        prop_assert_eq!(tree.clone().finalize(), got_steps);
+        prop_assert_eq!(tree.finalize_events(), got_path);
+    }
+}

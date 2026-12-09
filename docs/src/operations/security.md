@@ -40,9 +40,10 @@ The extension has exactly **three** runtime dependencies:
 
 All dependency versions are locked by `Cargo.lock` and CI builds with `--locked`.
 `quack-rs` provides `entry_point_v2!`, `Connection`/`Registrar` trait,
-`AggregateFunctionSetBuilder`, `FfiState<T>`, `VectorReader`/`VectorWriter`,
-`ListBuilder`, and the `aggregate_{update,combine,finalize}_callback!` macros
-(panic guard that reports a panic as a SQL error).
+`AggregateFunctionSetBuilder`, `FfiState<T>`, `DataChunk`,
+`VectorReader`/`VectorWriter`, `ListBuilder`, `LogicalType::try_new`, and the
+`aggregate_{update,combine,finalize}_callback!` macros (panic guard that
+reports a panic as a SQL error).
 `libduckdb-sys` with the `loadable-extension` feature provides runtime
 function pointer stubs via global atomic statics.
 
@@ -53,7 +54,7 @@ release extension binary:
 
 | Crate | Purpose |
 |-------|---------|
-| `quack-rs-tools` (`0.21.0`, `bundled-test-prebuilt` via feature `e2e`) | `AggregateTestHarness`, `validate`, `append_metadata`, and `InMemoryDb` for the in-process extension-load integration test; `e2e` brings in the `duckdb` crate, which links a prebuilt libduckdb (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`). Off by default: `cargo test --lib` builds without it |
+| `quack-rs-tools` (`0.21.0`, `bundled-test-prebuilt` via feature `e2e`) | `AggregateTestHarness`, `MockRegistrar`, `validate`, `append_metadata`, and `InMemoryDb` for the in-process extension-load integration test; `e2e` brings in the `duckdb` crate, which links a prebuilt libduckdb (`DUCKDB_DOWNLOAD_LIB=1` or `DUCKDB_LIB_DIR`). Off by default: `cargo test --lib` builds without it |
 | `criterion` | Benchmarking framework |
 | `proptest` | Property-based testing |
 
