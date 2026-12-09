@@ -46,7 +46,9 @@
 use crate::common::event::{Event, MAX_EVENT_CONDITIONS};
 use crate::common::timestamp::{MICROS_PER_SECOND, NANOS_PER_SECOND, TimestampUnit};
 use crate::pattern::parser::{CompiledPattern, PatternError, PatternStep, TimeOp};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
 
 /// Ticks per second for microsecond timestamps (const generic parameter).
 const MICROS_PER_SEC: u64 = MICROS_PER_SECOND.cast_unsigned();
@@ -86,6 +88,349 @@ pub fn execute_pattern(
     count_all: bool,
 ) -> Result<MatchResult, PatternError> {
     execute_pattern_with_unit(pattern, events, count_all, TimestampUnit::Micros)
+}
+
+/// Pre-classified and pre-normalized pattern plan built once per distinct SQL
+/// pattern string (instead of re-classifying and re-normalizing on every group).
+#[derive(Debug, Clone)]
+enum PreparedPlan {
+    Empty,
+    /// Only `.*` steps: matches any sequence (including empty) on `sequence_match`.
+    AnyOnly,
+    /// Adjacent `(?N)` conditions (`<= MAX_SHIFT_AND_STEPS`), pre-extracted.
+    Adjacent(smallvec::SmallVec<[usize; 16]>),
+    /// Wildcard-separated `(?N)` conditions (`(?1).*(?2)...`), pre-extracted.
+    Wildcard(smallvec::SmallVec<[usize; 16]>),
+    /// Pre-normalized general matcher plan (consumers + normalized gaps).
+    Complex(Plan),
+}
+
+/// Maximum number of short SQL patterns interned into the lock-free-on-read
+/// process-wide table (`slot` IDs `1..=256`).
+pub(crate) const MAX_INTERNED_PATTERNS: usize = 256;
+
+/// Maximum byte length of a pattern eligible for process-wide interning.
+pub(crate) const MAX_INTERNED_PATTERN_BYTES: usize = 128;
+
+/// One immutable entry in the process-wide interned pattern table.
+#[derive(Debug)]
+pub(crate) struct InternedPattern {
+    pub(crate) text: Box<str>,
+    pub(crate) prepared: PreparedPattern,
+}
+
+static INTERNED_SLOTS: [OnceLock<InternedPattern>; MAX_INTERNED_PATTERNS] =
+    [const { OnceLock::new() }; MAX_INTERNED_PATTERNS];
+static INTERN_WRITE_LOCK: Mutex<usize> = Mutex::new(0);
+
+/// Returns the interned entry for `slot` (`1..=256`) using a single acquire
+/// load (zero locks, zero atomic RMWs).
+#[inline]
+pub(crate) fn get_interned_pattern(slot: u16) -> Option<&'static InternedPattern> {
+    let idx = usize::from(slot).checked_sub(1)?;
+    INTERNED_SLOTS.get(idx)?.get()
+}
+
+/// Interns a short pattern (`<= 128 B`) into the process-wide table, returning
+/// its 1-based `slot` ID (`1..=256`) and static entry if the table has room (or
+/// if the pattern was already interned). Returns `None` for patterns longer
+/// than 128 bytes or once all 256 slots are full, in which case callers fall
+/// back cleanly to `Arc<PreparedPattern>`.
+pub(crate) fn intern_pattern(
+    text: &str,
+    compiled: &CompiledPattern,
+) -> Option<(u16, &'static InternedPattern)> {
+    if text.len() > MAX_INTERNED_PATTERN_BYTES {
+        return None;
+    }
+    let mut next = INTERN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (idx, cell) in INTERNED_SLOTS.iter().take(*next).enumerate() {
+        if let Some(entry) = cell.get()
+            && &*entry.text == text
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "idx < MAX_INTERNED_PATTERNS (256), so idx + 1 fits in u16"
+            )]
+            let slot = (idx + 1) as u16;
+            return Some((slot, entry));
+        }
+    }
+    let idx = *next;
+    if idx >= MAX_INTERNED_PATTERNS {
+        return None;
+    }
+    let entry = InternedPattern {
+        text: text.into(),
+        prepared: PreparedPattern::new(compiled),
+    };
+    let stored = INTERNED_SLOTS[idx].get_or_init(|| entry);
+    *next = idx + 1;
+    drop(next);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "idx < MAX_INTERNED_PATTERNS (256), so idx + 1 fits in u16"
+    )]
+    let slot = (idx + 1) as u16;
+    Some((slot, stored))
+}
+
+/// Immutable, pre-normalized execution form of a [`CompiledPattern`].
+///
+/// Built once per distinct pattern string and shared across groups via an
+/// interned slot ID (or `Arc` fallback), eliminating per-group pattern
+/// classification, condition extraction, and `Plan::new` / `GapNormalizer`
+/// heap allocations. Also precomputes `required_mask`, `first_cond_bit`, and
+/// `min_events` for O(1) impossible-group rejection before sorting.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedPattern {
+    plan: PreparedPlan,
+    /// Bitmask of all `(?N)` condition bits (`0..32`) required for a full match.
+    required_mask: u32,
+    /// Bit `1 << idx` of the first consuming step if it is `(?N)` (`idx < 32`),
+    /// or `0` if the pattern starts with `.`, has no conditions, or is OOB.
+    first_cond_bit: u32,
+    /// Minimum number of events needed for a full match (count of `(?N)` + `.`).
+    min_events: usize,
+    /// True if any step references a condition index `>= 32` (never satisfiable).
+    has_oob_condition: bool,
+}
+
+impl PreparedPattern {
+    /// Compiles a [`CompiledPattern`] into its ready-to-execute plan.
+    pub(crate) fn new(pattern: &CompiledPattern) -> Self {
+        let mut required_mask = 0u32;
+        let mut first_cond_bit = 0u32;
+        let mut seen_first_consumer = false;
+        let mut min_events = 0usize;
+        let mut has_oob_condition = false;
+        for step in &pattern.steps {
+            match *step {
+                PatternStep::Condition(idx) => {
+                    min_events += 1;
+                    if idx < MAX_EVENT_CONDITIONS {
+                        let bit = 1u32 << idx;
+                        required_mask |= bit;
+                        if !seen_first_consumer {
+                            first_cond_bit = bit;
+                        }
+                    } else {
+                        has_oob_condition = true;
+                    }
+                    seen_first_consumer = true;
+                }
+                PatternStep::OneEvent => {
+                    min_events += 1;
+                    seen_first_consumer = true;
+                }
+                PatternStep::AnyEvents | PatternStep::TimeConstraint(_, _) => {}
+            }
+        }
+        if pattern.steps.is_empty() {
+            return Self {
+                plan: PreparedPlan::Empty,
+                required_mask,
+                first_cond_bit,
+                min_events,
+                has_oob_condition,
+            };
+        }
+        if pattern
+            .steps
+            .iter()
+            .all(|step| matches!(step, PatternStep::AnyEvents))
+        {
+            return Self {
+                plan: PreparedPlan::AnyOnly,
+                required_mask,
+                first_cond_bit,
+                min_events,
+                has_oob_condition,
+            };
+        }
+        let plan = match classify_pattern(pattern) {
+            PatternShape::AdjacentConditions if pattern.steps.len() <= MAX_SHIFT_AND_STEPS => {
+                PreparedPlan::Adjacent(extract_conditions(pattern))
+            }
+            PatternShape::WildcardSeparated => PreparedPlan::Wildcard(extract_conditions(pattern)),
+            PatternShape::AdjacentConditions | PatternShape::Complex => {
+                PreparedPlan::Complex(Plan::new(pattern))
+            }
+        };
+        Self {
+            plan,
+            required_mask,
+            first_cond_bit,
+            min_events,
+            has_oob_condition,
+        }
+    }
+
+    /// Returns `Some(MatchResult)` in O(1) without sorting when the pattern
+    /// result is already determined by `seen_conditions` and `event_len` alone.
+    #[inline]
+    pub(crate) const fn fast_short_circuit(
+        &self,
+        seen_conditions: u32,
+        event_len: usize,
+        count_all: bool,
+    ) -> Option<MatchResult> {
+        match self.plan {
+            PreparedPlan::Empty => Some(MatchResult {
+                matched: false,
+                count: 0,
+            }),
+            PreparedPlan::AnyOnly => Some(MatchResult {
+                matched: true,
+                count: if event_len == 0 {
+                    0
+                } else if count_all {
+                    event_len
+                } else {
+                    1
+                },
+            }),
+            PreparedPlan::Adjacent(_) | PreparedPlan::Wildcard(_) | PreparedPlan::Complex(_) => {
+                if event_len == 0
+                    || self.has_oob_condition
+                    || event_len < self.min_events
+                    || (seen_conditions & self.required_mask) != self.required_mask
+                {
+                    Some(MatchResult {
+                        matched: false,
+                        count: 0,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `sequence_match_events` is guaranteed to return an
+    /// empty list without sorting `events`.
+    #[inline]
+    pub(crate) const fn events_guaranteed_empty(
+        &self,
+        seen_conditions: u32,
+        event_len: usize,
+    ) -> bool {
+        if event_len == 0 {
+            return true;
+        }
+        match self.plan {
+            PreparedPlan::Empty | PreparedPlan::AnyOnly => true,
+            PreparedPlan::Adjacent(_) | PreparedPlan::Wildcard(_) | PreparedPlan::Complex(_) => {
+                self.first_cond_bit != 0 && (seen_conditions & self.first_cond_bit) == 0
+            }
+        }
+    }
+}
+
+fn extract_conditions(pattern: &CompiledPattern) -> smallvec::SmallVec<[usize; 16]> {
+    pattern
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            PatternStep::Condition(idx) => Some(*idx),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Executes a pre-normalized [`PreparedPattern`] against a sorted event stream
+/// in `unit` ticks.
+pub(crate) fn execute_prepared_with_unit(
+    prepared: &PreparedPattern,
+    events: &[Event],
+    count_all: bool,
+    unit: TimestampUnit,
+) -> Result<MatchResult, PatternError> {
+    match &prepared.plan {
+        PreparedPlan::Empty => Ok(MatchResult {
+            matched: false,
+            count: 0,
+        }),
+        PreparedPlan::AnyOnly => Ok(MatchResult {
+            matched: true,
+            count: if events.is_empty() {
+                0
+            } else if count_all {
+                events.len()
+            } else {
+                1
+            },
+        }),
+        PreparedPlan::Adjacent(conds) => {
+            if events.is_empty() {
+                return Ok(MatchResult {
+                    matched: false,
+                    count: 0,
+                });
+            }
+            Ok(fast_adjacent(events, conds, count_all))
+        }
+        PreparedPlan::Wildcard(conds) => {
+            if events.is_empty() {
+                return Ok(MatchResult {
+                    matched: false,
+                    count: 0,
+                });
+            }
+            Ok(fast_wildcard(events, conds, count_all))
+        }
+        PreparedPlan::Complex(plan) => {
+            if events.is_empty() {
+                return Ok(MatchResult {
+                    matched: false,
+                    count: 0,
+                });
+            }
+            match unit {
+                TimestampUnit::Micros => {
+                    Matcher::<MICROS_PER_SEC>::new(plan, events).execute(count_all)
+                }
+                TimestampUnit::Nanos => {
+                    Matcher::<NANOS_PER_SEC>::new(plan, events).execute(count_all)
+                }
+            }
+        }
+    }
+}
+
+/// Executes a pre-normalized [`PreparedPattern`] for `sequence_match_events`,
+/// writing the matched condition timestamps into `out` (reusing its capacity).
+pub(crate) fn execute_prepared_events_into(
+    prepared: &PreparedPattern,
+    events: &[Event],
+    unit: TimestampUnit,
+    out: &mut Vec<i64>,
+) -> Result<(), PatternError> {
+    out.clear();
+    if events.is_empty() {
+        return Ok(());
+    }
+    match &prepared.plan {
+        PreparedPlan::Empty | PreparedPlan::AnyOnly => Ok(()),
+        PreparedPlan::Adjacent(conds) => {
+            fast_adjacent_events_into(events, conds, out);
+            Ok(())
+        }
+        PreparedPlan::Wildcard(conds) => {
+            fast_wildcard_events_into(events, conds, out);
+            Ok(())
+        }
+        PreparedPlan::Complex(plan) => match unit {
+            TimestampUnit::Micros => {
+                Matcher::<MICROS_PER_SEC>::new(plan, events).execute_events_into(out)
+            }
+            TimestampUnit::Nanos => {
+                Matcher::<NANOS_PER_SEC>::new(plan, events).execute_events_into(out)
+            }
+        },
+    }
 }
 
 /// Executes a compiled pattern against a sorted event stream in `unit` ticks.
@@ -148,14 +493,17 @@ pub fn execute_pattern_with_unit(
         PatternShape::WildcardSeparated => Ok(with_conditions(pattern, |conds| {
             fast_wildcard(events, conds, count_all)
         })),
-        PatternShape::AdjacentConditions | PatternShape::Complex => match unit {
-            TimestampUnit::Micros => {
-                Matcher::<MICROS_PER_SEC>::new(pattern, events).execute(count_all)
+        PatternShape::AdjacentConditions | PatternShape::Complex => {
+            let plan = Plan::new(pattern);
+            match unit {
+                TimestampUnit::Micros => {
+                    Matcher::<MICROS_PER_SEC>::new(&plan, events).execute(count_all)
+                }
+                TimestampUnit::Nanos => {
+                    Matcher::<NANOS_PER_SEC>::new(&plan, events).execute(count_all)
+                }
             }
-            TimestampUnit::Nanos => {
-                Matcher::<NANOS_PER_SEC>::new(pattern, events).execute(count_all)
-            }
-        },
+        }
     }
 }
 
@@ -210,10 +558,17 @@ pub fn execute_pattern_events_with_unit(
         }
         PatternShape::AdjacentConditions | PatternShape::Complex => {}
     }
+    let plan = Plan::new(pattern);
+    let mut out = Vec::new();
     match unit {
-        TimestampUnit::Micros => Matcher::<MICROS_PER_SEC>::new(pattern, events).execute_events(),
-        TimestampUnit::Nanos => Matcher::<NANOS_PER_SEC>::new(pattern, events).execute_events(),
+        TimestampUnit::Micros => {
+            Matcher::<MICROS_PER_SEC>::new(&plan, events).execute_events_into(&mut out)?;
+        }
+        TimestampUnit::Nanos => {
+            Matcher::<NANOS_PER_SEC>::new(&plan, events).execute_events_into(&mut out)?;
+        }
     }
+    Ok(out)
 }
 
 /// Pattern shape classification for fast-path dispatch.
@@ -425,20 +780,24 @@ fn fast_adjacent_multi_word(
 /// updating `(best_len, best_end)` strictly on `cur_len > best_len` yields the
 /// first full match when one exists, or the lexicographically earliest chain
 /// reaching the furthest step otherwise.
-fn fast_adjacent_events(events: &[Event], conditions: &[usize]) -> Vec<i64> {
+fn fast_adjacent_events_into(events: &[Event], conditions: &[usize], out: &mut Vec<i64>) {
+    out.clear();
     let (best_len, best_end) = if conditions.len() <= 64 {
         fast_adjacent_events_single_word(events, conditions)
     } else {
         fast_adjacent_events_multi_word(events, conditions)
     };
     if best_len == 0 {
-        return Vec::new();
+        return;
     }
     let start = best_end + 1 - best_len;
-    events[start..=best_end]
-        .iter()
-        .map(|e| e.timestamp_us)
-        .collect()
+    out.extend(events[start..=best_end].iter().map(|e| e.timestamp_us));
+}
+
+fn fast_adjacent_events(events: &[Event], conditions: &[usize]) -> Vec<i64> {
+    let mut out = Vec::new();
+    fast_adjacent_events_into(events, conditions, &mut out);
+    out
 }
 
 fn fast_adjacent_events_single_word(events: &[Event], conditions: &[usize]) -> (usize, usize) {
@@ -575,16 +934,21 @@ fn fast_wildcard(events: &[Event], conditions: &[usize], count_all: bool) -> Mat
 /// search finds first: any chain can be moved to these positions. When the
 /// scan runs out of events, the same greedy prefix is the first-explored
 /// longest partial chain. O(n) time, stops at the first full match.
-fn fast_wildcard_events(events: &[Event], conditions: &[usize]) -> Vec<i64> {
-    let mut timestamps = Vec::with_capacity(conditions.len());
+fn fast_wildcard_events_into(events: &[Event], conditions: &[usize], out: &mut Vec<i64>) {
+    out.clear();
     for event in events {
-        if event.condition(conditions[timestamps.len()]) {
-            timestamps.push(event.timestamp_us);
-            if timestamps.len() == conditions.len() {
+        if event.condition(conditions[out.len()]) {
+            out.push(event.timestamp_us);
+            if out.len() == conditions.len() {
                 break;
             }
         }
     }
+}
+
+fn fast_wildcard_events(events: &[Event], conditions: &[usize]) -> Vec<i64> {
+    let mut timestamps = Vec::with_capacity(conditions.len());
+    fast_wildcard_events_into(events, conditions, &mut timestamps);
     timestamps
 }
 
@@ -928,9 +1292,8 @@ fn normalize_tail(raw: &[GapStep]) -> Gap {
 }
 
 /// A pattern split into event-consuming steps and the gaps after them.
+#[derive(Debug, Clone)]
 struct Plan {
-    /// Original step count before gap normalization (for error messages).
-    original_steps: usize,
     /// One entry per `(?N)` (`Some(N - 1)`) or `.` (`None`), in order.
     consumers: Vec<Option<usize>>,
     /// `gaps[k]` holds the normalized non-consuming steps after consumer `k`;
@@ -971,11 +1334,7 @@ impl Plan {
             consumers.push(consumer);
         }
         gaps.push(normalize_tail(&current));
-        Self {
-            original_steps: pattern.steps.len(),
-            consumers,
-            gaps,
-        }
+        Self { consumers, gaps }
     }
 }
 
@@ -1085,10 +1444,16 @@ impl StepCursor {
     }
 }
 
-/// Compact `next_true` table: uses `u32` (4 bytes/event) whenever
-/// `len <= u32::MAX as usize`, falling back to `usize` only above 4B events.
+/// Compact `next_true` table: stores up to 64 entries inline on the stack
+/// (zero heap allocations for typical groups of <= 63 filtered events), spills
+/// to `u32` (4 bytes/event) whenever `len <= u32::MAX as usize`, and falls
+/// back to `usize` only above 4B events.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "stack-local buffer intentionally stores <= 64 u32 indices inline to avoid per-group heap allocation"
+)]
 enum NextTrue {
-    U32(Vec<u32>),
+    U32(smallvec::SmallVec<[u32; 64]>),
     Usize(Vec<usize>),
 }
 
@@ -1098,9 +1463,19 @@ impl NextTrue {
     ) -> Result<Self, PatternError> {
         let len = matcher.len();
         if let Ok(len_u32) = u32::try_from(len) {
-            Ok(Self::U32(matcher.try_vec(len + 1, len_u32)?))
+            let mut buf = smallvec::SmallVec::<[u32; 64]>::new();
+            let total = len + 1;
+            if total > buf.inline_size() {
+                buf.try_reserve_exact(total)
+                    .map_err(|_| Matcher::<TICKS_PER_SEC>::out_of_memory())?;
+            }
+            buf.resize(total, len_u32);
+            Ok(Self::U32(buf))
         } else {
-            Ok(Self::Usize(matcher.try_vec(len + 1, len)?))
+            Ok(Self::Usize(Matcher::<TICKS_PER_SEC>::try_vec(
+                len + 1,
+                len,
+            )?))
         }
     }
 
@@ -1151,15 +1526,12 @@ type Ranges = [(usize, usize); 2];
 /// multiply-shift with zero regression on the microsecond hot path.
 struct Matcher<'a, const TICKS_PER_SEC: u64> {
     events: &'a [Event],
-    plan: Plan,
+    plan: &'a Plan,
 }
 
 impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
-    fn new(pattern: &CompiledPattern, events: &'a [Event]) -> Self {
-        Self {
-            events,
-            plan: Plan::new(pattern),
-        }
+    const fn new(plan: &'a Plan, events: &'a [Event]) -> Self {
+        Self { events, plan }
     }
 
     const fn len(&self) -> usize {
@@ -1481,30 +1853,34 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         earliest.or_else(|| at_end.then_some(len))
     }
 
-    /// The error for a working-memory allocation that failed.
-    fn out_of_memory(&self) -> PatternError {
+    /// Non-allocating error for a working-memory allocation that failed.
+    const fn out_of_memory() -> PatternError {
         PatternError {
-            message: format!(
-                "out of memory matching a pattern of {} steps against {} events in one group",
-                self.plan.original_steps,
-                self.len()
-            ),
+            message: Cow::Borrowed("out of memory while matching sequence pattern for one group"),
             position: PatternError::NO_POSITION,
         }
     }
 
     /// Allocates `len` copies of `value`, reporting failure instead of
     /// aborting the process.
-    fn try_vec<T: Clone>(&self, len: usize, value: T) -> Result<Vec<T>, PatternError> {
+    fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, PatternError> {
         let mut v = Vec::new();
-        v.try_reserve_exact(len).map_err(|_| self.out_of_memory())?;
+        v.try_reserve_exact(len)
+            .map_err(|_| Self::out_of_memory())?;
         v.resize(len, value);
         Ok(v)
     }
 
-    /// An all-clear bit set over the event positions.
+    /// An all-clear bit set over the event positions (inline up to 128 events).
     fn try_bits(&self) -> Result<Bits, PatternError> {
-        Ok(Bits(self.try_vec(self.len().div_ceil(64), 0u64)?))
+        let words = self.len().div_ceil(64);
+        let mut buf = smallvec::SmallVec::<[u64; 2]>::new();
+        if words > buf.inline_size() {
+            buf.try_reserve_exact(words)
+                .map_err(|_| Self::out_of_memory())?;
+        }
+        buf.resize(words, 0u64);
+        Ok(Bits(buf))
     }
 
     /// Fills `top` with all positions feasible at consumer `last` (including
@@ -1524,7 +1900,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         let Some(tail_steps) = tail.as_slice() else {
             return;
         };
-        let mut cursors: Vec<StepCursor> = tail_steps
+        let mut cursors: smallvec::SmallVec<[StepCursor; 4]> = tail_steps
             .iter()
             .copied()
             .map(|step| StepCursor::for_init_step(step, TICKS_PER_SEC))
@@ -1552,7 +1928,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
             }
             return;
         }
-        let mut cursors: Vec<StepCursor> = steps
+        let mut cursors: smallvec::SmallVec<[StepCursor; 4]> = steps
             .iter()
             .copied()
             .map(|step| StepCursor::for_init_step(step, TICKS_PER_SEC))
@@ -1602,12 +1978,18 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
     /// `feasible[k]` holds `b` when consumer `k` can consume event `b` and
     /// consumers `k + 1 ..= last` can still follow (plus the tail, if
     /// `with_tail`). Returns `Ok(None)` immediately when any level is empty.
-    fn feasibility(&self, last: usize, with_tail: bool) -> Result<Option<Vec<Bits>>, PatternError> {
+    fn feasibility(
+        &self,
+        last: usize,
+        with_tail: bool,
+    ) -> Result<Option<smallvec::SmallVec<[Bits; 8]>>, PatternError> {
         let len = self.len();
-        let mut levels = Vec::new();
-        levels
-            .try_reserve_exact(last + 1)
-            .map_err(|_| self.out_of_memory())?;
+        let mut levels = smallvec::SmallVec::<[Bits; 8]>::new();
+        if last + 1 > levels.inline_size() {
+            levels
+                .try_reserve_exact(last + 1)
+                .map_err(|_| Self::out_of_memory())?;
+        }
         let mut top = self.try_bits()?;
         self.fill_top_level(last, with_tail, &mut top);
         if top.is_empty() {
@@ -1710,7 +2092,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         &self,
         k: usize,
         reach: &mut Bits,
-        delta: &mut Option<Vec<i64>>,
+        delta: &mut Option<DeltaBuf>,
     ) -> Result<(), PatternError> {
         let Some(steps) = self.plan.gaps[k].as_slice() else {
             reach.clear();
@@ -1766,17 +2148,18 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         steps: &[GapStep],
         k: usize,
         reach: &mut Bits,
-        delta: &mut Option<Vec<i64>>,
+        delta: &mut Option<DeltaBuf>,
     ) -> Result<(), PatternError> {
         let len = self.len();
         let delta_buf = match delta {
             Some(buf) => {
-                buf.fill(0);
+                buf.clear();
                 buf
             }
-            None => delta.insert(self.try_vec(len + 1, 0i64)?),
+            None => delta.insert(DeltaBuf::try_new(self)?),
         };
-        let mut cursors: Vec<StepCursor> = Vec::with_capacity(steps.len());
+        let mut cursors: smallvec::SmallVec<[StepCursor; 4]> =
+            smallvec::SmallVec::with_capacity(steps.len());
         if let Some((&last, init)) = steps.split_last() {
             for &step in init {
                 cursors.push(StepCursor::for_init_step(step, TICKS_PER_SEC));
@@ -1786,19 +2169,12 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         for b in (0..len).filter(|&b| reach.get(b)) {
             for (lo, hi) in self.candidates_cursor(steps, &mut cursors, b) {
                 if lo < hi {
-                    delta_buf[lo] += 1;
-                    delta_buf[hi] -= 1;
+                    delta_buf.add_range(lo, hi);
                 }
             }
         }
-        let mut covering = 0;
         reach.clear();
-        for (b, d) in delta_buf.iter().take(len).enumerate() {
-            covering += d;
-            if covering > 0 && self.consumes(k + 1, b) {
-                reach.set(b);
-            }
-        }
+        delta_buf.apply_to_reach(len, reach, |b| self.consumes(k + 1, b));
         Ok(())
     }
 
@@ -1813,7 +2189,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
             return false;
         };
         let len = self.len();
-        let mut cursors: Vec<StepCursor> = tail_steps
+        let mut cursors: smallvec::SmallVec<[StepCursor; 4]> = tail_steps
             .iter()
             .copied()
             .map(|step| StepCursor::for_init_step(step, TICKS_PER_SEC))
@@ -1828,33 +2204,34 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         false
     }
 
-    /// The timestamps of the `(?N)` steps on the greedy walk from `b0`.
-    fn walk_timestamps(&self, levels: &[Bits], b0: usize) -> Vec<i64> {
-        let mut timestamps = Vec::new();
+    /// Writes the timestamps of the `(?N)` steps on the greedy walk from `b0`
+    /// into `out`.
+    fn walk_timestamps_into(&self, levels: &[Bits], b0: usize, out: &mut Vec<i64>) {
+        out.clear();
         self.walk(levels, b0, |k, b| {
             if self.plan.consumers[k].is_some() {
-                timestamps.push(self.events[b].timestamp_us);
+                out.push(self.events[b].timestamp_us);
             }
         });
-        timestamps
     }
 
     /// Forward-first event extraction: runs the lightweight O(n/8) reachability
     /// pass first to determine whether a full match exists or which furthest
     /// `(?N)` consumer is reachable, avoiding full multi-level feasibility
     /// allocation when no chain (or only step 0) is reached.
-    fn execute_events(&self) -> Result<Vec<i64>, PatternError> {
+    fn execute_events_into(&self, out: &mut Vec<i64>) -> Result<(), PatternError> {
+        out.clear();
         let len = self.len();
         let num_consumers = self.plan.consumers.len();
         if num_consumers == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let mut reach = self.try_bits()?;
         for b in (0..len).filter(|&b| self.consumes(0, b)) {
             reach.set(b);
         }
-        let mut delta: Option<Vec<i64>> = None;
+        let mut delta: Option<DeltaBuf> = None;
         let mut furthest = None;
         let mut reached_last = false;
         for k in 0..num_consumers {
@@ -1872,7 +2249,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         }
 
         let Some(furthest) = furthest else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let has_full_match = reached_last && self.reach_has_valid_tail(&reach);
         drop((reach, delta));
@@ -1883,14 +2260,16 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
                 .expect("reachable position with valid tail admits a full match");
             let b0 = levels[0].next_set(0, len);
             debug_assert!(b0 < len, "full match exists");
-            return Ok(self.walk_timestamps(&levels, b0));
+            self.walk_timestamps_into(&levels, b0, out);
+            return Ok(());
         }
 
         if furthest == 0 {
             let b0 = (0..len)
                 .find(|&b| self.consumes(0, b))
                 .expect("consumer 0 was reached");
-            return Ok(vec![self.events[b0].timestamp_us]);
+            out.push(self.events[b0].timestamp_us);
+            return Ok(());
         }
 
         let levels = self
@@ -1898,12 +2277,80 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
             .expect("the furthest consumer is reachable");
         let b0 = levels[0].next_set(0, len);
         debug_assert!(b0 < len, "the furthest consumer is reachable");
-        Ok(self.walk_timestamps(&levels, b0))
+        self.walk_timestamps_into(&levels, b0, out);
+        Ok(())
     }
 }
 
-/// A fixed-size set of event positions, one bit each.
-struct Bits(Vec<u64>);
+/// Difference-array scratch buffer for [`Matcher::reach_next_by_ranges`].
+///
+/// Selects `Vec<i32>` whenever `len < i32::MAX as usize`, halving peak scratch
+/// memory (`80 MB -> 40 MB` at 10M events), with a `Vec<i64>` fallback for
+/// streams exceeding `i32::MAX` events.
+enum DeltaBuf {
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+}
+
+impl DeltaBuf {
+    fn try_new<const TICKS_PER_SEC: u64>(
+        matcher: &Matcher<'_, TICKS_PER_SEC>,
+    ) -> Result<Self, PatternError> {
+        let len = matcher.len();
+        if i32::try_from(len).is_ok_and(|n| n < i32::MAX) {
+            Ok(Self::I32(Matcher::<TICKS_PER_SEC>::try_vec(len + 1, 0i32)?))
+        } else {
+            Ok(Self::I64(Matcher::<TICKS_PER_SEC>::try_vec(len + 1, 0i64)?))
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::I32(buf) => buf.fill(0),
+            Self::I64(buf) => buf.fill(0),
+        }
+    }
+
+    #[inline]
+    fn add_range(&mut self, lo: usize, hi: usize) {
+        match self {
+            Self::I32(buf) => {
+                buf[lo] += 1;
+                buf[hi] -= 1;
+            }
+            Self::I64(buf) => {
+                buf[lo] += 1;
+                buf[hi] -= 1;
+            }
+        }
+    }
+
+    fn apply_to_reach(&self, len: usize, reach: &mut Bits, consumes: impl Fn(usize) -> bool) {
+        match self {
+            Self::I32(buf) => {
+                let mut covering = 0i32;
+                for (b, &d) in buf.iter().take(len).enumerate() {
+                    covering += d;
+                    if covering > 0 && consumes(b) {
+                        reach.set(b);
+                    }
+                }
+            }
+            Self::I64(buf) => {
+                let mut covering = 0i64;
+                for (b, &d) in buf.iter().take(len).enumerate() {
+                    covering += d;
+                    if covering > 0 && consumes(b) {
+                        reach.set(b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A fixed-size set of event positions, one bit each (inline up to 128 events).
+struct Bits(smallvec::SmallVec<[u64; 2]>);
 
 impl Bits {
     fn get(&self, i: usize) -> bool {
@@ -3155,18 +3602,46 @@ mod memory_tests {
     /// abort of the host process.
     #[test]
     fn failed_allocation_is_an_error() {
-        let pattern = parse_pattern("(?1).(?2)").unwrap();
-        let events = vec![Event::new(0, 0b01), Event::new(1, 0b10)];
-        let matcher = Matcher::<MICROS_PER_SEC>::new(&pattern, &events);
-        let err = matcher.try_vec(usize::MAX / 2, 0u64).unwrap_err();
+        let _pattern = parse_pattern("(?1).(?2)").unwrap();
+        let _events = [Event::new(0, 0b01), Event::new(1, 0b10)];
+        let err = Matcher::<MICROS_PER_SEC>::try_vec(usize::MAX / 2, 0u64).unwrap_err();
         assert!(err.message.contains("out of memory"), "{err}");
-        assert!(err.message.contains("3 steps against 2 events"), "{err}");
+        assert_eq!(err.position, PatternError::NO_POSITION);
+        assert!(
+            matches!(err.message, Cow::Borrowed(_)),
+            "OOM error must not allocate on the heap"
+        );
+    }
+
+    #[test]
+    fn delta_buf_uses_i32_and_marks_overlapping_ranges() {
+        let pattern = parse_pattern("(?1)(?t==1)(?2)").unwrap();
+        let plan = Plan::new(&pattern);
+        let events = vec![
+            Event::new(0, 0b01),
+            Event::new(1_000_000, 0b10),
+            Event::new(2_000_000, 0b10),
+        ];
+        let matcher = Matcher::<MICROS_PER_SEC>::new(&plan, &events);
+        let mut delta = DeltaBuf::try_new(&matcher).unwrap();
+        assert!(matches!(delta, DeltaBuf::I32(_)));
+        delta.add_range(1, 2);
+        delta.add_range(1, 3);
+        let mut reach = matcher.try_bits().unwrap();
+        delta.apply_to_reach(events.len(), &mut reach, |b| b > 0);
+        assert!(!reach.get(0));
+        assert!(reach.get(1));
+        assert!(reach.get(2));
+        delta.clear();
+        reach.clear();
+        delta.apply_to_reach(events.len(), &mut reach, |_| true);
+        assert!(reach.is_empty());
     }
 
     /// `Bits::next_set` across word boundaries and at the end.
     #[test]
     fn bits_next_set() {
-        let mut bits = Bits(vec![0; 3]);
+        let mut bits = Bits(smallvec::smallvec![0; 3]);
         for i in [0, 63, 64, 130] {
             bits.set(i);
         }
@@ -3375,5 +3850,51 @@ mod memory_tests {
                 .unwrap()
                 .matched
         );
+    }
+
+    #[test]
+    fn prepared_pattern_matches_direct_and_reuses_event_buffer() {
+        let patterns = [
+            "",
+            ".*",
+            "(?1)(?2)",
+            "(?1).*(?2).*(?3)",
+            "(?1)(?t<=5)(?2)(?t>=1)(?3)",
+            "(?1).(?2)",
+        ];
+        // Exercise empty, inline (<= 63 events), and spilled (> 128 events) sizes.
+        let small: Vec<Event> = (0..12)
+            .map(|i| Event::new(i * 1_000_000, 1u32 << (i % 3)))
+            .collect();
+        let large: Vec<Event> = (0..160)
+            .map(|i| Event::new(i * 1_000_000, 1u32 << (i % 3)))
+            .collect();
+        let empty: Vec<Event> = Vec::new();
+
+        let mut reused = Vec::new();
+        for pat_str in patterns {
+            let compiled = if pat_str.is_empty() {
+                CompiledPattern { steps: Vec::new() }
+            } else {
+                parse_pattern(pat_str).unwrap()
+            };
+            let prepared = PreparedPattern::new(&compiled);
+            for stream in [&empty, &small, &large] {
+                for unit in [TimestampUnit::Micros, TimestampUnit::Nanos] {
+                    for count_all in [false, true] {
+                        let direct =
+                            execute_pattern_with_unit(&compiled, stream, count_all, unit).unwrap();
+                        let prep =
+                            execute_prepared_with_unit(&prepared, stream, count_all, unit).unwrap();
+                        assert_eq!(prep.matched, direct.matched, "pat={pat_str:?}");
+                        assert_eq!(prep.count, direct.count, "pat={pat_str:?}");
+                    }
+                    let direct_ev =
+                        execute_pattern_events_with_unit(&compiled, stream, unit).unwrap();
+                    execute_prepared_events_into(&prepared, stream, unit, &mut reused).unwrap();
+                    assert_eq!(reused, direct_ev, "events pat={pat_str:?}");
+                }
+            }
+        }
     }
 }

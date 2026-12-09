@@ -20,7 +20,7 @@ window_funnel(window INTERVAL, mode VARCHAR, timestamp TIMESTAMP,
 |---|---|---|
 | `window` | `INTERVAL` | Maximum time window from the first step |
 | `mode` | `VARCHAR` | Optional comma-separated mode string |
-| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Funnel step conditions (1 to 32) |
 
 **Returns:** `INTEGER` -- the number of matched funnel steps (0 to N). A return
@@ -140,9 +140,10 @@ silently producing wrong results:
   (comma-separated for combinations)`
 - **Month-based window** — month intervals are ambiguous (28-31 days); use
   day/hour/minute/second units (e.g. `INTERVAL '30 days'`)
-- **Negative window** — the window must be non-negative
+- **Negative window** — the window must be non-negative (reports the offending
+  span, e.g. `got INTERVAL -3600 seconds`)
 - **`allow_reentry` without `strict_order`** — `window_funnel: mode
-  'allow_reentry' requires 'strict_order'`
+  'allow_reentry' requires 'strict_order' (e.g. 'strict_order, allow_reentry')`
 
 A row whose window is `NULL` is skipped, like a row with a `NULL` timestamp.
 A `NULL` mode means no mode.
@@ -154,19 +155,24 @@ every row of a group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
-(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
+probed dynamically at load time) are all accepted via native overloads:
 
 - `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
 - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
   preserving exact sub-microsecond precision (e.g., two events 399 ns apart are
   strictly increasing under `strict_increase`, and `INTERVAL` windows scale from
   microseconds to nanoseconds with saturating `u64` arithmetic).
+- `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively (avoiding
+  DuckDB's implicit-cast preference for `TIMESTAMP_NS`) and convert losslessly
+  to `i64` microseconds internally, preserving DuckDB's `±infinity` sentinels
+  and the full `±290,000`-year range (finite values outside signed 64-bit
+  microseconds raise a SQL error).
 - For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
   independent of the session time zone (casting to naive `TIMESTAMP` instead
   converts to local time, which can reorder events around a daylight-saving
   change).
-- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 

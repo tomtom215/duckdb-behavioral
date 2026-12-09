@@ -8,6 +8,9 @@
 //! as `i64` nanoseconds since the Unix epoch. Intervals are stored as a struct
 //! with months, days, and microseconds components.
 
+/// Microseconds per millisecond.
+pub const MICROS_PER_MILLI: i64 = 1_000;
+
 /// Microseconds per second.
 pub const MICROS_PER_SECOND: i64 = 1_000_000;
 
@@ -19,6 +22,74 @@ pub const NANOS_PER_MICRO: i64 = 1_000;
 
 /// Nanoseconds per second.
 pub const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
+/// `DuckDB` `DATE` sentinel for `+infinity` (`duckdb::date_t::infinity()`).
+pub const DATE_INFINITY_DAYS: i32 = i32::MAX;
+
+/// `DuckDB` `DATE` sentinel for `-infinity` (`duckdb::date_t::ninfinity()`).
+///
+/// Note that this is `-i32::MAX` (`i32::MIN + 1`), not `i32::MIN`: `i32::MIN`
+/// is an ordinary finite date outside `TIMESTAMP`'s microsecond range.
+pub const DATE_NEGATIVE_INFINITY_DAYS: i32 = -i32::MAX;
+
+/// `DuckDB` `TIMESTAMP` / `TIMESTAMP_S` / `TIMESTAMP_MS` / `TIMESTAMP_NS`
+/// sentinel for `+infinity` (`duckdb::timestamp_base_t::infinity()`).
+pub const TIMESTAMP_INFINITY: i64 = i64::MAX;
+
+/// `DuckDB` `TIMESTAMP` / `TIMESTAMP_S` / `TIMESTAMP_MS` / `TIMESTAMP_NS`
+/// sentinel for `-infinity` (`duckdb::timestamp_base_t::ninfinity()`).
+///
+/// Note that this is `-i64::MAX` (`i64::MIN + 1`), not `i64::MIN`.
+pub const TIMESTAMP_NEGATIVE_INFINITY: i64 = -i64::MAX;
+
+/// Converts a `DuckDB` `DATE` (`i32` days since 1970-01-01) to `i64`
+/// microseconds since the Unix epoch, matching `DuckDB`'s `DATE -> TIMESTAMP`
+/// cast (`TryCast::Operation<date_t, timestamp_t>`).
+///
+/// Preserves `DuckDB`'s `±infinity` sentinels (`±i32::MAX -> ±i64::MAX`) and
+/// returns `None` if a finite date exceeds `TIMESTAMP`'s `±290,000`-year
+/// microsecond range (including `i32::MIN`).
+#[must_use]
+#[inline]
+pub fn date_days_to_micros(days: i32) -> Option<i64> {
+    if days == DATE_INFINITY_DAYS {
+        Some(TIMESTAMP_INFINITY)
+    } else if days == DATE_NEGATIVE_INFINITY_DAYS {
+        Some(TIMESTAMP_NEGATIVE_INFINITY)
+    } else {
+        i64::from(days).checked_mul(MICROS_PER_DAY)
+    }
+}
+
+/// Converts a `DuckDB` `TIMESTAMP_S` (`i64` seconds since 1970-01-01) to `i64`
+/// microseconds since the Unix epoch, preserving `±infinity` (`±i64::MAX`) and
+/// returning `None` on finite overflow.
+#[must_use]
+#[inline]
+pub const fn timestamp_s_to_micros(seconds: i64) -> Option<i64> {
+    if seconds == TIMESTAMP_INFINITY {
+        Some(TIMESTAMP_INFINITY)
+    } else if seconds == TIMESTAMP_NEGATIVE_INFINITY {
+        Some(TIMESTAMP_NEGATIVE_INFINITY)
+    } else {
+        seconds.checked_mul(MICROS_PER_SECOND)
+    }
+}
+
+/// Converts a `DuckDB` `TIMESTAMP_MS` (`i64` milliseconds since 1970-01-01) to
+/// `i64` microseconds since the Unix epoch, preserving `±infinity`
+/// (`±i64::MAX`) and returning `None` on finite overflow.
+#[must_use]
+#[inline]
+pub const fn timestamp_ms_to_micros(millis: i64) -> Option<i64> {
+    if millis == TIMESTAMP_INFINITY {
+        Some(TIMESTAMP_INFINITY)
+    } else if millis == TIMESTAMP_NEGATIVE_INFINITY {
+        Some(TIMESTAMP_NEGATIVE_INFINITY)
+    } else {
+        millis.checked_mul(MICROS_PER_MILLI)
+    }
+}
 
 /// Unit of an `i64` timestamp stored in aggregate state.
 ///
@@ -280,5 +351,110 @@ mod tests {
             TimestampUnit::Nanos.combine(TimestampUnit::Nanos),
             TimestampUnit::Nanos
         );
+    }
+
+    #[test]
+    fn test_date_days_to_micros_range_and_infinities() {
+        // Epoch, 1600-01-01, 2300-01-01, 9999-12-31.
+        assert_eq!(date_days_to_micros(0), Some(0));
+        assert_eq!(
+            date_days_to_micros(-135_140),
+            Some(-135_140_i64 * MICROS_PER_DAY)
+        );
+        assert_eq!(
+            date_days_to_micros(120_530),
+            Some(120_530_i64 * MICROS_PER_DAY)
+        );
+        assert_eq!(
+            date_days_to_micros(2_932_896),
+            Some(2_932_896_i64 * MICROS_PER_DAY)
+        );
+        // DuckDB ±infinity sentinels (±i32::MAX -> ±i64::MAX).
+        assert_eq!(
+            date_days_to_micros(DATE_INFINITY_DAYS),
+            Some(TIMESTAMP_INFINITY)
+        );
+        assert_eq!(
+            date_days_to_micros(DATE_NEGATIVE_INFINITY_DAYS),
+            Some(TIMESTAMP_NEGATIVE_INFINITY)
+        );
+        // i32::MIN is NOT -infinity; it is a finite date past TIMESTAMP's range.
+        assert_eq!(date_days_to_micros(i32::MIN), None);
+        // Exact finite bounds (±106_751_991 days fit; ±106_751_992 overflow).
+        let max_days = i32::try_from(i64::MAX / MICROS_PER_DAY).unwrap();
+        assert_eq!(max_days, 106_751_991);
+        assert_eq!(
+            date_days_to_micros(max_days),
+            Some(i64::from(max_days) * MICROS_PER_DAY)
+        );
+        assert_eq!(
+            date_days_to_micros(-max_days),
+            Some(i64::from(-max_days) * MICROS_PER_DAY)
+        );
+        assert_eq!(date_days_to_micros(max_days + 1), None);
+        assert_eq!(date_days_to_micros(-max_days - 1), None);
+    }
+
+    #[test]
+    fn test_timestamp_s_and_ms_to_micros_range_and_infinities() {
+        assert_eq!(DATE_INFINITY_DAYS, i32::MAX);
+        assert_eq!(DATE_NEGATIVE_INFINITY_DAYS, -i32::MAX);
+        assert_eq!(TIMESTAMP_INFINITY, i64::MAX);
+        assert_eq!(TIMESTAMP_NEGATIVE_INFINITY, -i64::MAX);
+        // TIMESTAMP_S: epoch, year 2300, ±infinity, finite bounds, i64::MIN.
+        assert_eq!(timestamp_s_to_micros(0), Some(0));
+        let year_2300_s = 120_530_i64 * 86_400;
+        assert_eq!(
+            timestamp_s_to_micros(year_2300_s),
+            Some(year_2300_s * MICROS_PER_SECOND)
+        );
+        assert_eq!(
+            timestamp_s_to_micros(TIMESTAMP_INFINITY),
+            Some(TIMESTAMP_INFINITY)
+        );
+        assert_eq!(
+            timestamp_s_to_micros(TIMESTAMP_NEGATIVE_INFINITY),
+            Some(TIMESTAMP_NEGATIVE_INFINITY)
+        );
+        assert_eq!(timestamp_s_to_micros(i64::MIN), None);
+        let max_s = i64::MAX / MICROS_PER_SECOND;
+        assert_eq!(
+            timestamp_s_to_micros(max_s),
+            Some(max_s * MICROS_PER_SECOND)
+        );
+        assert_eq!(
+            timestamp_s_to_micros(-max_s),
+            Some(-max_s * MICROS_PER_SECOND)
+        );
+        assert_eq!(timestamp_s_to_micros(max_s + 1), None);
+        assert_eq!(timestamp_s_to_micros(-max_s - 1), None);
+
+        // TIMESTAMP_MS: epoch, year 2300, ±infinity, finite bounds, i64::MIN.
+        assert_eq!(timestamp_ms_to_micros(0), Some(0));
+        let year_2300_millis = year_2300_s * 1_000 + 123;
+        assert_eq!(
+            timestamp_ms_to_micros(year_2300_millis),
+            Some(year_2300_millis * MICROS_PER_MILLI)
+        );
+        assert_eq!(
+            timestamp_ms_to_micros(TIMESTAMP_INFINITY),
+            Some(TIMESTAMP_INFINITY)
+        );
+        assert_eq!(
+            timestamp_ms_to_micros(TIMESTAMP_NEGATIVE_INFINITY),
+            Some(TIMESTAMP_NEGATIVE_INFINITY)
+        );
+        assert_eq!(timestamp_ms_to_micros(i64::MIN), None);
+        let max_millis = i64::MAX / MICROS_PER_MILLI;
+        assert_eq!(
+            timestamp_ms_to_micros(max_millis),
+            Some(max_millis * MICROS_PER_MILLI)
+        );
+        assert_eq!(
+            timestamp_ms_to_micros(-max_millis),
+            Some(-max_millis * MICROS_PER_MILLI)
+        );
+        assert_eq!(timestamp_ms_to_micros(max_millis + 1), None);
+        assert_eq!(timestamp_ms_to_micros(-max_millis - 1), None);
     }
 }

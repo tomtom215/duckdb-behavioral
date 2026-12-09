@@ -84,16 +84,17 @@ is_duckdb_2=0
 if [[ "$duckdb_version" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] >= 2)); then
     is_duckdb_2=1
 fi
-expected_overloads=794
+expected_overloads=1556
 if ((is_duckdb_2)); then
-    expected_overloads=1048
+    expected_overloads=1810
 fi
 
 check version "$cargo_version" "SELECT behavioral_version()"
 
-# 8 aggregates and the version scalar register 794 overloads on DuckDB 1.x
-# (TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS) and 1,048 overloads on DuckDB 2.0+
-# (+ TIMESTAMPTZ_NS, probed dynamically via LogicalType::try_new).
+# 8 aggregates and the version scalar register 1,556 overloads on DuckDB 1.x
+# (TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS, DATE, TIMESTAMP_S, TIMESTAMP_MS) and
+# 1,810 overloads on DuckDB 2.0+ (+ TIMESTAMPTZ_NS, probed dynamically via
+# LogicalType::try_new).
 check overload-count "$expected_overloads" "SELECT count(*) FROM duckdb_functions()
   WHERE function_name IN ('sessionize', 'retention', 'window_funnel',
     'window_funnel_events', 'sequence_match', 'sequence_count',

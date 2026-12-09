@@ -233,7 +233,7 @@ trait PathStore: Copy + std::fmt::Debug {
     fn start(ts: i64) -> Self;
     /// Records that steps `from..=to` were reached at `ts`.
     fn set(&mut self, from: usize, to: usize, ts: i64);
-    fn steps(&self, reached: usize) -> Vec<i64>;
+    fn write_steps(&self, reached: usize, out: &mut Vec<i64>);
 }
 
 /// Records nothing.
@@ -245,8 +245,8 @@ impl PathStore for NoPath {
         Self
     }
     fn set(&mut self, _from: usize, _to: usize, _ts: i64) {}
-    fn steps(&self, _reached: usize) -> Vec<i64> {
-        Vec::new()
+    fn write_steps(&self, _reached: usize, out: &mut Vec<i64>) {
+        out.clear();
     }
 }
 
@@ -266,8 +266,9 @@ impl<const N: usize> PathStore for StepPath<N> {
             *step = ts;
         }
     }
-    fn steps(&self, reached: usize) -> Vec<i64> {
-        self.0[..reached].to_vec()
+    fn write_steps(&self, reached: usize, out: &mut Vec<i64>) {
+        out.clear();
+        out.extend_from_slice(&self.0[..reached]);
     }
 }
 
@@ -346,6 +347,14 @@ impl<P: PathStore> Level<P> {
 /// Signals that the scan must stop: the result is the highest level reached.
 struct Stop;
 
+/// Cached `extend_once` outcome shared by all non-candidate events of one step.
+enum SharedExtend<P> {
+    /// Not yet evaluated for this step.
+    Uncomputed,
+    /// Evaluated once; holds the resulting chain (if any).
+    Computed(Option<Chain<P>>),
+}
+
 /// Mutable scan state shared by both per-timestamp-group evaluators.
 struct Scan<P, const N: usize> {
     /// One entry per possible step in this bucket (`N` in `{4, 8, 16, 32}`);
@@ -359,6 +368,11 @@ struct Scan<P, const N: usize> {
     first_event: bool,
     window: u64,
     steps: usize,
+    /// Level count at which the scan may stop early: `max_possible` for
+    /// count-only `window_funnel` (`NoPath`), or `steps` for
+    /// `window_funnel_events` (`StepPath`, where a later chain reaching
+    /// `max_possible < steps` must still replace earlier ties).
+    stop_at: usize,
     mode: FunnelMode,
     /// `strict_increase`, or the `timestamp_dedup` extension mode, which
     /// skips a step at the timestamp of the step before it, i.e. the same.
@@ -451,7 +465,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
             if idx == 0 {
                 self.offer(0, &Chain::start(ts));
                 self.first_event = true;
-                if self.steps == 1 {
+                if self.stop_at == 1 {
                     return Err(Stop);
                 }
                 continue;
@@ -474,7 +488,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
                 };
                 if let Some(chain) = source.filter(|c| self.in_window(ts, c.first)) {
                     self.offer(idx, &chain.extended(idx, idx, ts));
-                    if idx + 1 == self.steps {
+                    if idx + 1 == self.stop_at {
                         return Err(Stop);
                     }
                 }
@@ -497,41 +511,176 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
     fn group_once(&mut self, group: &[Event], ts: i64, matcher: &mut Matcher) -> Result<(), Stop> {
         self.no_condition_rows(group)?;
         matcher.reset(group, self.steps);
-        for idx in 0..self.steps {
+        if group.len() < 2 {
+            return self.group_once_single(group, ts, matcher);
+        }
+
+        let limit = self.steps + 1;
+        let max_non_cand: u8 = if self.mode.has(FunnelMode::STRICT_DEDUPLICATION) {
+            2
+        } else {
+            1
+        };
+
+        'step: for idx in 0..self.steps {
             if idx == 0 {
-                if group.iter().any(|e| e.condition(0)) {
+                if !matcher.candidates[0].is_empty() {
                     self.offer(0, &Chain::start(ts));
                     self.first_event = true;
-                    if self.steps == 1 {
+                    if self.stop_at == 1 {
                         return Err(Stop);
                     }
                 }
                 continue;
             }
-            // `extend_once` depends on `u` only through the matchings, and
-            // for an event that is no step's kept candidate every matching
-            // answer is the same; compute that shared result once per step.
-            // (`pre_extend` and `offer` still run per event: their effects
-            // depend on what earlier events did.)
-            let mut shared: Option<Option<Chain<P>>> = None;
-            for (u, event) in group.iter().enumerate() {
-                if !event.condition(idx) || !self.pre_extend(idx)? {
-                    continue;
+            let cand_len = matcher.candidates[idx].len();
+            if cand_len == 0 {
+                continue;
+            }
+            for ci in 0..cand_len {
+                let u = matcher.candidates[idx][ci];
+                if !self.pre_extend(idx)? {
+                    continue 'step;
                 }
-                let extended = if matcher.is_candidate(u) {
-                    self.extend_once(matcher, idx, u, ts)
-                } else {
-                    *shared.get_or_insert_with(|| self.extend_once(matcher, idx, u, ts))
-                };
-                if let Some(chain) = extended {
+                if let Some(chain) = self.extend_once(matcher, group, idx, u, ts) {
                     self.offer(idx, &chain);
-                    if idx + 1 == self.steps {
+                    if idx + 1 == self.stop_at {
                         return Err(Stop);
                     }
                 }
             }
+            if cand_len < limit {
+                continue;
+            }
+
+            // Events after `candidates[idx]` may interleave kept candidates of
+            // other steps with spans of non-candidates. At most `max_non_cand`
+            // matching non-candidates need to run per span; every later kept
+            // candidate still runs in index order to preserve `StepPath` ties.
+            let after = matcher.candidates[idx][cand_len - 1] + 1;
+            let mut shared = SharedExtend::Uncomputed;
+            let mut span_start = after;
+            let kept_start = matcher.kept_candidates.partition_point(|&v| v < after);
+            let kept_len = matcher.kept_candidates.len();
+
+            for ki in kept_start..kept_len {
+                let v = matcher.kept_candidates[ki];
+                if !group[v].condition(idx) {
+                    continue;
+                }
+                if !self.apply_non_candidate_span(
+                    matcher,
+                    group,
+                    idx,
+                    span_start..v,
+                    ts,
+                    max_non_cand,
+                    &mut shared,
+                )? {
+                    continue 'step;
+                }
+                if !self.pre_extend(idx)? {
+                    continue 'step;
+                }
+                if let Some(chain) = self.extend_once(matcher, group, idx, v, ts) {
+                    self.offer(idx, &chain);
+                    if idx + 1 == self.stop_at {
+                        return Err(Stop);
+                    }
+                }
+                span_start = v + 1;
+            }
+            let _ = self.apply_non_candidate_span(
+                matcher,
+                group,
+                idx,
+                span_start..group.len(),
+                ts,
+                max_non_cand,
+                &mut shared,
+            )?;
         }
         Ok(())
+    }
+
+    /// Fast path of [`Self::group_once`] for a one-event timestamp group.
+    fn group_once_single(
+        &mut self,
+        group: &[Event],
+        ts: i64,
+        matcher: &mut Matcher,
+    ) -> Result<(), Stop> {
+        let event = group[0];
+        for idx in 0..self.steps {
+            if !event.condition(idx) {
+                continue;
+            }
+            if idx == 0 {
+                self.offer(0, &Chain::start(ts));
+                self.first_event = true;
+                if self.stop_at == 1 {
+                    return Err(Stop);
+                }
+                continue;
+            }
+            if !self.pre_extend(idx)? {
+                continue;
+            }
+            if let Some(chain) = self.extend_once(matcher, group, idx, 0, ts) {
+                self.offer(idx, &chain);
+                if idx + 1 == self.stop_at {
+                    return Err(Stop);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Processes up to `max_non_cand` matching non-candidate events in `span`
+    /// for step `idx`. Returns `Ok(false)` when `pre_extend` indicates no
+    /// further event of step `idx` can advance.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper factoring non-candidate span logic out of group_once"
+    )]
+    fn apply_non_candidate_span(
+        &mut self,
+        matcher: &mut Matcher,
+        group: &[Event],
+        idx: usize,
+        span: std::ops::Range<usize>,
+        ts: i64,
+        max_non_cand: u8,
+        shared: &mut SharedExtend<P>,
+    ) -> Result<bool, Stop> {
+        let mut budget = max_non_cand;
+        for u in span {
+            if !group[u].condition(idx) {
+                continue;
+            }
+            if !self.pre_extend(idx)? {
+                return Ok(false);
+            }
+            let extended = match *shared {
+                SharedExtend::Computed(chain) => chain,
+                SharedExtend::Uncomputed => {
+                    let chain = self.extend_once(matcher, group, idx, u, ts);
+                    *shared = SharedExtend::Computed(chain);
+                    chain
+                }
+            };
+            if let Some(chain) = extended {
+                self.offer(idx, &chain);
+                if idx + 1 == self.stop_at {
+                    return Err(Stop);
+                }
+            }
+            budget -= 1;
+            if budget == 0 {
+                break;
+            }
+        }
+        Ok(true)
     }
 
     /// The latest-entry chain that event `u` (matching condition `idx`) can
@@ -547,11 +696,12 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
     fn extend_once(
         &self,
         matcher: &mut Matcher,
+        group: &[Event],
         idx: usize,
         u: usize,
         ts: i64,
     ) -> Option<Chain<P>> {
-        if !self.strict_increase && matcher.distinct_events_exist(0, idx, u) {
+        if !self.strict_increase && matcher.distinct_events_exist(group, 0, idx, u) {
             return Some(Chain::start(ts).extended(0, idx, ts));
         }
         let lowest = if self.strict_increase { idx - 1 } else { 0 };
@@ -563,7 +713,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
             if !self.in_window(ts, base.first) || best.is_some_and(|(_, b)| b.first >= base.first) {
                 continue;
             }
-            if matcher.distinct_events_exist(j + 1, idx, u) {
+            if matcher.distinct_events_exist(group, j + 1, idx, u) {
                 best = Some((j, base));
             }
         }
@@ -581,10 +731,11 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
 /// range and per the excluded event's conditions inside that range: events
 /// with equal conditions there are interchangeable (swapping them is a graph
 /// isomorphism), so excluding either gives one answer, however many such
-/// events the group holds. This bounds the work for a large group by the
-/// number of conditions rather than the group size; keying on the event's
-/// index instead made 31 overlapping conditions over 32 simultaneous events
-/// 60 times slower than the other modes.
+/// events the group holds. This bounds the work and scratch memory for a
+/// large group by `O(steps²)` (`<= 32 × 33 = 1,056` kept candidates) rather
+/// than the group size; keying on the event's index instead made 31
+/// overlapping conditions over 32 simultaneous events 60 times slower than
+/// the other modes.
 ///
 /// Reuses all scratch allocations across timestamp groups within one
 /// `finalize()` call via [`Self::reset`].
@@ -592,10 +743,9 @@ struct Matcher {
     /// Number of events in the group.
     group_len: usize,
     candidates: Vec<Vec<usize>>,
-    /// Per event, the steps whose (kept) candidates include it.
-    candidate_steps: Vec<u64>,
-    /// Per event, its condition bitmask (the cache key uses it).
-    masks: Vec<u32>,
+    /// Sorted, deduplicated indices of all kept candidates across `0..steps`
+    /// (at most `steps * (steps + 1) <= 1,056` entries, `O(steps²)` memory).
+    kept_candidates: Vec<usize>,
     cache: std::collections::HashMap<u64, bool, BuildPackedKeyHasher>,
     /// Reusable Kuhn augmenting-path scratch buffers.
     owner: Vec<(usize, usize)>,
@@ -607,8 +757,7 @@ impl Matcher {
         Self {
             group_len: 0,
             candidates: Vec::new(),
-            candidate_steps: Vec::new(),
-            masks: Vec::new(),
+            kept_candidates: Vec::new(),
             cache: std::collections::HashMap::default(),
             owner: Vec::new(),
             seen: Vec::new(),
@@ -627,45 +776,63 @@ impl Matcher {
         // A one-event group never needs a matching (see
         // `distinct_events_exist`), so it skips building the candidates.
         if group.len() < 2 {
-            self.candidate_steps.clear();
+            self.kept_candidates.clear();
             return;
         }
         if self.candidates.len() < steps {
             self.candidates.resize_with(steps, Vec::new);
         }
-        let limit = steps + 1;
-        for (step, cand) in self.candidates.iter_mut().take(steps).enumerate() {
+        for cand in self.candidates.iter_mut().take(steps) {
             cand.clear();
-            for (e, event) in group.iter().enumerate() {
-                if event.condition(step) {
-                    cand.push(e);
-                    if cand.len() == limit {
-                        break;
-                    }
+        }
+        let limit = steps + 1;
+        // Single pass over `group`: track which steps still need candidates
+        // and stop immediately once every step has reached `limit`.
+        let mut active_steps: u32 = if steps >= MAX_STEPS {
+            u32::MAX
+        } else {
+            (1u32 << steps) - 1
+        };
+        for (e, event) in group.iter().enumerate() {
+            let mut relevant = event.conditions & active_steps;
+            while relevant != 0 {
+                let step = relevant.trailing_zeros() as usize;
+                relevant &= relevant - 1;
+                let cand = &mut self.candidates[step];
+                cand.push(e);
+                if cand.len() == limit {
+                    active_steps &= !(1u32 << step);
                 }
             }
-        }
-        self.candidate_steps.clear();
-        self.candidate_steps.resize(group.len(), 0u64);
-        for (step, events) in self.candidates.iter().take(steps).enumerate() {
-            for &e in events {
-                self.candidate_steps[e] |= 1 << step;
+            if active_steps == 0 {
+                break;
             }
         }
-        self.masks.clear();
-        self.masks.extend(group.iter().map(|e| e.conditions));
+        self.kept_candidates.clear();
+        for events in self.candidates.iter().take(steps) {
+            self.kept_candidates.extend_from_slice(events);
+        }
+        self.kept_candidates.sort_unstable();
+        self.kept_candidates.dedup();
         self.cache.clear();
     }
 
     /// Whether event `e` is a kept candidate of some step. Events that are
     /// not cannot change any answer when excluded. (In a one-event group the
     /// candidates are not built; that event counts as a candidate.)
+    #[cfg(test)]
     fn is_candidate(&self, e: usize) -> bool {
-        self.candidate_steps.get(e).is_none_or(|&steps| steps != 0)
+        self.group_len < 2 || self.kept_candidates.binary_search(&e).is_ok()
     }
 
-    /// `exclude` is an event of the group (the one extending the chain).
-    fn distinct_events_exist(&mut self, lo: usize, hi: usize, exclude: usize) -> bool {
+    /// `exclude` is an event of `group` (the one extending the chain).
+    fn distinct_events_exist(
+        &mut self,
+        group: &[Event],
+        lo: usize,
+        hi: usize,
+        exclude: usize,
+    ) -> bool {
         if lo >= hi {
             return true;
         }
@@ -679,7 +846,7 @@ impl Matcher {
         let range = (u64::MAX << lo) & !(u64::MAX << hi);
         // lo, hi <= 32 fit in 6 bits each; the excluded event's conditions
         // inside the range (at most 32 bits) fill the rest.
-        let restricted = u64::from(self.masks[exclude]) & range;
+        let restricted = u64::from(group[exclude].conditions) & range;
         let key = lo as u64 | (hi as u64) << 6 | restricted << 12;
         if let Some(&known) = self.cache.get(&key) {
             return known;
@@ -690,6 +857,9 @@ impl Matcher {
             &mut self.owner,
             &mut self.seen,
         );
+        if self.cache.try_reserve(1).is_err() {
+            return answer;
+        }
         self.cache.insert(key, answer);
         answer
     }
@@ -779,6 +949,12 @@ pub struct WindowFunnelState {
     pub window_size_us: i64,
     /// Number of funnel steps (conditions).
     pub num_conditions: usize,
+    /// Bitwise OR of all event condition masks stored through `update` / FFI.
+    /// Packs into the trailing 4-byte padding of `WindowFunnelState` (0 extra
+    /// bytes; `FfiState` stays 72 B) and enables O(1) finalize short-circuits
+    /// when condition 1 (or condition 2 for count-only `window_funnel`) never
+    /// fired in the group.
+    pub(crate) seen_conditions: u32,
     /// Funnel mode (combinable bitmask).
     pub mode: FunnelMode,
     /// Whether `window_size_us` came from a row (a zero window is valid, so
@@ -788,7 +964,6 @@ pub struct WindowFunnelState {
     pub mode_set: bool,
     /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
     /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
-    /// Fits in the existing trailing struct padding (0 extra bytes).
     pub timestamp_unit: TimestampUnit,
 }
 
@@ -800,6 +975,7 @@ impl WindowFunnelState {
             events: smallvec::SmallVec::new_const(),
             window_size_us: 0,
             num_conditions: 0,
+            seen_conditions: 0,
             mode: FunnelMode::DEFAULT,
             window_set: false,
             mode_set: false,
@@ -832,6 +1008,7 @@ impl WindowFunnelState {
     pub fn update(&mut self, event: Event, num_conditions: usize) {
         self.num_conditions = num_conditions;
         if event.has_any_condition() || self.keeps_conditionless_events(false) {
+            self.seen_conditions |= event.conditions;
             self.events.push(event);
         }
     }
@@ -854,7 +1031,10 @@ impl WindowFunnelState {
     /// provides O(N) amortized total copies for a chain of N single-event
     /// combines, compared to O(N²) when allocating a new Vec per combine.
     pub fn combine_in_place(&mut self, other: &Self) {
-        self.events.extend_from_slice(&other.events);
+        if !other.events.is_empty() {
+            self.events.extend_from_slice(&other.events);
+        }
+        self.seen_conditions |= other.seen_conditions;
         self.num_conditions = self.num_conditions.max(other.num_conditions);
         // Propagate window_size and mode from whichever state has them set.
         // DuckDB's segment tree creates fresh (zero-initialized) target states
@@ -874,15 +1054,72 @@ impl WindowFunnelState {
     /// Computes the number of funnel steps reached (0..=`num_conditions`).
     #[must_use]
     pub fn finalize(&mut self) -> i64 {
+        self.finalize_inner(false)
+    }
+
+    /// FFI finalize fast path trusting `seen_conditions` (maintained on every
+    /// FFI push and combine) to skip sorting and scanning impossible/1-step
+    /// groups in O(1).
+    #[inline]
+    pub(crate) fn finalize_ffi(&mut self) -> i64 {
+        self.finalize_inner(true)
+    }
+
+    fn finalize_inner(&mut self, trust_seen: bool) -> i64 {
         let steps = self.num_conditions.min(MAX_STEPS);
+        if self.events.is_empty() || steps == 0 {
+            return 0;
+        }
+        let seen = if trust_seen {
+            self.seen_conditions
+        } else {
+            self.events.iter().fold(0u32, |acc, e| acc | e.conditions)
+        };
+        let max_possible = ((!seen).trailing_zeros() as usize).min(steps);
+        // `max_possible == 0`: condition 1 never fired → 0 across all modes.
+        // `max_possible == 1`: condition 1 fired at least once and condition 2
+        // never fired (or `steps == 1`) → scan is guaranteed to reach level 1
+        // and cannot reach level 2 across all 24 mode combinations (no mode
+        // stops before `first_event` becomes true).
+        if max_possible <= 1 {
+            return i64::try_from(max_possible).unwrap_or(0);
+        }
         let reached = match steps {
-            0 => 0,
-            1..=4 => self.evaluate::<NoPath, 4>().0,
-            5..=8 => self.evaluate::<NoPath, 8>().0,
-            9..=16 => self.evaluate::<NoPath, 16>().0,
-            _ => self.evaluate::<NoPath, MAX_STEPS>().0,
+            1..=4 => self.evaluate::<NoPath, 4>(max_possible).0,
+            5..=8 => self.evaluate::<NoPath, 8>(max_possible).0,
+            9..=16 => self.evaluate::<NoPath, 16>(max_possible).0,
+            _ => self.evaluate::<NoPath, MAX_STEPS>(max_possible).0,
         };
         i64::try_from(reached).unwrap_or(0)
+    }
+
+    /// Writes the winning chain's step timestamps into `out` (reusing its
+    /// capacity across groups in the FFI finalize loop).
+    pub(crate) fn finalize_events_into(&mut self, out: &mut Vec<i64>, trust_seen: bool) {
+        out.clear();
+        let steps = self.num_conditions.min(MAX_STEPS);
+        if self.events.is_empty() || steps == 0 {
+            return;
+        }
+        let seen = if trust_seen {
+            self.seen_conditions
+        } else {
+            self.events.iter().fold(0u32, |acc, e| acc | e.conditions)
+        };
+        let max_possible = ((!seen).trailing_zeros() as usize).min(steps);
+        if max_possible == 0 {
+            return;
+        }
+        if max_possible == 1 && self.events.len() == 1 {
+            out.push(self.events[0].timestamp_us);
+            return;
+        }
+        match steps {
+            1..=4 => self.evaluate_events_into::<4>(out, steps),
+            5..=8 => self.evaluate_events_into::<8>(out, steps),
+            9..=16 => self.evaluate_events_into::<16>(out, steps),
+            _ => self.evaluate_events_into::<MAX_STEPS>(out, steps),
+        }
     }
 
     /// Computes the step timestamps of the chain that reached the most steps.
@@ -897,20 +1134,14 @@ impl WindowFunnelState {
     /// entry condition matches.
     #[must_use]
     pub fn finalize_events(&mut self) -> Vec<i64> {
-        let steps = self.num_conditions.min(MAX_STEPS);
-        match steps {
-            0 => Vec::new(),
-            1..=4 => self.evaluate_events::<4>(),
-            5..=8 => self.evaluate_events::<8>(),
-            9..=16 => self.evaluate_events::<16>(),
-            _ => self.evaluate_events::<MAX_STEPS>(),
-        }
+        let mut out = Vec::new();
+        self.finalize_events_into(&mut out, false);
+        out
     }
 
-    fn evaluate_events<const N: usize>(&mut self) -> Vec<i64> {
-        match self.evaluate::<StepPath<N>, N>() {
-            (reached, Some(chain)) => chain.path.steps(reached),
-            (_, None) => Vec::new(),
+    fn evaluate_events_into<const N: usize>(&mut self, out: &mut Vec<i64>, steps: usize) {
+        if let (reached, Some(chain)) = self.evaluate::<StepPath<N>, N>(steps) {
+            chain.path.write_steps(reached, out);
         }
     }
 
@@ -926,7 +1157,10 @@ impl WindowFunnelState {
     ///
     /// Time: O(n log n) for the sort, then O(n * k) for the scan, plus a
     /// bounded matching per same-timestamp entry under `strict_once`.
-    fn evaluate<P: PathStore, const N: usize>(&mut self) -> (usize, Option<Chain<P>>) {
+    fn evaluate<P: PathStore, const N: usize>(
+        &mut self,
+        stop_at: usize,
+    ) -> (usize, Option<Chain<P>>) {
         let steps = self.num_conditions.min(MAX_STEPS);
         if self.events.is_empty() || steps == 0 {
             return (0, None);
@@ -943,6 +1177,7 @@ impl WindowFunnelState {
             first_event: false,
             window: self.timestamp_unit.micros_to_ticks_u64(self.window_size_us),
             steps,
+            stop_at,
             mode,
             strict_increase: mode.has(FunnelMode::STRICT_INCREASE)
                 || mode.has(FunnelMode::TIMESTAMP_DEDUP),
@@ -3007,8 +3242,8 @@ mod matcher_tests {
             Event::new(0, 0b001),
         ];
         let mut matcher = Matcher::new(&group, 3);
-        assert!(matcher.distinct_events_exist(0, 2, 0));
-        assert!(!matcher.distinct_events_exist(0, 2, 1));
+        assert!(matcher.distinct_events_exist(&group, 0, 2, 0));
+        assert!(!matcher.distinct_events_exist(&group, 0, 2, 1));
     }
 
     /// Events with equal conditions are interchangeable, so a group of any
@@ -3020,10 +3255,82 @@ mod matcher_tests {
         let group: Vec<Event> = (0..200).map(|_| Event::new(0, 0x7FFF_FFFF)).collect();
         let mut matcher = Matcher::new(&group, 31);
         for exclude in 0..group.len() {
-            assert!(matcher.distinct_events_exist(0, 31, exclude));
-            assert!(matcher.distinct_events_exist(5, 20, exclude));
+            assert!(matcher.distinct_events_exist(&group, 0, 31, exclude));
+            assert!(matcher.distinct_events_exist(&group, 5, 20, exclude));
         }
         assert_eq!(matcher.cache.len(), 2);
+        // Kept candidates stay bounded by `O(steps²)` (`<= 31 * 32`), never
+        // growing linearly with `group.len()`.
+        assert!(matcher.kept_candidates.len() <= 31 * 32);
+    }
+
+    #[test]
+    fn strict_once_large_tie_burst_and_state_layout() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<WindowFunnelState>(), 64);
+
+        // 10,000 same-timestamp events across 16 steps: exercises single-pass
+        // candidate truncation and non-candidate span skipping without O(N)
+        // scratch allocation.
+        let mut state = WindowFunnelState::new();
+        state.window_size_us = 1_000_000;
+        state.window_set = true;
+        state.mode = FunnelMode::STRICT_ONCE;
+        state.mode_set = true;
+        for i in 0..10_000_u32 {
+            // Mix overlapping low steps and a late-arriving final step.
+            let mask = if i == 9_999 { 1u32 << 15 } else { 0x7FFF };
+            state.update(Event::new(42, mask), 16);
+        }
+        assert_eq!(state.clone().finalize(), 16);
+        assert_eq!(state.finalize_events(), vec![42; 16]);
+    }
+
+    /// Interleaved non-candidates and kept candidates at the same timestamp
+    /// must preserve exact `StepPath` tie-breaking and `strict_deduplication`
+    /// stop semantics.
+    #[test]
+    fn strict_once_interleaved_non_candidates_preserve_tie_breaking() {
+        let mut state = WindowFunnelState::new();
+        state.window_size_us = 10_000;
+        state.window_set = true;
+        state.mode = FunnelMode::STRICT_ONCE.with(FunnelMode::STRICT_DEDUPLICATION);
+        state.mode_set = true;
+        // 3-step funnel (`limit = 4`): step 1 fills 4 candidates at indices 0..4,
+        // then indices 4..6 are non-candidates for step 1, then index 6 is a
+        // kept candidate for step 2 that also satisfies step 1.
+        state.update(Event::new(0, 0b001), 3);
+        for _ in 0..6 {
+            state.update(Event::new(100, 0b010), 3);
+        }
+        state.update(Event::new(100, 0b110), 3);
+        // Second step-1 event triggers strict_deduplication stop at level 2.
+        assert_eq!(state.clone().finalize(), 2);
+        assert_eq!(state.finalize_events(), vec![0, 100]);
+
+        // Without strict_deduplication, a 4-step funnel (`limit = 5`) exercises
+        // `apply_non_candidate_span` BOTH before and after a kept candidate of
+        // another step (`kept_candidates` loop) while still completing step 4.
+        let mut inter = WindowFunnelState::new();
+        inter.window_size_us = 10_000;
+        inter.window_set = true;
+        inter.mode = FunnelMode::STRICT_ONCE;
+        inter.mode_set = true;
+        inter.update(Event::new(0, 0b0001), 4);
+        // 7 events matching step 1 (`0b0010`): indices 0..5 fill `candidates[1]`,
+        // indices 5..7 are non-candidates before the kept candidate at index 7.
+        for _ in 0..7 {
+            inter.update(Event::new(100, 0b0010), 4);
+        }
+        // Kept candidate for step 2 (`0b0110`) that also matches step 1.
+        inter.update(Event::new(100, 0b0110), 4);
+        // 7 events matching step 1 and step 3 (`0b1010`): first 5 fill
+        // `candidates[3]`, last 2 are trailing non-candidates after `kept_candidates`.
+        for _ in 0..7 {
+            inter.update(Event::new(100, 0b1010), 4);
+        }
+        assert_eq!(inter.clone().finalize(), 4);
+        assert_eq!(inter.finalize_events(), vec![0, 100, 100, 100]);
     }
 
     /// Brute force: can steps `lo..hi` each get a distinct event of the
@@ -3064,7 +3371,7 @@ mod matcher_tests {
                 for lo in 0..=steps {
                     for hi in lo..=steps {
                         prop_assert_eq!(
-                            matcher.distinct_events_exist(lo, hi, exclude),
+                            matcher.distinct_events_exist(&group, lo, hi, exclude),
                             brute(&group, lo, hi, exclude),
                             "lo={} hi={} exclude={} masks={:?}", lo, hi, exclude, masks
                         );
@@ -3091,7 +3398,7 @@ mod matcher_tests {
                 for lo in 0..=steps {
                     for hi in lo..=steps {
                         prop_assert_eq!(
-                            matcher.distinct_events_exist(lo, hi, exclude),
+                            matcher.distinct_events_exist(&group, lo, hi, exclude),
                             brute(&group, lo, hi, exclude),
                             "lo={} hi={} exclude={} masks={:?}", lo, hi, exclude, masks
                         );
@@ -3099,5 +3406,106 @@ mod matcher_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn finalize_events_into_reuses_and_clears_buffer() {
+        let mut full = WindowFunnelState::new();
+        full.window_size_us = 10_000_000;
+        full.update(Event::new(1_000_000, 0b001), 3);
+        full.update(Event::new(2_000_000, 0b010), 3);
+        full.update(Event::new(3_000_000, 0b100), 3);
+
+        let mut empty = WindowFunnelState::new();
+        empty.window_size_us = 10_000_000;
+        empty.num_conditions = 3;
+
+        let mut partial = WindowFunnelState::new();
+        partial.window_size_us = 10_000_000;
+        partial.update(Event::new(5_000_000, 0b001), 3);
+
+        let mut buf = Vec::new();
+        full.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![1_000_000, 2_000_000, 3_000_000]);
+        let cap = buf.capacity();
+
+        empty.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, Vec::<i64>::new());
+        assert_eq!(buf.capacity(), cap);
+
+        partial.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![5_000_000]);
+        assert_eq!(buf.capacity(), cap);
+    }
+
+    #[test]
+    fn seen_conditions_short_circuits_and_strict_order_stop_at_invariants() {
+        // 1. max_possible == 0: condition 1 never fired -> 0 / [] across modes.
+        let mut s0 = WindowFunnelState::new();
+        s0.window_size_us = 10_000_000;
+        s0.mode = FunnelMode::STRICT_ORDER;
+        s0.update(Event::new(20, 0b010), 3);
+        s0.update(Event::new(10, 0b100), 3);
+        assert_eq!(s0.finalize_ffi(), 0);
+        let mut buf = Vec::new();
+        s0.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, Vec::<i64>::new());
+
+        // 2. max_possible == 1 with >1 event: count is always 1, while
+        //    window_funnel_events must still preserve latest-entry / mode rules.
+        let mut s1 = WindowFunnelState::new();
+        s1.window_size_us = 10_000_000;
+        s1.update(Event::new(10, 0b001), 3);
+        s1.update(Event::new(50, 0b001), 3);
+        assert_eq!(s1.finalize_ffi(), 1);
+        s1.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![50]);
+
+        // Under strict_order, an unrelated c3 event at t=20 stops the scan
+        // before the later c1 at t=50.
+        let mut s1_strict = WindowFunnelState::new();
+        s1_strict.window_size_us = 10_000_000;
+        s1_strict.mode = FunnelMode::STRICT_ORDER;
+        s1_strict.update(Event::new(10, 0b001), 3);
+        s1_strict.update(Event::new(20, 0b100), 3);
+        s1_strict.update(Event::new(50, 0b001), 3);
+        assert_eq!(s1_strict.finalize_ffi(), 1);
+        s1_strict.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![10]);
+
+        // 3. max_possible == 2 with steps == 4 under strict_order: c4 at t=2
+        //    must still stop the scan before c2 at t=3 (proving `steps` stays 4
+        //    while only `stop_at` is tightened to `max_possible = 2`).
+        let mut s2_strict = WindowFunnelState::new();
+        s2_strict.window_size_us = 10_000_000;
+        s2_strict.mode = FunnelMode::STRICT_ORDER;
+        s2_strict.update(Event::new(1, 0b0001), 4);
+        s2_strict.update(Event::new(2, 0b1000), 4);
+        s2_strict.update(Event::new(3, 0b0010), 4);
+        assert_eq!(s2_strict.finalize_ffi(), 1);
+        assert_eq!(s2_strict.finalize(), 1);
+
+        // 4. max_possible == 2 with steps == 4 on window_funnel_events: must
+        //    NOT stop at the first 2-step chain, so the later entry wins.
+        let mut s2_events = WindowFunnelState::new();
+        s2_events.window_size_us = 10_000_000;
+        s2_events.update(Event::new(1, 0b0001), 4);
+        s2_events.update(Event::new(2, 0b0010), 4);
+        s2_events.update(Event::new(10, 0b0001), 4);
+        s2_events.update(Event::new(11, 0b0010), 4);
+        assert_eq!(s2_events.finalize_ffi(), 2);
+        s2_events.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![10, 11]);
+
+        // 5. Direct mutation of `pub events` bypassing `update()` is still
+        //    handled accurately by public `finalize()` / `finalize_events()`.
+        let mut direct = WindowFunnelState::new();
+        direct.window_size_us = 10_000_000;
+        direct.num_conditions = 2;
+        direct.events.push(Event::new(100, 0b01));
+        direct.events.push(Event::new(200, 0b10));
+        assert_eq!(direct.seen_conditions, 0);
+        assert_eq!(direct.finalize(), 2);
+        assert_eq!(direct.finalize_events(), vec![100, 200]);
     }
 }

@@ -32,3 +32,62 @@ ORDER BY user_id;
 ----
 1	['2024-01-01 00:00:00', '2024-01-01 00:05:00', '2024-01-01 00:10:00']
 2	['2024-01-01 00:00:00']
+
+# NULL pattern returns an empty list without failing
+query I
+SELECT CAST(sequence_match_events(NULL::VARCHAR, ts, c1, c2) AS VARCHAR)
+FROM events WHERE user_id = 1;
+----
+[]
+
+# Native TIMESTAMP_NS returns TIMESTAMP_NS[] with nanosecond precision preserved
+query I
+SELECT sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b)
+       = ['2024-01-01 00:00:00.000000001'::TIMESTAMP_NS,
+          '2024-01-01 00:00:01.000000001'::TIMESTAMP_NS]
+   AND typeof(sequence_match_events('(?1)(?t>=1)(?2)', ts, a, b))
+       = typeof([]::TIMESTAMP_NS[])
+FROM (VALUES
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, true, false),
+    ('2024-01-01 00:00:01.000000000'::TIMESTAMP_NS, false, true),
+    ('2024-01-01 00:00:01.000000001'::TIMESTAMP_NS, false, true)) t(ts, a, b);
+----
+true
+
+# Native TIMESTAMPTZ returns TIMESTAMPTZ[]
+query I
+SELECT sequence_match_events('(?1)(?2)', ts, a, b)
+       = ['2024-01-01 00:00:00+00'::TIMESTAMPTZ,
+          '2024-01-01 00:05:00+00'::TIMESTAMPTZ]
+   AND typeof(sequence_match_events('(?1)(?2)', ts, a, b))
+       = typeof([]::TIMESTAMPTZ[])
+FROM (VALUES
+    ('2024-01-01 00:00:00+00'::TIMESTAMPTZ, true, false),
+    ('2024-01-01 00:05:00+00'::TIMESTAMPTZ, false, true)) t(ts, a, b);
+----
+true
+
+# Native DATE, TIMESTAMP_S, and TIMESTAMP_MS return TIMESTAMP[] across 1600..2300
+query II
+SELECT CAST(sequence_match_events('(?1)(?2)', d, a, b) AS VARCHAR),
+       typeof(sequence_match_events('(?1)(?2)', d, a, b)) = typeof([]::TIMESTAMP[])
+FROM (VALUES
+    (DATE '1600-01-01', true, false),
+    (DATE '2300-01-01', false, true)) t(d, a, b);
+----
+['1600-01-01 00:00:00', '2300-01-01 00:00:00']	true
+
+query II
+SELECT sequence_match_events('(?1)(?2)', ts_s, a, b)
+       = ['1600-01-01 00:00:00'::TIMESTAMP, '2300-01-01 00:00:00'::TIMESTAMP]
+   AND typeof(sequence_match_events('(?1)(?2)', ts_s, a, b))
+       = typeof([]::TIMESTAMP[]),
+       sequence_match_events('(?1)(?2)', ts_ms, a, b)
+       = ['1600-01-01 00:00:00.250'::TIMESTAMP, '2300-01-01 00:00:00.500'::TIMESTAMP]
+   AND typeof(sequence_match_events('(?1)(?2)', ts_ms, a, b))
+       = typeof([]::TIMESTAMP[])
+FROM (VALUES
+    ('1600-01-01 00:00:00'::TIMESTAMP_S, '1600-01-01 00:00:00.250'::TIMESTAMP_MS, true, false),
+    ('2300-01-01 00:00:00'::TIMESTAMP_S, '2300-01-01 00:00:00.500'::TIMESTAMP_MS, false, true)) t(ts_s, ts_ms, a, b);
+----
+true	true

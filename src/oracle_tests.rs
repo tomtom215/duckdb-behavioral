@@ -708,4 +708,156 @@ proptest! {
         prop_assert_eq!(tree.clone().finalize(), got_steps);
         prop_assert_eq!(tree.finalize_events(), got_path);
     }
+
+    /// `sessionize` in `TimestampUnit::Nanos` preserves sub-microsecond gaps
+    /// against `threshold_us * 1_000` nanoseconds and propagates
+    /// `TimestampUnit::Nanos` across arbitrary combine trees (both `combine`
+    /// and `combine_in_place`) and fresh default targets.
+    #[test]
+    fn nanos_sessionize_segments_combine_to_the_definition(
+        rows in vec(
+            (
+                0i64..20,
+                prop::sample::select(vec![0i64, 1, 500, 999]),
+                prop::sample::select(vec![0i64, 1, 2, 5]),
+            ),
+            1..14,
+        ),
+        cuts in vec(any::<bool>(), 14),
+        seed in any::<u64>(),
+    ) {
+        use crate::common::timestamp::TimestampUnit;
+        let mut rng = Rng(seed);
+        let mut rows: Vec<(i64, i64)> = rows
+            .into_iter()
+            .map(|(us, ns, gap_us)| (us * 1_000 + ns, gap_us))
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        let want = 1
+            + i64::try_from(
+                (1..rows.len())
+                    .filter(|&i| rows[i].0 - rows[i - 1].0 > rows[i].1 * 1_000)
+                    .count(),
+            )
+            .unwrap();
+
+        let feed = |range: std::ops::Range<usize>| {
+            let mut state = SessionizeBoundaryState::new();
+            state.timestamp_unit = TimestampUnit::Nanos;
+            for &(ts_ns, threshold_us) in &rows[range] {
+                state.threshold_us = threshold_us;
+                state.update(ts_ns);
+            }
+            state
+        };
+        prop_assert_eq!(feed(0..rows.len()).finalize(), want);
+
+        let mut edges = vec![0];
+        edges.extend((1..rows.len()).filter(|&i| cuts[i]));
+        edges.push(rows.len());
+        let mut chunks: Vec<SessionizeBoundaryState> =
+            edges.windows(2).map(|w| feed(w[0]..w[1])).collect();
+        while chunks.len() > 1 {
+            let i = rng.below(chunks.len() - 1);
+            let right = chunks.remove(i + 1);
+            if rng.coin() {
+                chunks[i] = chunks[i].combine(&right);
+            } else {
+                chunks[i].combine_in_place(&right);
+            }
+        }
+        let mut tree = chunks.pop().unwrap();
+        let mut fresh = SessionizeBoundaryState::new();
+        fresh.combine_in_place(&tree);
+        tree = fresh;
+        prop_assert_eq!(tree.timestamp_unit, TimestampUnit::Nanos);
+        prop_assert_eq!(tree.finalize(), want);
+    }
+
+    /// `sequence_match`, `sequence_count`, and `sequence_match_events` in
+    /// `TimestampUnit::Nanos` match the reference NFA across exact 1-second
+    /// (`999_999_999 ns` vs `1_000_000_000 ns`) boundaries and remain invariant
+    /// under permutation, arbitrary combine trees, and fresh default targets.
+    #[test]
+    fn nanos_sequence_matches_reference_and_combines(
+        text in pattern(),
+        raw in vec(
+            (
+                0i64..4,
+                prop::sample::select(vec![0i64, 1, 999_999_999]),
+                0u32..8,
+            ),
+            0..10,
+        ),
+        seed in any::<u64>(),
+    ) {
+        use crate::common::event::sort_events;
+        use crate::common::timestamp::TimestampUnit;
+        use crate::pattern::parser::parse_pattern;
+        use crate::pattern::reference_nfa::{
+            execute_pattern_events_with_unit, execute_pattern_nfa_with_unit,
+        };
+
+        let mut rng = Rng(seed);
+        let events: Vec<Event> = raw
+            .into_iter()
+            .map(|(sec, ns, cond)| Event::new(sec * 1_000_000_000 + ns, cond))
+            .collect();
+
+        let mut sorted: Vec<Event> = events
+            .iter()
+            .copied()
+            .filter(Event::has_any_condition)
+            .collect();
+        sort_events(&mut sorted);
+        let compiled = parse_pattern(&text).unwrap();
+        let ref_match =
+            execute_pattern_nfa_with_unit(&compiled, &sorted, false, TimestampUnit::Nanos)
+                .unwrap()
+                .matched;
+        let ref_count = i64::try_from(
+            execute_pattern_nfa_with_unit(&compiled, &sorted, true, TimestampUnit::Nanos)
+                .unwrap()
+                .count,
+        )
+        .unwrap();
+        let ref_events =
+            execute_pattern_events_with_unit(&compiled, &sorted, TimestampUnit::Nanos).unwrap();
+        let want = (ref_match, ref_count, ref_events);
+
+        let make = || {
+            let mut state = SequenceState::new();
+            state.timestamp_unit = TimestampUnit::Nanos;
+            state.set_pattern(&text);
+            state
+        };
+        let run = |state: &mut SequenceState| {
+            (
+                state.finalize_match().unwrap(),
+                state.finalize_count().unwrap(),
+                state.finalize_events().unwrap(),
+            )
+        };
+
+        let mut whole = make();
+        for &event in &events {
+            whole.update(event);
+        }
+        prop_assert_eq!(&run(&mut whole), &want);
+
+        let mut shuffled = events;
+        rng.shuffle(&mut shuffled);
+        let k = 1 + rng.below(3);
+        let mut parts: Vec<SequenceState> = (0..k).map(|_| make()).collect();
+        for &event in &shuffled {
+            let part = rng.below(k);
+            parts[part].update(event);
+        }
+        let mut tree = random_tree(&mut rng, parts, SequenceState::combine_in_place);
+        let mut fresh = SequenceState::new();
+        fresh.combine_in_place(&tree);
+        tree = fresh;
+        prop_assert_eq!(tree.timestamp_unit, TimestampUnit::Nanos);
+        prop_assert_eq!(run(&mut tree), want);
+    }
 }

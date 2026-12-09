@@ -33,7 +33,8 @@ use std::sync::Arc;
 use crate::common::event::{Event, sort_events};
 use crate::common::timestamp::TimestampUnit;
 use crate::pattern::executor::{
-    MatchResult, execute_pattern_events_with_unit, execute_pattern_with_unit,
+    MatchResult, PreparedPattern, execute_prepared_events_into, execute_prepared_with_unit,
+    get_interned_pattern,
 };
 use crate::pattern::parser::{CompiledPattern, PatternError, parse_pattern};
 
@@ -51,10 +52,20 @@ pub struct SequenceState {
     /// Pattern string. Shared (`Arc`) by every state of a query that received
     /// it from the same chunk, so a group costs no allocation for it.
     pub pattern_str: Option<Arc<str>>,
-    /// Cached compiled pattern (set with the pattern by
-    /// [`set_compiled_pattern`](Self::set_compiled_pattern), or compiled on
-    /// first use in finalize).
-    compiled_pattern: Option<Arc<CompiledPattern>>,
+    /// Cached pre-normalized pattern (set with the pattern by
+    /// [`set_compiled_pattern`](Self::set_compiled_pattern) or FFI fallback, or
+    /// compiled on first use in finalize).
+    prepared_pattern: Option<Arc<PreparedPattern>>,
+    /// Bitwise OR of all event condition masks stored through `update` / FFI.
+    /// Packs into the trailing padding of `SequenceState` (0 extra bytes) and
+    /// enables O(1) finalize short-circuits when a required `(?N)` never fired.
+    pub(crate) seen_conditions: u32,
+    /// 1-based slot ID into the process-wide interned pattern table (`0` =
+    /// unset or stored in `pattern_str` / `prepared_pattern`). Packs into the
+    /// remaining trailing padding of `SequenceState` (0 extra bytes; `FfiState`
+    /// stays 80 B), eliminating cross-core `Arc::clone`/`Arc::drop` atomic
+    /// refcount contention across millions of parallel partial states.
+    pub(crate) pattern_slot: u16,
     /// Whether this state observed at least one row with a non-`NULL`
     /// timestamp (even if all boolean conditions on that row were false).
     /// Allows the FFI layer to validate & record patterns on `NULL`-timestamp
@@ -63,7 +74,6 @@ pub struct SequenceState {
     pub has_valid_row: bool,
     /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
     /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
-    /// Fits in the existing trailing struct padding (0 extra bytes).
     pub timestamp_unit: TimestampUnit,
 }
 
@@ -74,15 +84,33 @@ impl SequenceState {
         Self {
             events: smallvec::SmallVec::new_const(),
             pattern_str: None,
-            compiled_pattern: None,
+            prepared_pattern: None,
+            seen_conditions: 0,
+            pattern_slot: 0,
             has_valid_row: false,
             timestamp_unit: TimestampUnit::Micros,
         }
     }
 
+    /// Whether a pattern has been recorded (either via interned slot or `Arc`).
+    #[inline]
+    pub(crate) const fn has_pattern(&self) -> bool {
+        self.pattern_slot != 0 || self.pattern_str.is_some()
+    }
+
+    /// Borrowed text of the recorded pattern, if any.
+    #[inline]
+    pub(crate) fn pattern_text(&self) -> Option<&str> {
+        if self.pattern_slot != 0 {
+            get_interned_pattern(self.pattern_slot).map(|e| &*e.text)
+        } else {
+            self.pattern_str.as_deref()
+        }
+    }
+
     /// Sets the pattern string (called once during the first update).
     pub fn set_pattern(&mut self, pattern: &str) {
-        if self.pattern_str.is_none() {
+        if !self.has_pattern() {
             self.pattern_str = Some(Arc::from(pattern));
         }
     }
@@ -90,17 +118,33 @@ impl SequenceState {
     /// Sets the pattern string together with its already-compiled form, so
     /// finalize does not parse it again. Ignored if a pattern is already set.
     pub fn set_compiled_pattern(&mut self, pattern: &Arc<str>, compiled: &Arc<CompiledPattern>) {
-        if self.pattern_str.is_none() {
+        if !self.has_pattern() {
             self.pattern_str = Some(Arc::clone(pattern));
-            self.compiled_pattern = Some(Arc::clone(compiled));
+            self.prepared_pattern = Some(Arc::new(PreparedPattern::new(compiled)));
         }
     }
 
-    /// Replaces the pattern with an equal one (same text) shared elsewhere.
-    pub(crate) fn replace_pattern(&mut self, pattern: &Arc<str>, compiled: &Arc<CompiledPattern>) {
-        debug_assert_eq!(self.pattern_str.as_deref(), Some(&**pattern));
-        self.pattern_str = Some(Arc::clone(pattern));
-        self.compiled_pattern = Some(Arc::clone(compiled));
+    /// Sets the pattern string together with a shared pre-normalized plan.
+    /// Ignored if a pattern is already set.
+    #[inline]
+    pub(crate) fn set_prepared_pattern(
+        &mut self,
+        pattern: &Arc<str>,
+        prepared: &Arc<PreparedPattern>,
+    ) {
+        if !self.has_pattern() {
+            self.pattern_str = Some(Arc::clone(pattern));
+            self.prepared_pattern = Some(Arc::clone(prepared));
+        }
+    }
+
+    /// Populates `prepared_pattern` if missing without replacing `pattern_str`
+    /// (avoiding unnecessary atomic refcount churn when the text already matches).
+    #[inline]
+    pub(crate) fn ensure_prepared_pattern(&mut self, prepared: &Arc<PreparedPattern>) {
+        if self.pattern_slot == 0 && self.prepared_pattern.is_none() {
+            self.prepared_pattern = Some(Arc::clone(prepared));
+        }
     }
 
     /// Adds an event to the state.
@@ -110,6 +154,7 @@ impl SequenceState {
     pub fn update(&mut self, event: Event) {
         self.has_valid_row = true;
         if event.has_any_condition() {
+            self.seen_conditions |= event.conditions;
             self.events.push(event);
         }
     }
@@ -123,15 +168,25 @@ impl SequenceState {
         let mut events = smallvec::SmallVec::with_capacity(self.events.len() + other.events.len());
         events.extend_from_slice(&self.events);
         events.extend_from_slice(&other.events);
-        let (pattern_str, compiled_pattern) = if self.pattern_str.is_some() {
-            (self.pattern_str.clone(), self.compiled_pattern.clone())
+        let (pattern_slot, pattern_str, prepared_pattern) = if self.has_pattern() {
+            (
+                self.pattern_slot,
+                self.pattern_str.clone(),
+                self.prepared_pattern.clone(),
+            )
         } else {
-            (other.pattern_str.clone(), other.compiled_pattern.clone())
+            (
+                other.pattern_slot,
+                other.pattern_str.clone(),
+                other.prepared_pattern.clone(),
+            )
         };
         Self {
             events,
             pattern_str,
-            compiled_pattern,
+            prepared_pattern,
+            seen_conditions: self.seen_conditions | other.seen_conditions,
+            pattern_slot,
             has_valid_row: self.has_valid_row || other.has_valid_row,
             timestamp_unit: self.timestamp_unit.combine(other.timestamp_unit),
         }
@@ -148,29 +203,85 @@ impl SequenceState {
     /// `other`'s compiled form, so finalize does not recompile it. (The FFI
     /// layer rejects groups whose rows carry different patterns.)
     pub fn combine_in_place(&mut self, other: &Self) {
-        self.events.extend_from_slice(&other.events);
+        if !other.events.is_empty() {
+            self.events.extend_from_slice(&other.events);
+        }
+        self.seen_conditions |= other.seen_conditions;
         self.has_valid_row |= other.has_valid_row;
         self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
-        if self.pattern_str.is_none() {
-            self.pattern_str.clone_from(&other.pattern_str);
-            self.compiled_pattern.clone_from(&other.compiled_pattern);
+        if !self.has_pattern() {
+            self.pattern_slot = other.pattern_slot;
+            if other.pattern_slot == 0 {
+                self.pattern_str.clone_from(&other.pattern_str);
+                self.prepared_pattern.clone_from(&other.prepared_pattern);
+            }
+        } else if self.pattern_slot == 0 && self.prepared_pattern.is_none() {
+            if other.pattern_slot != 0 {
+                self.pattern_slot = other.pattern_slot;
+            } else {
+                self.prepared_pattern.clone_from(&other.prepared_pattern);
+            }
         }
     }
 
-    /// Compiles the pattern and executes it against the sorted event stream.
-    fn execute(&mut self, count_all: bool) -> Result<MatchResult, PatternError> {
-        sort_events(&mut self.events);
-
-        if self.compiled_pattern.is_none() {
+    /// Ensures `prepared_pattern` is compiled from `pattern_str` (used only
+    /// when `pattern_slot == 0`).
+    fn prepare(&mut self) -> Result<&PreparedPattern, PatternError> {
+        if self.prepared_pattern.is_none() {
             let pattern_str = self.pattern_str.as_deref().unwrap_or("");
-            self.compiled_pattern = Some(Arc::new(parse_pattern(pattern_str)?));
+            let compiled = parse_pattern(pattern_str)?;
+            self.prepared_pattern = Some(Arc::new(PreparedPattern::new(&compiled)));
         }
+        Ok(self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above"))
+    }
 
-        let pattern = self
-            .compiled_pattern
-            .as_ref()
-            .expect("compiled_pattern was set on the line above");
-        execute_pattern_with_unit(pattern, &self.events, count_all, self.timestamp_unit)
+    /// Compiles the pattern and executes it against the sorted event stream.
+    ///
+    /// When `trust_seen` is `true` (FFI callbacks, where every push updates
+    /// `seen_conditions`), skips scanning `events` on impossible groups in O(1);
+    /// direct Rust callers recompute `seen` from `events` so direct `pub events`
+    /// mutation remains exact.
+    fn execute(&mut self, count_all: bool, trust_seen: bool) -> Result<MatchResult, PatternError> {
+        let seen = if trust_seen {
+            self.seen_conditions
+        } else {
+            self.events.iter().fold(0u32, |acc, e| acc | e.conditions)
+        };
+        if self.pattern_slot != 0
+            && let Some(entry) = get_interned_pattern(self.pattern_slot)
+        {
+            if let Some(early) =
+                entry
+                    .prepared
+                    .fast_short_circuit(seen, self.events.len(), count_all)
+            {
+                return Ok(early);
+            }
+            sort_events(&mut self.events);
+            return execute_prepared_with_unit(
+                &entry.prepared,
+                &self.events,
+                count_all,
+                self.timestamp_unit,
+            );
+        }
+        self.prepare()?;
+        let prepared = self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above");
+        if let Some(early) = prepared.fast_short_circuit(seen, self.events.len(), count_all) {
+            return Ok(early);
+        }
+        sort_events(&mut self.events);
+        let prepared = self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above");
+        execute_prepared_with_unit(prepared, &self.events, count_all, self.timestamp_unit)
     }
 
     /// Executes `sequence_match` — returns true if the pattern matches.
@@ -179,7 +290,12 @@ impl SequenceState {
     ///
     /// Returns `PatternError` if the pattern string is invalid.
     pub fn finalize_match(&mut self) -> Result<bool, PatternError> {
-        Ok(self.execute(false)?.matched)
+        Ok(self.execute(false, false)?.matched)
+    }
+
+    /// FFI fast path for `sequence_match` trusting `seen_conditions` in O(1).
+    pub(crate) fn finalize_match_ffi(&mut self) -> Result<bool, PatternError> {
+        Ok(self.execute(false, true)?.matched)
     }
 
     /// Executes `sequence_count` — returns the number of non-overlapping matches.
@@ -188,7 +304,59 @@ impl SequenceState {
     ///
     /// Returns `PatternError` if the pattern string is invalid.
     pub fn finalize_count(&mut self) -> Result<i64, PatternError> {
-        Ok(i64::try_from(self.execute(true)?.count).unwrap_or(i64::MAX))
+        Ok(i64::try_from(self.execute(true, false)?.count).unwrap_or(i64::MAX))
+    }
+
+    /// FFI fast path for `sequence_count` trusting `seen_conditions` in O(1).
+    pub(crate) fn finalize_count_ffi(&mut self) -> Result<i64, PatternError> {
+        Ok(i64::try_from(self.execute(true, true)?.count).unwrap_or(i64::MAX))
+    }
+
+    /// Executes `sequence_match_events`, writing matched step timestamps into
+    /// `out` so the FFI finalize loop can reuse one buffer across all groups.
+    pub(crate) fn finalize_events_into(
+        &mut self,
+        out: &mut Vec<i64>,
+        trust_seen: bool,
+    ) -> Result<(), PatternError> {
+        let seen = if trust_seen {
+            self.seen_conditions
+        } else {
+            self.events.iter().fold(0u32, |acc, e| acc | e.conditions)
+        };
+        if self.pattern_slot != 0
+            && let Some(entry) = get_interned_pattern(self.pattern_slot)
+        {
+            if entry
+                .prepared
+                .events_guaranteed_empty(seen, self.events.len())
+            {
+                out.clear();
+                return Ok(());
+            }
+            sort_events(&mut self.events);
+            return execute_prepared_events_into(
+                &entry.prepared,
+                &self.events,
+                self.timestamp_unit,
+                out,
+            );
+        }
+        self.prepare()?;
+        let prepared = self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above");
+        if prepared.events_guaranteed_empty(seen, self.events.len()) {
+            out.clear();
+            return Ok(());
+        }
+        sort_events(&mut self.events);
+        let prepared = self
+            .prepared_pattern
+            .as_deref()
+            .expect("prepared_pattern was set on the line above");
+        execute_prepared_events_into(prepared, &self.events, self.timestamp_unit, out)
     }
 
     /// Executes `sequence_match_events` — returns timestamps of matched `(?N)` steps.
@@ -201,18 +369,9 @@ impl SequenceState {
     ///
     /// Returns `PatternError` if the pattern string is invalid.
     pub fn finalize_events(&mut self) -> Result<Vec<i64>, PatternError> {
-        sort_events(&mut self.events);
-
-        if self.compiled_pattern.is_none() {
-            let pattern_str = self.pattern_str.as_deref().unwrap_or("");
-            self.compiled_pattern = Some(Arc::new(parse_pattern(pattern_str)?));
-        }
-
-        let pattern = self
-            .compiled_pattern
-            .as_ref()
-            .expect("compiled_pattern was set on the line above");
-        execute_pattern_events_with_unit(pattern, &self.events, self.timestamp_unit)
+        let mut out = Vec::new();
+        self.finalize_events_into(&mut out, false)?;
+        Ok(out)
     }
 }
 
@@ -483,17 +642,17 @@ mod tests {
         b.update(make_event(200, &[false, true]));
 
         a.combine_in_place(&b);
-        // a already had a pattern, so its compiled form is kept (dropping it
+        // a already had a pattern, so its prepared form is kept (dropping it
         // would still give the right answer, but recompile for no reason).
-        assert!(a.compiled_pattern.is_some());
+        assert!(a.prepared_pattern.is_some());
         assert!(a.finalize_match().unwrap());
 
-        // API-1: `combine` preserves `compiled_pattern` just like `combine_in_place`.
+        // API-1: `combine` preserves `prepared_pattern` just like `combine_in_place`.
         let combined = a.combine(&b);
-        assert!(combined.compiled_pattern.is_some());
+        assert!(combined.prepared_pattern.is_some());
         let empty = SequenceState::new();
         let from_other = empty.combine(&a);
-        assert!(from_other.compiled_pattern.is_some());
+        assert!(from_other.prepared_pattern.is_some());
         assert!(from_other.has_valid_row);
     }
 
@@ -511,6 +670,12 @@ mod tests {
         a.combine_in_place(&b);
         // Should have all 3 events, not just b's
         assert_eq!(a.events.len(), 3);
+    }
+
+    #[test]
+    fn test_sequence_state_layout_with_smallvec_union() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<SequenceState>(), 72);
     }
 
     #[test]
@@ -949,5 +1114,91 @@ mod proptests {
             let matched = state.finalize_match().unwrap();
             prop_assert!(!matched);
         }
+    }
+
+    #[test]
+    fn interned_pattern_slot_combine_short_circuits_and_direct_events_push() {
+        use crate::pattern::executor::intern_pattern;
+
+        let compiled = parse_pattern("(?1)(?t>=1)(?2)").unwrap();
+        let (slot, _) = intern_pattern("(?1)(?t>=1)(?2)", &compiled).unwrap();
+        assert_ne!(slot, 0);
+
+        // Combine interned states without any Arc allocation (Nanos unit too).
+        let mut a = SequenceState::new();
+        a.pattern_slot = slot;
+        a.timestamp_unit = TimestampUnit::Nanos;
+        a.update(Event::new(1, 0b01));
+
+        let mut b = SequenceState::new();
+        b.pattern_slot = slot;
+        b.timestamp_unit = TimestampUnit::Nanos;
+        b.update(Event::new(1_000_000_001, 0b10));
+
+        let mut combined_copy = a.combine(&b);
+        assert!(combined_copy.has_pattern());
+        assert!(combined_copy.pattern_str.is_none());
+        assert_eq!(combined_copy.pattern_text(), Some("(?1)(?t>=1)(?2)"));
+        assert!(combined_copy.finalize_match_ffi().unwrap());
+        assert_eq!(combined_copy.finalize_count_ffi().unwrap(), 1);
+
+        let mut fresh = SequenceState::new();
+        fresh.combine_in_place(&a);
+        fresh.combine_in_place(&b);
+        assert_eq!(fresh.pattern_slot, slot);
+        assert!(fresh.pattern_str.is_none());
+        let mut ev_buf = Vec::new();
+        fresh.finalize_events_into(&mut ev_buf, true).unwrap();
+        assert_eq!(ev_buf, vec![1, 1_000_000_001]);
+
+        // O(1) short-circuit: missing required condition / fewer events than
+        // min_events (single event with both bits set cannot fill two steps).
+        let mut one_ev = SequenceState::new();
+        one_ev.pattern_slot = slot;
+        one_ev.update(Event::new(10, 0b11));
+        assert!(!one_ev.finalize_match_ffi().unwrap());
+        assert_eq!(one_ev.finalize_count_ffi().unwrap(), 0);
+
+        // O(1) short-circuit on sequence_match_events when first_cond_bit is
+        // absent, and non-empty result when pattern starts with `.` (.(?1)).
+        let mut missing_first = SequenceState::new();
+        missing_first.pattern_slot = slot;
+        missing_first.update(Event::new(10, 0b10));
+        missing_first.update(Event::new(20, 0b10));
+        missing_first
+            .finalize_events_into(&mut ev_buf, true)
+            .unwrap();
+        assert_eq!(ev_buf, Vec::<i64>::new());
+
+        let dot_compiled = parse_pattern(".(?1)").unwrap();
+        let (dot_slot, _) = intern_pattern(".(?1)", &dot_compiled).unwrap();
+        let mut dot_state = SequenceState::new();
+        dot_state.pattern_slot = dot_slot;
+        dot_state.update(Event::new(10, 0b10));
+        dot_state.update(Event::new(20, 0b01));
+        dot_state.finalize_events_into(&mut ev_buf, true).unwrap();
+        assert_eq!(ev_buf, vec![20]);
+
+        // `.*` matches empty and counts every event when non-empty.
+        let any_compiled = parse_pattern(".*").unwrap();
+        let (any_slot, _) = intern_pattern(".*", &any_compiled).unwrap();
+        let mut any_empty = SequenceState::new();
+        any_empty.pattern_slot = any_slot;
+        assert!(any_empty.finalize_match_ffi().unwrap());
+        assert_eq!(any_empty.finalize_count_ffi().unwrap(), 0);
+        any_empty.update(Event::new(1, 0b01));
+        any_empty.update(Event::new(2, 0b01));
+        assert_eq!(any_empty.finalize_count_ffi().unwrap(), 2);
+
+        // Direct mutation of `pub events` bypassing `update()` still works via
+        // public `finalize_match()` / `finalize_count()` / `finalize_events()`.
+        let mut direct = SequenceState::new();
+        direct.set_pattern("(?1).*(?2)");
+        direct.events.push(Event::new(100, 0b01));
+        direct.events.push(Event::new(200, 0b10));
+        assert_eq!(direct.seen_conditions, 0);
+        assert!(direct.finalize_match().unwrap());
+        assert_eq!(direct.finalize_count().unwrap(), 1);
+        assert_eq!(direct.finalize_events().unwrap(), vec![100, 200]);
     }
 }

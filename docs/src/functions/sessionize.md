@@ -13,7 +13,7 @@ sessionize(timestamp TIMESTAMP, gap INTERVAL) -> BIGINT
 
 | Parameter | Type | Description |
 |---|---|---|
-| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `gap` | `INTERVAL` | Maximum allowed inactivity gap between events in the same session |
 
 **Returns:** `BIGINT` -- the session ID (1-indexed, monotonically increasing within each partition).
@@ -96,18 +96,23 @@ raise an error).
 
 ### Timestamp types
 
-`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
-(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
+probed dynamically at load time) are all accepted via native overloads:
 
 - `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
 - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
   preserving exact sub-microsecond precision (`INTERVAL` gaps are scaled from
   microseconds to nanoseconds with saturating `u64` arithmetic).
+- `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively (avoiding
+  DuckDB's implicit-cast preference for `TIMESTAMP_NS`) and convert losslessly
+  to `i64` microseconds internally, preserving DuckDB's `±infinity` sentinels
+  and the full `±290,000`-year range (finite values outside signed 64-bit
+  microseconds raise a SQL error).
 - For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
   independent of the session time zone (casting to naive `TIMESTAMP` instead
   converts to local time, which can reorder events around a daylight-saving
   change).
-- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 

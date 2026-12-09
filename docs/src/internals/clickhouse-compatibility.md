@@ -80,7 +80,7 @@ Key differences:
 | Function name | camelCase | snake_case |
 | Session function | Not a built-in behavioral function | `sessionize` (used with `OVER`) |
 | Condition limit | 32 (`sequenceNextNode`: 64) | 32 |
-| Timestamp unit | Column units (seconds for `DateTime`) | Microseconds (`TIMESTAMP` / `TIMESTAMPTZ`) or nanoseconds (`TIMESTAMP_NS` / `TIMESTAMPTZ_NS`); `(?t)` thresholds in whole seconds |
+| Timestamp unit | Column units (seconds for `DateTime`) | Microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` converted to microseconds) or nanoseconds (`TIMESTAMP_NS` / `TIMESTAMPTZ_NS`); `(?t)` thresholds in whole seconds |
 
 The `sessionize` function has no direct ClickHouse equivalent. ClickHouse
 provides session analysis through different mechanisms.
@@ -275,7 +275,8 @@ Other differences:
    next value.
 
 8. **Units.** Windows are DuckDB `INTERVAL`s (month-based ones are rejected);
-   timestamps are microseconds (`TIMESTAMP` / `TIMESTAMPTZ`) or nanoseconds
+   timestamps are microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`,
+   `TIMESTAMP_S`, `TIMESTAMP_MS` converted to microseconds) or nanoseconds
    (`TIMESTAMP_NS` / `TIMESTAMPTZ_NS`), and `(?t op N)` thresholds are seconds
    with the elapsed time floored to whole seconds (`(?t==N)` means `[N, N+1)`).
    Gaps touching DuckDB's `±infinity` timestamps are computed exactly in `u64`.

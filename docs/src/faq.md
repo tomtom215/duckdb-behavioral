@@ -363,7 +363,7 @@ Memory is what bounds a group, and it is linear in the events of one group:
 | `sessionize` | O(1) per partition segment |
 | `retention` | O(1) -- a single `u32` bitmask |
 | `window_funnel`, `window_funnel_events`, `sequence_match`, `sequence_count`, `sequence_match_events` | O(n) -- 16 bytes per event |
-| `sequence_next_node` | O(n) -- 24 bytes per event plus the bytes of its value |
+| `sequence_next_node` | O(n) -- 24-byte `StoredEvent` (`<= 10 B` strings inline), plus external value bytes only for `> 10 B` values |
 
 Throughput, measured with Criterion.rs on the Rust aggregate state and end to
 end in SQL, is on the [Performance](./internals/performance.md) page.
@@ -384,17 +384,21 @@ Memory usage depends on the function category:
   rows with retention requires effectively zero additional memory.
 
 **Event-collecting functions** (linear memory proportional to group size):
-- `window_funnel`, `sequence_match`, `sequence_count`, `sequence_match_events`:
-  Store every event as a 16-byte `Event` struct. For a group with 10,000 events,
-  this requires approximately 160 KB.
-- `sequence_next_node`: Stores every event as a 24-byte record plus the bytes
-  of its value (a value equal to the previous event's is stored once). For a
-  group with 10,000 events, this requires approximately 240 KB plus the value
-  bytes.
+- `window_funnel`, `window_funnel_events`, `sequence_match`, `sequence_count`,
+  `sequence_match_events`: Store every event as a 16-byte `Event` struct (first
+  2 events inline in `SmallVec`). For a group with 10,000 events, this requires
+  approximately 160 KB.
+- `sequence_next_node`: Stores every event as a 24-byte `StoredEvent` record
+  (first 2 events inline in `SmallVec`) that stores strings up to 10 UTF-8
+  bytes directly inline, spilling only `> 10 B` values to a single byte buffer
+  per state (with adjacent equal values deduplicated). For a group with 10,000
+  events, this requires approximately 240 KB plus external bytes only for
+  values longer than 10 bytes.
 
 **Rule of thumb**: For event-collecting functions, estimate memory as
 `16 bytes * (events in largest group)` for most functions, or
-`24 bytes * (events in largest group)` plus the value bytes for `sequence_next_node`. The group is
+`24 bytes * (events in largest group)` plus external bytes for `> 10 B` values
+for `sequence_next_node`. The group is
 defined by `GROUP BY` for aggregate functions or `PARTITION BY` for `sessionize`.
 
 ### What happens if a single user has millions of events?
@@ -403,24 +407,25 @@ Memory scales linearly with the number of events in that group: a single user
 with 10 million events needs about 160 MB for the event-collecting functions
 (16 bytes per event). While finalizing, `sequence_*` patterns that use more
 than conditions and `.*` also need about 4 bytes per event (`u32` `NextTrue`
-index) plus two rolling bitsets (`n / 4` bytes) for `sequence_match`, or one bit
-per event per `(?N)`/`. ` step for `sequence_count` and `sequence_match_events`;
-patterns are capped at 1024 steps (and 64 KiB raw input). This memory is
-not counted against DuckDB's `memory_limit`; an allocation that fails raises
-an `out of memory` error instead of crashing.
+index, plus an `i32` difference buffer below `i32::MAX` events) plus two
+rolling bitsets (`n / 4` bytes) for `sequence_match`, or one bit per event per
+`(?N)`/`.` step for `sequence_count` and `sequence_match_events`; patterns are
+capped at 1024 steps (and 64 KiB raw input). This memory is not counted against
+DuckDB's `memory_limit`; an allocation that fails raises an `out of memory`
+error instead of crashing.
 
 Time is linear for `window_funnel`, `retention`, `sessionize`,
 `sequence_next_node`, and for `sequence_*` patterns built only from
 conditions and `.*` (adjacent conditions up to 1,024 steps use bit-parallel
 Shift-And). Other `sequence_*` patterns (time constraints, `.`,
 adjacent conditions mixed with `.*`) take O(s · n) worst-case time for `s`
-pattern steps after gap normalization and monotonic two-pointer gate cursors. With one group of 10 million events, `sequence_count` took 0.78–0.90 s
-for `(?1).*(?t<5)(?2).*(?3)` and for `(?1)(?t>=5)(?3)` (DuckDB 1.5.6, 3 runs
-each). Through v0.9.1 these patterns used a backtracking search that was
-quadratic when the pattern did not complete: 8.3–9.1 s at 32,000 events, and
-32–35 s for `sequence_match_events`. DuckDB's C API gives an aggregate no
-way to observe an interrupt, so a query cannot be cancelled while one group
-is being finalized.
+pattern steps after gap normalization and monotonic two-pointer gate cursors.
+With one group of 10 million events and a 3-step `sequence_*` pattern on
+DuckDB 2.0.1, finalize took 0.41–0.57 s (350 MB). Through v0.9.1 these patterns
+used a backtracking search that was quadratic when the pattern did not complete:
+8.3–9.1 s at 32,000 events, and 32–35 s for `sequence_match_events`. DuckDB's C
+API gives an aggregate no way to observe an interrupt, so a query cannot be
+cancelled while one group is being finalized.
 
 If you have users with extremely large event counts, consider pre-filtering to a
 relevant time window before applying behavioral functions:
@@ -545,11 +550,11 @@ shape (`window_funnel`, run by `scripts/crash-shapes.sh`):
 | `OVER (PARTITION BY g)` or `OVER (PARTITION BY 1)`, no `ORDER BY` | crash | crash | crash | ok | ok | ok | ok |
 | `OVER (PARTITION BY g ORDER BY ts)`, running or bounded frame | ok | ok | ok | ok | ok | ok | ok |
 
-On DuckDB 2.0.0 none of the shapes crashed for any of the eight functions
-(100,000 rows in one partition), and the seven event functions returned the
-same values as the plain aggregate. On 1.3.2 all eight functions crashed in the
-whole-partition shapes. On 2.0.0 CI asserts all eight functions on every
-crashing shape. The extension cannot work around this: it never sees
+On DuckDB 2.0.0 and 2.0.1 none of the shapes crashed for any of the eight
+functions (100,000 rows in one partition), and the seven event functions
+returned the same values as the plain aggregate. On 1.3.2 all eight functions
+crashed in the whole-partition shapes. On 2.0.1 CI asserts all eight functions
+on every crashing shape. The extension cannot work around this: it never sees
 the problem state array (see below). So on a release older than 2.0.0:
 
 - Drop `ORDER BY` from inside the call: every function sorts by timestamp itself.
@@ -586,40 +591,44 @@ Over a running frame (`OVER (ORDER BY ts)`) every row is a separate
 aggregate over all rows before it, so the event-collecting functions
 (`window_funnel`, `window_funnel_events`, the `sequence_*` functions,
 `sequence_next_node`) do work quadratic in the partition size. DuckDB also
-keeps about 2,048 of those frames in memory at once. For `window_funnel`
-over one 3-condition partition (DuckDB 1.5.6, one thread; a re-check on
-DuckDB 2.0.0 showed the same growth and the same peak memory, 1.24 GB at
-40,000 rows):
+keeps about 2,048 of those frames in memory at once. Measured on DuckDB 2.0.1
+LTS over one 40,000-row partition:
 
-| Rows in the partition | Time | Peak memory |
+| Query | Time | Peak memory |
 |---|---|---|
-| 10,000 | 0.74 s | 287 MB |
-| 20,000 | 2.5 s | 603 MB |
-| 40,000 | 11.1 s | 1.25 GB |
+| `window_funnel` over running frame `OVER (ORDER BY ts)` | 3.35 s | 712 MB |
+| `window_funnel` over bounded frame `ROWS 1000 PRECEDING` | 0.23 s | 80 MB |
+| `sessionize` / `retention` over running frame `OVER (ORDER BY ts)` | O(N log N) | ~48 MB (flat) |
 
 This is inherent to running frames through DuckDB's C API, which has no
 window-specific callback. Partition by user (`PARTITION BY user_id ORDER BY
 ts`) so each partition stays small, bound the frame (`ROWS BETWEEN 1000
 PRECEDING AND CURRENT ROW`; the cost is then proportional to rows times frame
-width), or use
-`GROUP BY` when one value per user is enough. `sessionize` is not affected:
-its state is a few integers.
+width), or use `GROUP BY` when one value per user is enough. Both `sessionize`
+and `retention` are constant-size exceptions: their states fit inline in 56 B
+and 24 B (`O(N log N)` segment-tree combine, flat ~48 MB RAM at 40,000 rows).
 
 ### Why does memory grow after `GROUP BY ... LIMIT`?
 
 When DuckDB stops a grouped scan early, for example `SELECT g, window_funnel_events(...)
 FROM t GROUP BY g LIMIT 10`, or when a query is interrupted or fails above the
 aggregate, it never destroys the aggregate states of the groups it did not
-reach. The events those states collected stay allocated until the process
-exits. This is DuckDB's behaviour for every aggregate that owns heap memory
-(the extension has no arena to put its states in), and valgrind attributes the
-loss to the unreached groups only: a full scan leaks nothing.
+reach. Any heap-allocated event buffers owned by those unreached states stay
+allocated until the process exits. This is DuckDB's behaviour for every
+aggregate that owns heap memory, and valgrind attributes the loss to the
+unreached groups only: a full scan leaks nothing.
 
-Measured on 300,000 groups of 10 events (DuckDB 2.0.0, one thread), ten
-`LIMIT 10` queries in one session lose about 77 MB each for
-`window_funnel_events` and `sequence_count` and about 136 MB each for
-`sequence_next_node`. If you need the first few groups, put an `ORDER BY` before
-the `LIMIT` (the scan then reaches every group), filter first
+Confirmed still present on DuckDB 2.0.1 LTS for spilled groups: on 300,000
+groups of 10 events, each `LIMIT 10` query leaks about 37 MB for
+`window_funnel_events` and `sequence_count` and about 124 MB for
+`sequence_next_node`. By contrast, all five aggregate states live inline in
+DuckDB's aggregate state arena (via `FfiState<T>`) and the event-collecting
+functions keep their first 2 events inline in `SmallVec`, so **`retention`**
+(`+0.01 MB`, 100% inline) and small 1–2 matching-event groups in
+`window_funnel` (`+0.01 MB`), `sequence_*`, and 1–2 event `<= 10 B`
+`sequence_next_node` groups (`+0.00 MB`) never spill to the Rust heap and leak
+nothing. If you need the first few groups over larger event histories, put an
+`ORDER BY` before the `LIMIT` (the scan then reaches every group), filter first
 (`WHERE user_id IN (...)`), or materialise the aggregate into a table and
 `LIMIT` that. A process that runs many such queries and lives long, such as a
 notebook, will grow.

@@ -41,4 +41,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "next_node"
+path = "fuzz_targets/next_node.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

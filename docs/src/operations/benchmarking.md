@@ -30,13 +30,14 @@ are microbenchmarks of update/combine/finalize, not end-to-end SQL queries:
 | `window_funnel_bench` | finalize, combine, `window_funnel_events` finalize | 100 million | 16 bytes/event |
 | `sequence_bench` | match, count, combine, time constraint | 100 million | 16 bytes/event |
 | `sort_bench` | reverse-ordered with jitter, presorted | 100 million | 16 bytes/event + clone |
-| `sequence_next_node_bench` | update, combine, realistic | 10 million | 24 bytes/event plus the value bytes |
+| `sequence_next_node_bench` | update, combine, realistic | 10 million | 24-byte `StoredEvent` (`<= 10 B` inline) + external value bytes |
 | `sequence_match_events_bench` | update, combine | 100 million | 16 bytes/event |
 
 ### Scale Limits
 
-Event-collecting functions store events in a `Vec<Event>` (16 bytes per
-event). At 100 million events, this requires 1.6 GB of memory. Criterion
+Event-collecting functions store events in a `SmallVec<[Event; 2]>` (first 2
+events inline, spilling to the heap at 16 bytes per event). At 100 million
+events, this requires 1.6 GB of memory. Criterion
 clones the data per iteration, requiring approximately 3.2 GB total. On
 a 21 GB system, 100 million is the practical maximum for event-collecting
 benchmarks.
@@ -46,8 +47,9 @@ O(1)-state functions (sessionize, retention) store no per-event data.
 currently capped at 100 million (a 1-billion run was measured once, in
 PERF.md Session 4).
 
-`sequence_next_node` stores a 24-byte record per event plus the bytes of its
-value, which lowers the maximum feasible scale below the 16-byte-event
+`sequence_next_node` stores a 24-byte `StoredEvent` record per event (storing
+`<= 10 B` strings directly inline, plus external value bytes only for `> 10 B`
+values), which lowers the maximum feasible scale below the 16-byte-event
 functions.
 
 ## Running Benchmarks

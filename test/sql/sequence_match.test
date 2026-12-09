@@ -94,3 +94,44 @@ statement error
 SELECT sequence_count('(?1)(?', ts, is_view, is_cart) FROM click_events;
 ----
 invalid sequence pattern
+
+# Native TIMESTAMP_NS preserves nanosecond boundaries on (?t>=1)
+query II
+SELECT sequence_match('(?1)(?t>=1)(?2)', ts, a, b),
+       sequence_count('(?1)(?t>=1)(?2)', ts, a, b)
+FROM (VALUES
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, true, false),
+    ('2024-01-01 00:00:01.000000000'::TIMESTAMP_NS, false, true)) t(ts, a, b);
+----
+false	0
+
+query II
+SELECT sequence_match('(?1)(?t>=1)(?2)', ts, a, b),
+       sequence_count('(?1)(?t>=1)(?2)', ts, a, b)
+FROM (VALUES
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, true, false),
+    ('2024-01-01 00:00:01.000000001'::TIMESTAMP_NS, false, true)) t(ts, a, b);
+----
+true	1
+
+# Native TIMESTAMPTZ
+query II
+SELECT sequence_match('(?1).*(?2)', ts, a, b),
+       sequence_count('(?1).*(?2)', ts, a, b)
+FROM (VALUES
+    ('2024-01-01 00:00:00+00'::TIMESTAMPTZ, true, false),
+    ('2024-01-01 00:05:00+00'::TIMESTAMPTZ, false, true)) t(ts, a, b);
+----
+true	1
+
+# Native DATE, TIMESTAMP_S, and TIMESTAMP_MS outside the TIMESTAMP_NS range (1600..2300)
+query III
+SELECT
+    sequence_match('(?1)(?t>=86400)(?2)', d, a, b),
+    sequence_match('(?1)(?t>=86400)(?2)', ts_s, a, b),
+    sequence_count('(?1)(?t>=86400)(?2)', ts_ms, a, b)
+FROM (VALUES
+    (DATE '1600-01-01', '1600-01-01 00:00:00'::TIMESTAMP_S, '2300-01-01 00:00:00.000'::TIMESTAMP_MS, true, false),
+    (DATE '1600-01-02', '1600-01-02 00:00:00'::TIMESTAMP_S, '2300-01-02 00:00:00.000'::TIMESTAMP_MS, false, true)) t(d, ts_s, ts_ms, a, b);
+----
+true	true	1

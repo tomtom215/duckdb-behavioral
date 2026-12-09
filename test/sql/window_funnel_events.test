@@ -82,3 +82,55 @@ SELECT window_funnel_events(INTERVAL '1 hour', 'strict_typo', ts, event = 'view'
 FROM funnel_ts_events;
 ----
 unknown mode 'strict_typo'
+
+# Native TIMESTAMP_NS returns TIMESTAMP_NS[] with sub-microsecond timestamps preserved
+query I
+SELECT window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b')
+       = ['2024-01-01 00:00:00.000000001'::TIMESTAMP_NS,
+          '2024-01-01 00:00:00.000000400'::TIMESTAMP_NS]
+   AND typeof(window_funnel_events(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b'))
+       = typeof([]::TIMESTAMP_NS[])
+FROM (VALUES
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'a'),
+    ('2024-01-01 00:00:00.000000400'::TIMESTAMP_NS, 'b')) t(ts, e);
+----
+true
+
+# Native TIMESTAMPTZ returns TIMESTAMPTZ[]
+query I
+SELECT window_funnel_events(INTERVAL '1 hour', ts, e = 'a', e = 'b')
+       = ['2024-01-01 00:00:00+00'::TIMESTAMPTZ,
+          '2024-01-01 00:10:00+00'::TIMESTAMPTZ]
+   AND typeof(window_funnel_events(INTERVAL '1 hour', ts, e = 'a', e = 'b'))
+       = typeof([]::TIMESTAMPTZ[])
+FROM (VALUES
+    ('2024-01-01 00:00:00+00'::TIMESTAMPTZ, 'a'),
+    ('2024-01-01 00:10:00+00'::TIMESTAMPTZ, 'b')) t(ts, e);
+----
+true
+
+# Native DATE, TIMESTAMP_S, and TIMESTAMP_MS return TIMESTAMP[] across 1600..2300
+query II
+SELECT CAST(window_funnel_events(INTERVAL '2 days', d, e = 'a', e = 'b') AS VARCHAR),
+       typeof(window_funnel_events(INTERVAL '2 days', d, e = 'a', e = 'b')) = typeof([]::TIMESTAMP[])
+FROM (VALUES
+    (DATE '1600-01-01', 'a'),
+    (DATE '1600-01-02', 'b'),
+    (DATE '2300-01-01', 'c')) t(d, e);
+----
+['1600-01-01 00:00:00', '1600-01-02 00:00:00']	true
+
+query II
+SELECT window_funnel_events(INTERVAL '2 days', ts_s, e = 'a', e = 'b')
+       = ['2300-01-01 00:00:00'::TIMESTAMP, '2300-01-02 00:00:00'::TIMESTAMP]
+   AND typeof(window_funnel_events(INTERVAL '2 days', ts_s, e = 'a', e = 'b'))
+       = typeof([]::TIMESTAMP[]),
+       window_funnel_events(INTERVAL '2 days', ts_ms, e = 'a', e = 'b')
+       = ['2300-01-01 00:00:00.250'::TIMESTAMP, '2300-01-02 00:00:00.500'::TIMESTAMP]
+   AND typeof(window_funnel_events(INTERVAL '2 days', ts_ms, e = 'a', e = 'b'))
+       = typeof([]::TIMESTAMP[])
+FROM (VALUES
+    ('2300-01-01 00:00:00'::TIMESTAMP_S, '2300-01-01 00:00:00.250'::TIMESTAMP_MS, 'a'),
+    ('2300-01-02 00:00:00'::TIMESTAMP_S, '2300-01-02 00:00:00.500'::TIMESTAMP_MS, 'b')) t(ts_s, ts_ms, e);
+----
+true	true

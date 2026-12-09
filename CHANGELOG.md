@@ -12,28 +12,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Upgrades the extension to `quack-rs 0.21.0`, `quack-rs-tools 0.21.0`, and
 `libduckdb-sys 1.20001.0` targeting DuckDB v2.0.1 LTS (*Cyanoptera*), while
 preserving single-binary `C_STRUCT v1.2.0` compatibility back to DuckDB v1.3.2.
-Adds native nanosecond timestamp support (`TIMESTAMP_NS` on all releases and
-dynamically runtime-probed `TIMESTAMPTZ_NS` on DuckDB 2.0+ — 794 SQL overloads
-on DuckDB 1.x / 1,048 on DuckDB 2.0+); fixes silent correctness bugs in
-`sessionize`, 1-step `window_funnel_events`, and `NULL`-timestamp configuration
-validation; hardens FFI soundness and pattern-engine DoS resistance to
-`O(s · n)` worst-case time; and upgrades the CI pipeline with Miri, ASan/LSan,
-PR fuzz smoke, Windows CI testing, and `fuzz/` `cargo-deny` auditing.
+Adds native timestamp overloads for `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all releases), and dynamically runtime-probed `TIMESTAMPTZ_NS`
+on DuckDB 2.0+ (**1,556** SQL overloads on DuckDB 1.x / **1,810** on DuckDB
+2.0+); speeds up `sequence_next_node` by **1.64x** vs v0.11.0 (**3.42x** on
+tiny 2-row groups) via 10-byte inline `StoredEvent` values and
+`SmallVec<[StoredEvent; 2]>`; fixes silent correctness bugs in `sessionize`,
+1-step `window_funnel_events`, and `NULL`-timestamp configuration validation;
+hardens FFI soundness and pattern-engine DoS resistance to `O(s · n)`
+worst-case time; and upgrades CI with Miri, ASan/LSan, 4-target PR fuzz smoke,
+Windows testing, and `fuzz/` `cargo-deny` auditing.
 
 ### Added
 
-- **Native nanosecond timestamps (`TIMESTAMP_NS` + dynamic `TIMESTAMPTZ_NS`)**:
-  All 7 timestamp-taking functions (`sessionize`, `window_funnel`,
+- **Native nanosecond and coarser timestamp overloads (`DATE`, `TIMESTAMP_S`,
+  `TIMESTAMP_MS`, `TIMESTAMP_NS`, and dynamic `TIMESTAMPTZ_NS`)**: All 7
+  timestamp-taking functions (`sessionize`, `window_funnel`,
   `window_funnel_events`, `sequence_match`, `sequence_count`,
-  `sequence_match_events`, `sequence_next_node`) now accept `TIMESTAMP_NS`
-  natively on DuckDB 1.3.2+ and `TIMESTAMPTZ_NS` on DuckDB 2.0+ (probed
-  dynamically at load time via `LogicalType::try_new(TypeId::TimestampTzNs)`
-  using only stable C API slots). `window_funnel_events` and
-  `sequence_match_events` return `TIMESTAMP_NS[]` / `TIMESTAMPTZ_NS[]` matching
-  their input column type. Sub-microsecond precision is preserved end-to-end
-  with saturating `u64` scaling of `INTERVAL` microseconds (`× 1_000`),
-  `1_000_000_000` ticks/sec for sequence `(?t)` constraints, and zero overhead
-  on the microsecond (`TIMESTAMP` / `TIMESTAMPTZ`) hot path.
+  `sequence_match_events`, `sequence_next_node`) now register native overloads
+  for 6 timestamp types on DuckDB 1.x (`TIMESTAMP`, `TIMESTAMPTZ`,
+  `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` — **1,556** total
+  overloads) and 7 on DuckDB 2.0+ (adding `TIMESTAMPTZ_NS`, probed dynamically
+  at load time via `LogicalType::try_new(TypeId::TimestampTzNs)` using only
+  stable C API slots — **1,810** total overloads):
+  - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` preserve exact sub-microsecond
+    precision end-to-end with saturating `u64` scaling of `INTERVAL`
+    microseconds (`× 1_000`), `1_000_000_000` ticks/sec for sequence `(?t)`
+    constraints, `TIMESTAMP_NS[]` / `TIMESTAMPTZ_NS[]` returns on `*_events`
+    functions, and zero overhead on the microsecond hot path.
+  - `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively rather
+    than relying on implicit casts (which DuckDB's binder would otherwise route
+    to `TIMESTAMP_NS` because `TargetTypeCost(TIMESTAMP_NS) = 119 < 120`): they
+    convert losslessly to `i64` microseconds internally (preserving DuckDB's
+    `±infinity` sentinels and full `±290,000`-year range, raising an explicit
+    SQL error on finite overflow) and return `TIMESTAMP[]` on
+    `window_funnel_events` and `sequence_match_events` for v0.11.0 backward
+    compatibility.
+- **Fourth fuzz target (`next_node`)**: Added `fuzz/fuzz_targets/next_node.rs`
+  covering `sequence_next_node` (all directions, bases, inline/external value
+  lengths, and combine-tree invariance) and expanded `funnel` and `sequence`
+  fuzz targets to cover nanosecond units and full mode/pattern spaces. All 4
+  targets (`parse`, `sequence`, `funnel`, `next_node`) now run in CI's
+  `fuzz-smoke` job.
 
 ### Fixed
 
@@ -68,11 +88,21 @@ PR fuzz smoke, Windows CI testing, and `fuzz/` `cargo-deny` auditing.
     inline `< 12 B` strings and 32-bit `wasm32` pointer padding.
   - Non-UTF-8 `VARCHAR` config and value columns now surface explicit SQL errors
     via `VectorReader::try_read_str` instead of silently becoming `""`.
-  - OOM error paths use non-allocating `&'static str` messages, `finalize`
+  - OOM error paths use non-allocating `&'static str` / `Cow::Borrowed`
+    messages (including `PatternError::message` in `src/pattern/`), `finalize`
     errors in `sequence_*` return immediately, failed-init states in
     `window_funnel_events` / `sequence_match_events` emit `NULL`, and all LIST
     outputs route through `quack_rs::vector::ListBuilder` with explicit bounds
     and null-pointer guards.
+  - Guarded empty-source `combine` in `SequenceState` and FFI combine callbacks
+    so combining an empty state into an inline `SmallVec` never triggers a
+    spurious heap allocation.
+- **SQL error-message polish**: Shared `quote_truncated` truncates invalid
+  user-supplied patterns, modes, directions, and bases at 60 UTF-8 scalar
+  values so megabyte-long arguments cannot flood error output; negative
+  interval errors report the offending span (`INTERVAL <N> seconds/microseconds`);
+  and finite `DATE`/`TIMESTAMP_S`/`TIMESTAMP_MS` values outside signed 64-bit
+  microseconds report a clear range-overflow SQL error.
 - **32-bit / WASM parser overflow & raw pattern size cap (`WASM-1`)**:
   `parse_number` now accumulates in `u64` (identical on 32-bit and 64-bit),
   caps condition indices to `1..=32`, and rejects raw pattern strings larger than
@@ -88,8 +118,10 @@ PR fuzz smoke, Windows CI testing, and `fuzz/` `cargo-deny` auditing.
     searches with monotonic `O(n)` two-pointer gate cursors (`O(s · n)`
     worst-case time with zero integer division in the hot cursor loop).
   - `sequence_match` uses rolling 2-buffer feasibility (`O(n / 8)` bitset RAM
-    regardless of pattern length) with early-exit on empty levels and compact
-    `u32` `NextTrue` tables (`4 B/event`).
+    regardless of pattern length) with early-exit on empty levels, compact
+    `u32` `NextTrue` tables (`4 B/event`), and `DeltaBuf` choosing `Vec<i32>`
+    below `i32::MAX` events (halving peak difference-array scratch memory from
+    `80 MB` to `40 MB` at 10M events).
 - **`SequenceState::combine` compiled-pattern retention (`API-1`)**: Preserves
   the cached `Arc<CompiledPattern>` when combining states.
 
@@ -121,17 +153,62 @@ PR fuzz smoke, Windows CI testing, and `fuzz/` `cargo-deny` auditing.
     all conditions are already set, and stack-buffered `finalize_into`.
   - `window_funnel` / `window_funnel_events` specialize `Scan` / `StepPath` over
     `N ∈ {4, 8, 16, 32}` (shrinking per-group stack zeroing for 1–4 step funnels
-    from 17.4 KB to 320 B) and reuse `Matcher` scratch buffers across timestamp
-    groups in `strict_once`.
+    from 17.4 KB to 320 B), reuse `Matcher` scratch buffers across timestamp
+    groups, and collapse non-candidate spans in `strict_once` (cutting a 5M-row
+    same-timestamp burst from `0.856 s` to `0.444 s`, `1.93x`).
   - `sequence_match_events` runs lightweight forward reachability first,
     avoiding multi-level feasibility allocation when no chain (or only step 0)
     is reached.
-  - `sequence_next_node` stores values in `String` with zero-copy `finalize_str()`
-    (feeding `quack-rs 0.21.0` inline `<= 12 B` `write_varchar`) and batches
-    updates with `states.run_end`.
-- **CI/CD & supply-chain hardening**:
+  - `sequence_*` uses a lock-free-on-read process-wide pattern interner
+    (`[OnceLock<InternedPattern>; 256]` for patterns `<= 128 B`, storing only a
+    `pattern_slot: u16` inside `SequenceState`'s existing trailing padding with
+    zero cross-core `Arc` atomic RMWs) backed by an 8-slot thread-local MRU
+    cache (`<= 1,024 B` patterns) and `Arc` fallback for longer/overflow
+    patterns, pre-normalized `PreparedPattern` with `seen_conditions: u32` O(1)
+    impossible-group short-circuits (same 80 B `FfiState`), stack-inline
+    `SmallVec` scratch buffers inside `Matcher`, and reusable finalize
+    `Vec<i64>` buffers in `window_funnel_events` and `sequence_match_events`
+    (`1.21x–1.59x` faster on `sequence_*` over ClickBench's 10M real rows /
+    1.53M users; `1.14x–1.29x` faster on 10M-row / 100k-group in-memory SQL).
+    `WindowFunnelState` similarly packs `seen_conditions: u32` (same 72 B
+    `FfiState`) for O(1) 0/1-step exits and `stop_at` early stops,
+    `SequenceNextNodeState` packs `has_anchor: bool` (same 104 B `FfiState`) for
+    O(1) anchor-less exits, and `window_funnel`/`sequence_*`/`retention` keep
+    non-matching rows strictly read-only.
+  - `sequence_next_node` stores `<= 10 B` UTF-8 values directly inline inside
+    its 24-byte `Copy` `StoredEvent` record (spilling only `> 10 B` values to
+    its per-state `String` buffer with adjacent deduplication), keeps the first
+    2 events inline in `SmallVec<[StoredEvent; 2]>` (`SequenceNextNodeState` =
+    96 B, `FfiState` = 104 B), replaces full `O(N log N)` sorting in
+    `finalize_str()` with `O(N)` anchor + top-K selection across all 6 valid
+    `(Direction, Base)` pairs (read-only zero-swap stack scan for `k <= 4`;
+    partition + `select_nth_unstable_by` for `k > 4`), emits zero-copy
+    `finalize_str()` (feeding `quack-rs 0.21.0` inline `<= 12 B`
+    `write_varchar`), and batches updates with `states.run_end`. First-spill
+    growth jumps directly to 8 slots (`window_funnel` / `sequence_*`) or 16
+    slots (`sequence_next_node`) with exact `+1` OOM fallback. Measured on
+    DuckDB 2.0.1 LTS (`scripts/bench-sql.sh`, 10M rows in 100k groups, 4
+    threads): `window_funnel` drops to `0.498 s`, `sequence_count` to
+    `0.506 s`, `sequence_match_events` to `0.485 s`, and `sequence_next_node`
+    from `1.434 s` (`v0.11.0`) / `1.605 s` (`v0.12-pre`) to `0.771 s`
+    (`1.86x` vs v0.11.0), while 1M tiny 2-row `sequence_next_node` groups
+    improve `3.42x` (`0.978 s → 0.286 s`) and `LIMIT 10` RSS leak on 1–2 event
+    `<= 10 B` groups drops `+45.50 MB → +0.00 MB/query`.
+  - Enabled `smallvec`'s `union` feature and packed `SessionizeBoundaryState`
+    (`has_valid_ts: bool`, `Copy`) from 64 B to 48 B (`FfiState` = 56 B, single
+    64-byte cache line). All five `FfiState<T>` layouts live inline inside
+    DuckDB's aggregate state arena under `quack-rs`'s 256 B `INLINE_LIMIT`
+    (`24 / 56 / 72 / 80 / 104 B` on 64-bit, asserted by unit tests), dropping
+    small 1–2 matching-event `window_funnel` `LIMIT 10` RSS leaks from
+    `+22.77 MB` to `+0.01 MB/query`.
+- **CI/CD, scripts & supply-chain hardening**:
   - Added `windows-latest` to the `test` matrix, plus mandatory `miri`, `asan`
-    (ASan/LSan), `fuzz-smoke` (10s/target), and `fuzz/` `cargo-deny` gates.
+    (ASan/LSan), 4-target `fuzz-smoke` (10s/target, skipping redundant
+    `cargo-fuzz` reinstall when cached), and `fuzz/` `cargo-deny` gates.
+  - Updated `scripts/check.sh` (`QUACK_RS_REQUIRE_STRICT_ABI=1`,
+    `DUCKDB_DOWNLOAD_LIB=0` for doc-tests and rustdoc, `fuzz/` `cargo-deny`),
+    `scripts/compat-check.sh` (`1,556` / `1,810` overload assertions), and
+    `scripts/crash-shapes.sh` (5,000-row input table).
   - Hardened `deny.toml` (`all-features = true`, `unmaintained = "all"`,
     `unsound = "all"`, `yanked = "deny"`, `unused-allowed-license = "deny"`,
     `wildcards = "deny"`) and added dedicated `fuzz/deny.toml`.

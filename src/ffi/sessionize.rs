@@ -5,8 +5,9 @@
 //!
 //! `sessionize` is registered as a plain aggregate function set via
 //! [`quack_rs::aggregate::AggregateFunctionSetBuilder`]: one overload per
-//! supported timestamp type (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and
-//! dynamically `TIMESTAMPTZ_NS` on `DuckDB` 2.0+), all taking `(ts, INTERVAL)`
+//! supported timestamp type (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`,
+//! `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, and dynamically `TIMESTAMPTZ_NS` on
+//! `DuckDB` 2.0+), all taking `(ts, INTERVAL)`
 //! (the other modules add one overload per condition count). `DuckDB`'s
 //! windowing machinery drives any aggregate through the same
 //! update/combine/finalize callbacks when it appears in an `OVER` clause —
@@ -20,21 +21,36 @@
 //! `duckdb_aggregate_function_set_special_handling`). See `LESSONS.md` for
 //! context on the original decision.
 
+use super::TimestampInputKind;
 use super::view::{Combine, Finalize, I64Kind, States, Update};
-use crate::common::config::invalid_interval_message;
-use crate::common::timestamp::{TimestampUnit, interval_to_micros};
+use crate::common::config::{
+    invalid_interval_message, negative_interval_message, timestamp_overflow_message,
+};
+use crate::common::timestamp::interval_to_micros;
 use crate::sessionize::SessionizeBoundaryState;
 use quack_rs::aggregate::{AggregateFunctionSetBuilder, AggregateOverloadBuilder};
 use quack_rs::connection::Registrar;
 use quack_rs::error::ExtensionError;
+use quack_rs::interval::DuckInterval;
 use quack_rs::types::TypeId;
+
+/// Error when rows arrive out of ascending timestamp order inside one state
+/// (e.g. `ORDER BY ts DESC` or ordering by another column).
+const SESSIONIZE_UPDATE_ORDER_ERROR: &str = "sessionize: rows must arrive in ascending timestamp order (got a timestamp \
+     earlier than the previous row); use OVER ([PARTITION BY ...] ORDER BY <timestamp_col> ASC)";
+
+/// Error when two partial states are combined out of ascending timestamp order
+/// (typical of calling `sessionize` as a plain `GROUP BY` aggregate without `OVER`).
+const SESSIONIZE_COMBINE_ORDER_ERROR: &str = "sessionize: segments must be combined in ascending timestamp order; \
+     sessionize is a window function and cannot be used as a plain GROUP BY \
+     aggregate — use OVER ([PARTITION BY ...] ORDER BY <timestamp_col> ASC)";
 
 impl quack_rs::aggregate::AggregateState for SessionizeBoundaryState {}
 
 /// Registers the `sessionize` function with `DuckDB`.
 ///
 /// Signature:
-/// `sessionize(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS, INTERVAL) → BIGINT`
+/// `sessionize(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS | DATE | TIMESTAMP_S | TIMESTAMP_MS, INTERVAL) → BIGINT`
 ///
 /// Used as a window function:
 /// ```sql
@@ -51,13 +67,18 @@ pub fn register_sessionize<R: Registrar>(
     ts_types: &[TypeId],
 ) -> Result<(), ExtensionError> {
     // One overload per supported timestamp type: TIMESTAMP / TIMESTAMPTZ use
-    // microsecond ticks, TIMESTAMP_NS / TIMESTAMPTZ_NS use nanosecond ticks.
+    // microsecond ticks, TIMESTAMP_NS / TIMESTAMPTZ_NS use nanosecond ticks,
+    // and DATE / TIMESTAMP_S / TIMESTAMP_MS convert checked values to micros.
     let builder = ts_types.iter().copied().fold(
         AggregateFunctionSetBuilder::new("sessionize").returns(TypeId::BigInt),
         |set, ts| {
-            let update_fn: quack_rs::aggregate::UpdateFn = match super::timestamp_unit_for(ts) {
-                TimestampUnit::Micros => state_update,
-                TimestampUnit::Nanos => state_update_ns,
+            let update_fn: quack_rs::aggregate::UpdateFn = match super::timestamp_input_kind_for(ts)
+            {
+                TimestampInputKind::Micros => state_update,
+                TimestampInputKind::Nanos => state_update_ns,
+                TimestampInputKind::Date => state_update_date,
+                TimestampInputKind::Seconds => state_update_s,
+                TimestampInputKind::Millis => state_update_ms,
             };
             set.overload(
                 AggregateOverloadBuilder::new()
@@ -80,35 +101,129 @@ pub fn register_sessionize<R: Registrar>(
 // SAFETY (the callbacks below): DuckDB calls each with the handles the
 // `Update`, `Combine` and `Finalize` constructors require, for the aggregate
 // registered in `register_sessionize`: `FfiState<SessionizeBoundaryState>`
-// states, arguments (TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS,
-// INTERVAL), a BIGINT result.
+// states, arguments (registered timestamp type, INTERVAL), a BIGINT result.
 quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
-    update(call, TimestampUnit::Micros);
+    update(call, TimestampInputKind::Micros);
 });
 
 quack_rs::aggregate_update_callback!(state_update_ns, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
-    update(call, TimestampUnit::Nanos);
+    update(call, TimestampInputKind::Nanos);
 });
 
-/// `update`: adds each row's timestamp (in `unit` ticks) to its state.
+quack_rs::aggregate_update_callback!(state_update_date, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
+    update(call, TimestampInputKind::Date);
+});
+
+quack_rs::aggregate_update_callback!(state_update_s, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
+    update(call, TimestampInputKind::Seconds);
+});
+
+quack_rs::aggregate_update_callback!(state_update_ms, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SessionizeBoundaryState>::from_raw(info, input, states) };
+    update(call, TimestampInputKind::Millis);
+});
+
+/// Validates a `sessionize` gap `INTERVAL` into non-negative microseconds.
 #[inline]
-fn update(call: Update<SessionizeBoundaryState>, unit: TimestampUnit) {
+fn validate_gap_interval(gap: DuckInterval) -> Result<i64, String> {
+    match interval_to_micros(gap.months, gap.days, gap.micros) {
+        Some(us) if us >= 0 => Ok(us),
+        Some(us) => Err(negative_interval_message("sessionize", "gap", us)),
+        None => Err(invalid_interval_message("sessionize", "gap", gap.months)),
+    }
+}
+
+/// `update`: adds each row's timestamp to its state.
+#[inline]
+fn update(call: Update<SessionizeBoundaryState>, kind: TimestampInputKind) {
     let Update {
         info,
         chunk,
         mut states,
     } = call;
-    // SAFETY: column 0 is registered as TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS,
-    // or TIMESTAMPTZ_NS.
-    let timestamps = unsafe { chunk.timestamps(0) };
+    let unit = kind.unit();
+    // SAFETY: column 0 is registered with the timestamp type matching `kind`.
+    let timestamps = unsafe { chunk.timestamp_column(0, kind) };
     // SAFETY: column 1 is registered as INTERVAL.
     let gaps = unsafe { chunk.intervals(1) };
 
-    for i in 0..chunk.rows() {
+    // Fast path: when every row in the chunk carries the exact same non-NULL
+    // interval (the common SQL `INTERVAL '...'` literal), validate it once
+    // instead of 2,048 times per chunk.
+    let uniform_threshold = match gaps.uniform_interval() {
+        Some(gap) => match validate_gap_interval(gap) {
+            Ok(us) => Some(us),
+            Err(msg) => {
+                info.set_error(&msg);
+                return;
+            }
+        },
+        None => None,
+    };
+
+    // Hot path: uniform valid gap + flat all-valid microsecond/nanosecond
+    // timestamps. Iterates per run of equal state pointers (`states.run_end`).
+    if let (Some(threshold_us), Some(ts_slice)) =
+        (uniform_threshold, timestamps.as_raw_slice_if_all_valid())
+    {
+        let mut start = 0;
+        while start < chunk.rows() {
+            let end = states.run_end(start);
+            let run = start..end;
+            start = end;
+            let Some(state) = states.get_mut(run.start) else {
+                continue;
+            };
+            state.timestamp_unit = unit;
+            state.threshold_us = threshold_us;
+            for &timestamp_us in &ts_slice[run] {
+                if state.last_ts().is_some_and(|prev| timestamp_us < prev) {
+                    info.set_error(SESSIONIZE_UPDATE_ORDER_ERROR);
+                    return;
+                }
+                state.update(timestamp_us);
+            }
+        }
+        return;
+    }
+
+    update_fallback(
+        &info,
+        chunk.rows(),
+        &mut states,
+        &timestamps,
+        &gaps,
+        uniform_threshold,
+        unit,
+    );
+}
+
+/// Fallback per-row update path for nullable/varying gaps or converted
+/// (`DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`) / nullable timestamps.
+fn update_fallback(
+    info: &quack_rs::aggregate::AggregateFunctionInfo,
+    rows: usize,
+    states: &mut States<SessionizeBoundaryState>,
+    timestamps: &super::view::TimestampColumn,
+    gaps: &super::view::Intervals,
+    uniform_threshold: Option<i64>,
+    unit: crate::common::timestamp::TimestampUnit,
+) {
+    let gap_slice = if uniform_threshold.is_none() {
+        gaps.as_slice_if_all_valid()
+    } else {
+        None
+    };
+    for i in 0..rows {
         let Some(state) = states.get_mut(i) else {
             continue;
         };
@@ -117,24 +232,31 @@ fn update(call: Update<SessionizeBoundaryState>, unit: TimestampUnit) {
         // Validate any non-NULL gap even on NULL-timestamp rows (CORR-3), so
         // month-based, overflowing, or negative intervals cannot slip past
         // silently.
-        let threshold_us = match gaps.get(i) {
-            None => None,
-            Some(gap) => match interval_to_micros(gap.months, gap.days, gap.micros) {
-                Some(us) if us >= 0 => Some(us),
-                Some(_) => {
-                    info.set_error("sessionize: INTERVAL gap must be non-negative");
-                    return;
-                }
-                None => {
-                    info.set_error(&invalid_interval_message("sessionize", "gap", gap.months));
-                    return;
-                }
+        let threshold_us = match uniform_threshold {
+            Some(us) => Some(us),
+            None => match gap_slice.map_or_else(|| gaps.get(i), |s| Some(s[i])) {
+                None => None,
+                Some(gap) => match validate_gap_interval(gap) {
+                    Ok(us) => Some(us),
+                    Err(msg) => {
+                        info.set_error(&msg);
+                        return;
+                    }
+                },
             },
+        };
+
+        let timestamp_us = match timestamps.try_get(i) {
+            Ok(ts) => ts,
+            Err(type_name) => {
+                info.set_error(&timestamp_overflow_message("sessionize", type_name));
+                return;
+            }
         };
 
         // NULL timestamp or NULL gap: mark row NULL so finalize emits NULL
         // consistently and WindowSegmentTree combines stay associative (CORR-1).
-        let (Some(timestamp_us), Some(threshold_us)) = (timestamps.get(i), threshold_us) else {
+        let (Some(timestamp_us), Some(threshold_us)) = (timestamp_us, threshold_us) else {
             state.mark_null_row();
             continue;
         };
@@ -146,11 +268,8 @@ fn update(call: Update<SessionizeBoundaryState>, unit: TimestampUnit) {
         // timestamp (`ORDER BY ts DESC`, or another column); the gap check
         // would read every such step as a huge gap and open a session per
         // row, silently. Ties are fine.
-        if state.last_ts.is_some_and(|prev| timestamp_us < prev) {
-            info.set_error(
-                "sessionize: rows must arrive in ascending timestamp order; use \
-                 OVER (... ORDER BY <timestamp column>) with an ascending order",
-            );
+        if state.last_ts().is_some_and(|prev| timestamp_us < prev) {
+            info.set_error(SESSIONIZE_UPDATE_ORDER_ERROR);
             return;
         }
 
@@ -159,8 +278,8 @@ fn update(call: Update<SessionizeBoundaryState>, unit: TimestampUnit) {
 }
 
 // `target` is the LEFT (earlier) segment in DuckDB's segment tree, `source`
-// the RIGHT (later) one; `SessionizeBoundaryState::combine` preserves that
-// orientation (cross-boundary check, right-hand `current_row_null` wins).
+// the RIGHT (later) one; `SessionizeBoundaryState::combine_in_place` preserves
+// that orientation (cross-boundary check, right-hand `current_row_null` wins).
 quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, count| {
     // SAFETY: see above.
     let Combine {
@@ -174,16 +293,13 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
             // target ends was combined out of order (a plain GROUP BY, whose
             // thread-local states DuckDB merges in any order): an error, not a
             // silently different session count.
-            if let (Some(left_last), Some(right_first)) = (tgt.last_ts, src.first_ts)
+            if let (Some(left_last), Some(right_first)) = (tgt.last_ts(), src.first_ts())
                 && right_first < left_last
             {
-                info.set_error(
-                    "sessionize: rows must arrive in ascending timestamp order; use \
-                     OVER (... ORDER BY <timestamp column>) with an ascending order",
-                );
+                info.set_error(SESSIONIZE_COMBINE_ORDER_ERROR);
                 return;
             }
-            *tgt = tgt.combine(src);
+            tgt.combine_in_place(src);
         }
     }
 });
@@ -198,7 +314,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
     };
     for i in 0..out.count() {
         match states.get(i) {
-            Some(state) if state.first_ts.is_some() && !state.current_row_null => {
+            Some(state) if state.first_ts().is_some() && !state.current_row_null => {
                 out.write(i, state.finalize());
             }
             _ => out.set_null(i),
@@ -209,11 +325,12 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::timestamp::TimestampUnit;
     use quack_rs_tools::testing::AggregateTestHarness;
 
     /// Mirrors the FFI combine: `target` is the left segment, `source` the right.
     fn ffi_combine(src: &SessionizeBoundaryState, tgt: &mut SessionizeBoundaryState) {
-        *tgt = tgt.combine(src);
+        tgt.combine_in_place(src);
     }
 
     #[test]

@@ -56,9 +56,9 @@ fn bench_sessionize_update(c: &mut Criterion) {
 fn bench_sessionize_combine(c: &mut Criterion) {
     let mut group = c.benchmark_group("sessionize_combine");
 
-    // SessionizeBoundaryState is O(1) per state (~32 bytes), but combine
+    // SessionizeBoundaryState is O(1) per state (48 bytes), but combine
     // benchmarks pre-allocate all states in a Vec. At 1B states this requires
-    // ~32GB which exceeds available RAM. Capped at 100M (3.2GB).
+    // ~48 GB which exceeds available RAM. Capped at 100M (~4.8 GB).
     for &n in &[
         100_u32,
         1_000,
@@ -74,7 +74,7 @@ fn bench_sessionize_combine(c: &mut Criterion) {
             group.measurement_time(std::time::Duration::from_secs(30));
         }
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
-            // Pre-build states: each state is ~32 bytes (O(1) per state)
+            // Pre-build states: each state is 48 bytes (O(1) per state)
             let states: Vec<SessionizeBoundaryState> = (0..n)
                 .map(|i| {
                     let mut s = SessionizeBoundaryState::new();
@@ -88,7 +88,7 @@ fn bench_sessionize_combine(c: &mut Criterion) {
                 let mut combined = SessionizeBoundaryState::new();
                 combined.threshold_us = 1_800_000_000;
                 for s in &states {
-                    combined = combined.combine(black_box(s));
+                    combined.combine_in_place(black_box(s));
                 }
                 combined.finalize()
             });

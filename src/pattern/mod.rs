@@ -49,4 +49,4 @@
 pub mod executor;
 pub mod parser;
 #[cfg(test)]
-mod reference_nfa;
+pub(crate) mod reference_nfa;

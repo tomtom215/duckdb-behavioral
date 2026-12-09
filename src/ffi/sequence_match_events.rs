@@ -11,9 +11,11 @@
 //! [`quack_rs::vector::complex::ListVector`] + [`quack_rs::vector::VectorWriter`]
 //! for LIST output.
 
+use super::TimestampInputKind;
 use super::sequence::{combine_impl, update_impl};
 use super::view::{Combine, FinalizeList, TimestampListKind, Update};
-use crate::common::timestamp::TimestampUnit;
+use crate::common::config::out_of_memory_static;
+use crate::pattern::parser::PatternError;
 use crate::sequence::SequenceState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
 use quack_rs::connection::Registrar;
@@ -30,8 +32,11 @@ const MAX_CONDITIONS: usize = crate::common::event::MAX_EVENT_CONDITIONS;
 
 /// Registers the `sequence_match_events` function with `DuckDB`.
 ///
-/// Signature: `sequence_match_events(VARCHAR, ts, BOOLEAN, BOOLEAN [, ...]) -> LIST(ts)`
-/// (where `ts` is `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS`).
+/// Signature: `sequence_match_events(VARCHAR, ts, BOOLEAN, BOOLEAN [, ...]) -> LIST(out_ts)`
+/// (where `ts` is `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`,
+/// `TIMESTAMP_S`, `TIMESTAMP_MS`, or `TIMESTAMPTZ_NS` on `DuckDB` 2.0+, and
+/// `out_ts` is `TIMESTAMP` for `DATE`/`TIMESTAMP_S`/`TIMESTAMP_MS` and `ts`
+/// otherwise).
 ///
 /// Returns an array of timestamps corresponding to each matched `(?N)` step in
 /// the pattern. When the full pattern never matches, the timestamps of the
@@ -47,19 +52,25 @@ pub fn register_sequence_match_events<R: Registrar>(
 ) -> Result<(), ExtensionError> {
     let mut builder = AggregateFunctionSetBuilder::new("sequence_match_events");
     // Register overloads for every supported timestamp type (TIMESTAMP,
-    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+); each
-    // overload returns LIST(ts).
+    // TIMESTAMPTZ, TIMESTAMP_NS, DATE, TIMESTAMP_S, TIMESTAMP_MS, and
+    // TIMESTAMPTZ_NS on DuckDB 2.0+). `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS`
+    // return `LIST(TIMESTAMP)` (preserving `v0.11.0` return types); all other
+    // types return `LIST(ts)`.
     for &ts in ts_types {
-        let update_fn = match super::timestamp_unit_for(ts) {
-            TimestampUnit::Micros => state_update as quack_rs::aggregate::UpdateFn,
-            TimestampUnit::Nanos => state_update_ns as quack_rs::aggregate::UpdateFn,
+        let return_ts = super::output_ts_type(ts);
+        let update_fn: quack_rs::aggregate::UpdateFn = match super::timestamp_input_kind_for(ts) {
+            TimestampInputKind::Micros => state_update,
+            TimestampInputKind::Nanos => state_update_ns,
+            TimestampInputKind::Date => state_update_date,
+            TimestampInputKind::Seconds => state_update_s,
+            TimestampInputKind::Millis => state_update_ms,
         };
         builder = builder.overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
             let mut b = builder.param(TypeId::Varchar).param(ts);
             for _ in 0..n {
                 b = b.param(TypeId::Boolean);
             }
-            b.returns_logical(LogicalType::list(ts))
+            b.returns_logical(LogicalType::list(return_ts))
                 .ffi_state::<SequenceState>()
                 .update(update_fn)
                 .combine(state_combine)
@@ -76,19 +87,37 @@ pub fn register_sequence_match_events<R: Registrar>(
 // SAFETY (the callbacks below): DuckDB calls them with the handles
 // `Update::from_raw`, `Combine::from_raw` and `Finalize::from_raw` require, for
 // the aggregate registered in `register_sequence_match_events`:
-// `FfiState<SequenceState>` states, arguments (VARCHAR pattern,
-// TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS, BOOLEAN...), and a
-// `LIST(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS)` result.
+// `FfiState<SequenceState>` states, arguments (VARCHAR pattern, registered
+// timestamp type, BOOLEAN...), and a `LIST(TIMESTAMP | TIMESTAMPTZ |
+// TIMESTAMP_NS | TIMESTAMPTZ_NS)` result.
 quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, TimestampUnit::Micros, "sequence_match_events");
+    update_impl(call, TimestampInputKind::Micros, "sequence_match_events");
 });
 
 quack_rs::aggregate_update_callback!(state_update_ns, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, TimestampUnit::Nanos, "sequence_match_events");
+    update_impl(call, TimestampInputKind::Nanos, "sequence_match_events");
+});
+
+quack_rs::aggregate_update_callback!(state_update_date, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Date, "sequence_match_events");
+});
+
+quack_rs::aggregate_update_callback!(state_update_s, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Seconds, "sequence_match_events");
+});
+
+quack_rs::aggregate_update_callback!(state_update_ms, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Millis, "sequence_match_events");
 });
 
 quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, count| {
@@ -112,17 +141,26 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
             info, source, result, count, offset,
         )
     };
+    let mut buf = Vec::new();
     for i in 0..out.count() {
         let Some(state) = states.get_mut(i) else {
             out.set_null(i);
             continue;
         };
-        match state.finalize_events() {
-            Ok(ts) => out.push(i, &ts),
-            // A NULL pattern finalizes as an empty list.
-            Err(_) if state.pattern_str.is_none() => out.push(i, &[]),
+        // Short-circuit NULL patterns before `finalize_events_into()` so we never
+        // waste an O(n log n) event sort only to return an empty list.
+        if !state.has_pattern() {
+            out.push(i, &[]);
+            continue;
+        }
+        match state.finalize_events_into(&mut buf, true) {
+            Ok(()) => out.push(i, &buf),
             Err(e) => {
-                info.set_error(&format!("sequence_match_events: {e}"));
+                if e.position == PatternError::NO_POSITION {
+                    info.set_error(out_of_memory_static("sequence_match_events"));
+                } else {
+                    info.set_error(&format!("sequence_match_events: {e}"));
+                }
                 out.set_null(i);
                 return;
             }
@@ -135,6 +173,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
 mod tests {
     use super::*;
     use crate::common::event::Event;
+    use crate::common::timestamp::TimestampUnit;
     use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]

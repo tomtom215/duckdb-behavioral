@@ -43,6 +43,47 @@ pub fn invalid_interval_message(function: &str, argument: &str, months: i32) -> 
     }
 }
 
+/// Quotes user-supplied text for an error message, truncating at 60 Unicode
+/// scalar values so a megabyte-long invalid argument cannot flood error output.
+#[must_use]
+pub fn quote_truncated(s: &str) -> String {
+    const SHOWN: usize = 60;
+    s.char_indices().nth(SHOWN).map_or_else(
+        || format!("'{s}'"),
+        |(cut, _)| format!("'{}...' ({} bytes)", &s[..cut], s.len()),
+    )
+}
+
+/// Describes an interval length in microseconds for error messages, e.g.
+/// `INTERVAL 3600 seconds` or `INTERVAL -500 microseconds`.
+#[must_use]
+pub fn describe_micros(us: i64) -> String {
+    if us % 1_000_000 == 0 {
+        format!("INTERVAL {} seconds", us / 1_000_000)
+    } else {
+        format!("INTERVAL {us} microseconds")
+    }
+}
+
+/// The error for a negative `INTERVAL` argument, showing the offending span.
+#[must_use]
+pub fn negative_interval_message(function: &str, argument: &str, us: i64) -> String {
+    format!(
+        "{function}: INTERVAL {argument} must be non-negative (got {})",
+        describe_micros(us)
+    )
+}
+
+/// The error for a finite `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` value whose
+/// conversion to signed 64-bit microseconds overflows `TIMESTAMP`'s range.
+#[must_use]
+pub fn timestamp_overflow_message(function: &str, type_name: &str) -> String {
+    format!(
+        "{function}: {type_name} value is out of TIMESTAMP microsecond range \
+         (must fit in signed 64-bit microseconds)"
+    )
+}
+
 /// Static non-allocating out-of-memory error messages for FFI callbacks.
 ///
 /// Using a static `&'static str` avoids calling `format!(...)` on the heap
@@ -66,12 +107,6 @@ pub const fn out_of_memory_static(function: &str) -> &'static str {
     }
 }
 
-/// The error for an event buffer that could not grow.
-#[must_use]
-pub fn out_of_memory_message(function: &str, events: usize) -> String {
-    format!("{function}: out of memory while collecting {events} events for one group")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +128,38 @@ mod tests {
             conflict_message("f", "pattern", "'a'", "'b'")
         );
         assert!(conflict_message("f", "pattern", "'b'", "'a'").contains("'a' and 'b'"));
+    }
+
+    #[test]
+    fn quote_truncated_preserves_short_and_truncates_utf8_safely() {
+        assert_eq!(quote_truncated("(?1)(?2)"), "'(?1)(?2)'");
+        assert_eq!(quote_truncated(""), "''");
+        let exact_60 = "a".repeat(60);
+        assert_eq!(quote_truncated(&exact_60), format!("'{exact_60}'"));
+        let long = "é".repeat(100);
+        let quoted = quote_truncated(&long);
+        assert!(
+            quoted.starts_with(&format!("'{}...'", "é".repeat(60))),
+            "{quoted}"
+        );
+        assert!(quoted.ends_with("(200 bytes)"), "{quoted}");
+    }
+
+    #[test]
+    fn describe_micros_and_negative_interval_message_format_cleanly() {
+        assert_eq!(describe_micros(0), "INTERVAL 0 seconds");
+        assert_eq!(describe_micros(3_600_000_000), "INTERVAL 3600 seconds");
+        assert_eq!(describe_micros(-3_600_000_000), "INTERVAL -3600 seconds");
+        assert_eq!(describe_micros(-500), "INTERVAL -500 microseconds");
+        let msg = negative_interval_message("sessionize", "gap", -60_000_000);
+        assert_eq!(
+            msg,
+            "sessionize: INTERVAL gap must be non-negative (got INTERVAL -60 seconds)"
+        );
+        let ov = timestamp_overflow_message("window_funnel", "DATE");
+        assert!(
+            ov.contains("window_funnel: DATE value is out of TIMESTAMP"),
+            "{ov}"
+        );
     }
 }

@@ -25,7 +25,7 @@ extension="$1"
 shift
 
 setup="CREATE TABLE t AS SELECT i % 2 AS g, TIMESTAMP '2024-01-01' + to_seconds(i) AS ts,
-  i % 2 = 0 AS a, i % 3 = 0 AS b FROM range(10) r(i);"
+  i % 2 = 0 AS a, i % 3 = 0 AS b FROM range(5000) r(i);"
 
 shapes=(
     "ORDER BY inside the call|SELECT window_funnel(INTERVAL 1 HOUR, ts, a, b ORDER BY ts) FROM t GROUP BY g"

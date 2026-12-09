@@ -39,11 +39,11 @@ fn nfa_budget(num_events: usize, num_steps: usize) -> usize {
 /// Builds the budget-exhaustion error.
 fn budget_error(num_events: usize, num_steps: usize) -> PatternError {
     PatternError {
-        message: format!(
+        message: std::borrow::Cow::Owned(format!(
             "pattern exploration budget exceeded ({num_events} events x {num_steps} steps): \
              the pattern is too complex for this input — simplify repeated wildcards \
              or reduce the group size"
-        ),
+        )),
         position: PatternError::NO_POSITION,
     }
 }

@@ -19,6 +19,9 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# Fail the build if any dependency enables the unstable DuckDB C API.
+export QUACK_RS_REQUIRE_STRICT_ABI="${QUACK_RS_REQUIRE_STRICT_ABI:-1}"
+
 # The in-process extension-load tests (feature `e2e`) link a prebuilt libduckdb.
 # Use the cached download unless the caller points DUCKDB_LIB_DIR at an
 # existing library.
@@ -79,13 +82,13 @@ if command -v cargo-nextest > /dev/null 2>&1; then
 else
     check "Tests" cargo test --lib --tests --all-features --locked
 fi
-check "Doc-tests" cargo test --doc --locked
+check "Doc-tests" env DUCKDB_DOWNLOAD_LIB=0 cargo test --doc --locked
 
 if $quick; then
     printf '[SKIP] Documentation build (--quick)\n'
     skipped=$((skipped + 1))
 else
-    RUSTDOCFLAGS="-Dwarnings" check "Documentation" cargo doc --no-deps --document-private-items --locked
+    check "Documentation" env DUCKDB_DOWNLOAD_LIB=0 RUSTDOCFLAGS="-Dwarnings" cargo doc --no-deps --document-private-items --locked
 fi
 
 # Builds an unstripped release library (about 40 s), so --quick skips it.
@@ -98,7 +101,8 @@ else
          python3 -I scripts/check-stable-api.py target/profiling/libbehavioral.so'
 fi
 
-optional "Cargo deny" cargo-deny cargo deny check advisories bans licenses sources
+optional "Cargo deny" cargo-deny cargo deny --log-level warn --all-features check advisories bans licenses sources
+optional "Cargo deny (fuzz)" cargo-deny cargo deny --log-level warn --manifest-path fuzz/Cargo.toml --all-features --config fuzz/deny.toml check advisories bans licenses sources
 optional "Unused dependencies" cargo-machete cargo machete --with-metadata
 optional "Spelling" typos typos
 optional "Shell scripts" shellcheck shellcheck scripts/*.sh

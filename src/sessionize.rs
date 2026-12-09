@@ -57,15 +57,15 @@ use crate::common::timestamp::TimestampUnit;
 /// had a `NULL` timestamp. In `DuckDB`'s segment tree window evaluation, the rightmost
 /// leaf in the frame is the current row. When this flag is set, `finalize` signals
 /// that the output should be `NULL` (handled in the FFI layer).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct SessionizeBoundaryState {
     /// Earliest timestamp in this segment (ticks in [`timestamp_unit`](Self::timestamp_unit)
-    /// since epoch).
-    pub first_ts: Option<i64>,
+    /// since epoch); meaningful only when `has_valid_ts` is `true`.
+    first_ts: i64,
     /// Latest timestamp in this segment (ticks in [`timestamp_unit`](Self::timestamp_unit)
-    /// since epoch).
-    pub last_ts: Option<i64>,
+    /// since epoch); meaningful only when `has_valid_ts` is `true`.
+    last_ts: i64,
     /// Number of session BOUNDARIES (gaps exceeding threshold) in this segment.
     pub boundaries: i64,
     /// Gap threshold in microseconds, as set for the row being added.
@@ -75,6 +75,11 @@ pub struct SessionizeBoundaryState {
     /// threshold, so the boundary between two combined segments is judged by
     /// the right segment's first row.
     pub first_threshold_us: i64,
+    /// Whether `first_ts` and `last_ts` hold valid timestamps (packs two
+    /// `Option<i64>`s into `2 * i64 + bool`, shrinking the struct from 64 B to
+    /// 48 B so `FfiState<SessionizeBoundaryState>` fits in a single 64-byte
+    /// cache line).
+    has_valid_ts: bool,
     /// Whether the rightmost row in this segment had a `NULL` timestamp or
     /// `NULL` gap. Used by the FFI finalize to emit `NULL` for such rows.
     pub current_row_null: bool,
@@ -83,10 +88,10 @@ pub struct SessionizeBoundaryState {
     /// so combining a non-empty segment with an empty segment never overwrites
     /// `current_row_null`.
     pub has_rows: bool,
-    /// Unit of timestamps stored in [`first_ts`](Self::first_ts) and
-    /// [`last_ts`](Self::last_ts) (`Micros` for `TIMESTAMP`/`TIMESTAMPTZ`,
-    /// `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`). Fits in the existing
-    /// trailing struct padding (0 extra bytes).
+    /// Unit of timestamps stored in [`first_ts()`](Self::first_ts()) and
+    /// [`last_ts()`](Self::last_ts()) (`Micros` for `TIMESTAMP`/`TIMESTAMPTZ`,
+    /// `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`). Fits in the trailing
+    /// struct padding (0 extra bytes).
     pub timestamp_unit: TimestampUnit,
 }
 
@@ -95,21 +100,48 @@ impl SessionizeBoundaryState {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            first_ts: None,
-            last_ts: None,
+            first_ts: 0,
+            last_ts: 0,
             boundaries: 0,
             threshold_us: 0,
             first_threshold_us: 0,
+            has_valid_ts: false,
             current_row_null: false,
             has_rows: false,
             timestamp_unit: TimestampUnit::Micros,
         }
     }
 
+    /// Earliest timestamp in this segment (ticks in
+    /// [`timestamp_unit`](Self::timestamp_unit) since epoch), or `None` if no
+    /// non-`NULL` timestamp has been observed.
+    #[must_use]
+    #[inline]
+    pub const fn first_ts(&self) -> Option<i64> {
+        if self.has_valid_ts {
+            Some(self.first_ts)
+        } else {
+            None
+        }
+    }
+
+    /// Latest timestamp in this segment (ticks in
+    /// [`timestamp_unit`](Self::timestamp_unit) since epoch), or `None` if no
+    /// non-`NULL` timestamp has been observed.
+    #[must_use]
+    #[inline]
+    pub const fn last_ts(&self) -> Option<i64> {
+        if self.has_valid_ts {
+            Some(self.last_ts)
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` if this state has not observed any row (valid or `NULL`).
     #[inline]
     const fn is_empty(&self) -> bool {
-        !self.has_rows && self.first_ts.is_none() && !self.current_row_null
+        !self.has_rows && !self.has_valid_ts && !self.current_row_null
     }
 
     /// Marks this state as representing a `NULL`-timestamp or `NULL`-gap row.
@@ -128,35 +160,78 @@ impl SessionizeBoundaryState {
     pub fn update(&mut self, timestamp_us: i64) {
         self.has_rows = true;
         self.current_row_null = false;
-        match self.last_ts {
-            None => {
-                self.first_ts = Some(timestamp_us);
-                self.last_ts = Some(timestamp_us);
-                self.first_threshold_us = self.threshold_us;
-            }
-            Some(prev) => {
-                // Overflow-exact gap check under the window ORDER BY
-                // contract (non-decreasing timestamps): the true gap — up to
-                // 2*i64::MAX with DuckDB's ±infinity timestamps — fits in
-                // u64, and two's-complement wrapping_sub reinterpreted as u64
-                // IS that gap. Guarding `timestamp_us >= prev` and negative
-                // `threshold_us` keeps direct Rust callers safe from wraparound.
-                let threshold = self.timestamp_unit.micros_to_ticks_u64(self.threshold_us);
-                if timestamp_us >= prev
-                    && timestamp_us.wrapping_sub(prev).cast_unsigned() > threshold
-                {
-                    self.boundaries = self.boundaries.saturating_add(1);
-                }
-                if timestamp_us > prev {
-                    self.last_ts = Some(timestamp_us);
-                }
-                if let Some(first) = self.first_ts
-                    && timestamp_us < first
-                {
-                    self.first_ts = Some(timestamp_us);
-                }
-            }
+        if !self.has_valid_ts {
+            self.has_valid_ts = true;
+            self.first_ts = timestamp_us;
+            self.last_ts = timestamp_us;
+            self.first_threshold_us = self.threshold_us;
+            return;
         }
+        let prev = self.last_ts;
+        // Overflow-exact gap check under the window ORDER BY
+        // contract (non-decreasing timestamps): the true gap — up to
+        // 2*i64::MAX with DuckDB's ±infinity timestamps — fits in
+        // u64, and two's-complement wrapping_sub reinterpreted as u64
+        // IS that gap. Guarding `timestamp_us >= prev` and negative
+        // `threshold_us` keeps direct Rust callers safe from wraparound.
+        let threshold = self.timestamp_unit.micros_to_ticks_u64(self.threshold_us);
+        if timestamp_us >= prev && timestamp_us.wrapping_sub(prev).cast_unsigned() > threshold {
+            self.boundaries = self.boundaries.saturating_add(1);
+        }
+        if timestamp_us > prev {
+            self.last_ts = timestamp_us;
+        }
+        if timestamp_us < self.first_ts {
+            self.first_ts = timestamp_us;
+            self.first_threshold_us = self.threshold_us;
+        }
+    }
+
+    /// Combines `other` (the right / later adjacent segment) into `self` in
+    /// place in O(1) time.
+    ///
+    /// [`SessionizeBoundaryState::new`] is both a left and right identity, and
+    /// for two non-empty segments `other` supplies `current_row_null` while the
+    /// cross-segment gap is checked between `self.last_ts()` and
+    /// `other.first_ts()`.
+    #[inline]
+    pub fn combine_in_place(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = *other;
+            return;
+        }
+        let timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
+        if !self.has_valid_ts {
+            *self = Self {
+                has_rows: true,
+                timestamp_unit,
+                ..*other
+            };
+            return;
+        }
+        self.has_rows = true;
+        self.timestamp_unit = timestamp_unit;
+        if !other.has_valid_ts {
+            // `other` is a non-empty all-NULL segment — propagate its null flag.
+            self.current_row_null = other.current_row_null;
+            return;
+        }
+        let cross_boundary = if other.first_ts < self.last_ts {
+            0
+        } else {
+            let threshold = timestamp_unit.micros_to_ticks_u64(other.first_threshold_us);
+            i64::from(other.first_ts.wrapping_sub(self.last_ts).cast_unsigned() > threshold)
+        };
+        self.last_ts = other.last_ts;
+        self.boundaries = self
+            .boundaries
+            .saturating_add(other.boundaries)
+            .saturating_add(cross_boundary);
+        self.threshold_us = other.threshold_us;
+        self.current_row_null = other.current_row_null;
     }
 
     /// Combines two states representing adjacent ordered segments.
@@ -164,64 +239,19 @@ impl SessionizeBoundaryState {
     /// O(1) monoid operation: [`SessionizeBoundaryState::new`] is both a left
     /// and right identity, and for two non-empty segments `other` (the right /
     /// later segment) supplies `current_row_null` while the cross-segment gap
-    /// is checked between `self.last_ts` and `other.first_ts`.
+    /// is checked between `self.last_ts()` and `other.first_ts()`.
     #[must_use]
     #[inline]
     pub fn combine(&self, other: &Self) -> Self {
-        if self.is_empty() {
-            return other.clone();
-        }
-        if other.is_empty() {
-            return self.clone();
-        }
-        match (self.first_ts, other.first_ts) {
-            (None, _) => {
-                let mut result = other.clone();
-                result.has_rows = true;
-                result.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
-                result
-            }
-            (Some(_), None) => {
-                // `other` is a non-empty all-NULL segment — propagate its null flag
-                let mut result = self.clone();
-                result.current_row_null = other.current_row_null;
-                result.has_rows = true;
-                result.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
-                result
-            }
-            (Some(_), Some(other_first)) => {
-                let timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
-                let cross_boundary = self.last_ts.map_or(0, |self_last| {
-                    if other_first < self_last {
-                        0
-                    } else {
-                        let threshold =
-                            timestamp_unit.micros_to_ticks_u64(other.first_threshold_us);
-                        i64::from(other_first.wrapping_sub(self_last).cast_unsigned() > threshold)
-                    }
-                });
-
-                Self {
-                    first_ts: self.first_ts,
-                    last_ts: other.last_ts.or(self.last_ts),
-                    boundaries: self
-                        .boundaries
-                        .saturating_add(other.boundaries)
-                        .saturating_add(cross_boundary),
-                    threshold_us: other.threshold_us,
-                    first_threshold_us: self.first_threshold_us,
-                    current_row_null: other.current_row_null,
-                    has_rows: true,
-                    timestamp_unit,
-                }
-            }
-        }
+        let mut out = *self;
+        out.combine_in_place(other);
+        out
     }
 
     /// Returns the session ID: boundaries + 1 for non-empty data, 0 for empty.
     #[must_use]
     pub const fn finalize(&self) -> i64 {
-        if self.first_ts.is_some() {
+        if self.has_valid_ts {
             self.boundaries.saturating_add(1)
         } else {
             0
@@ -412,8 +442,8 @@ mod boundary_tests {
         let combined = a.combine(&b);
         assert_eq!(combined.boundaries, 1);
         assert_eq!(combined.finalize(), 2);
-        assert_eq!(combined.first_ts, Some(0));
-        assert_eq!(combined.last_ts, Some(150_000_000));
+        assert_eq!(combined.first_ts(), Some(0));
+        assert_eq!(combined.last_ts(), Some(150_000_000));
     }
 
     #[test]
@@ -546,8 +576,8 @@ mod boundary_tests {
         state.update(500);
         state.update(100); // earlier timestamp
         state.update(300);
-        assert_eq!(state.first_ts, Some(100)); // must be the minimum
-        assert_eq!(state.last_ts, Some(500)); // must be the maximum
+        assert_eq!(state.first_ts(), Some(100)); // must be the minimum
+        assert_eq!(state.last_ts(), Some(500)); // must be the maximum
     }
 
     #[test]
@@ -557,9 +587,9 @@ mod boundary_tests {
         state.threshold_us = 1_000_000_000;
         state.update(100);
         state.update(100); // same timestamp — last_ts should not change to "equal"
-        assert_eq!(state.last_ts, Some(100));
+        assert_eq!(state.last_ts(), Some(100));
         state.update(200);
-        assert_eq!(state.last_ts, Some(200));
+        assert_eq!(state.last_ts(), Some(200));
     }
 
     #[test]
@@ -609,7 +639,7 @@ mod boundary_tests {
         b.update(500); // b.last_ts = 500
 
         let combined = a.combine(&b);
-        assert_eq!(combined.last_ts, Some(500)); // must be b's, not a's
+        assert_eq!(combined.last_ts(), Some(500)); // must be b's, not a's
     }
 
     #[test]
@@ -625,7 +655,7 @@ mod boundary_tests {
         b.update(500); // b.first_ts = 500
 
         let combined = a.combine(&b);
-        assert_eq!(combined.first_ts, Some(100)); // must be a's (earlier)
+        assert_eq!(combined.first_ts(), Some(100)); // must be a's (earlier)
     }
 
     #[test]
@@ -695,8 +725,8 @@ mod boundary_tests {
 
         let combined = target.combine(&source);
         assert_eq!(combined.threshold_us, 500_000);
-        assert_eq!(combined.first_ts, Some(1_000));
-        assert_eq!(combined.last_ts, Some(1_000));
+        assert_eq!(combined.first_ts(), Some(1_000));
+        assert_eq!(combined.last_ts(), Some(1_000));
         assert_eq!(combined.finalize(), 1);
     }
 
@@ -713,8 +743,8 @@ mod boundary_tests {
         state.mark_null_row();
         assert!(state.current_row_null);
         // Timestamps remain unset
-        assert!(state.first_ts.is_none());
-        assert!(state.last_ts.is_none());
+        assert!(state.first_ts().is_none());
+        assert!(state.last_ts().is_none());
     }
 
     #[test]
@@ -744,8 +774,8 @@ mod boundary_tests {
 
         let combined = left.combine(&right);
         // Data from left is preserved
-        assert_eq!(combined.first_ts, Some(0));
-        assert_eq!(combined.last_ts, Some(300_000_000));
+        assert_eq!(combined.first_ts(), Some(0));
+        assert_eq!(combined.last_ts(), Some(300_000_000));
         assert_eq!(combined.boundaries, 0);
         // But null flag from right propagates
         assert!(combined.current_row_null);
@@ -755,6 +785,7 @@ mod boundary_tests {
     fn test_combine_non_null_right_clears_flag() {
         // Simulates: [NULL, ts1] — frame for ts1 row
         let mut left = SessionizeBoundaryState::new();
+        left.timestamp_unit = TimestampUnit::Nanos;
         left.mark_null_row();
 
         let mut right = SessionizeBoundaryState::new();
@@ -763,9 +794,23 @@ mod boundary_tests {
         assert!(!right.current_row_null);
 
         let combined = left.combine(&right);
-        // Left is empty (no timestamps), so result is right's clone
-        assert_eq!(combined.first_ts, Some(100));
+        // Left has no valid timestamps, so result takes right's timestamps while
+        // preserving left's Nanos unit and `has_rows`.
+        assert_eq!(combined.first_ts(), Some(100));
         assert!(!combined.current_row_null);
+        assert!(combined.has_rows);
+        assert_eq!(combined.timestamp_unit, TimestampUnit::Nanos);
+
+        // Out-of-order direct combine (`other.first_ts < self.last_ts`) does not
+        // wrap around to add a bogus cross-segment boundary.
+        let mut later = SessionizeBoundaryState::new();
+        later.threshold_us = 10;
+        later.update(1_000);
+        let mut earlier = SessionizeBoundaryState::new();
+        earlier.threshold_us = 10;
+        earlier.update(100);
+        later.combine_in_place(&earlier);
+        assert_eq!(later.boundaries, 0);
     }
 
     #[test]
@@ -806,7 +851,7 @@ mod boundary_tests {
 
         let combined = a.combine(&b);
         assert!(combined.current_row_null);
-        assert!(combined.first_ts.is_none());
+        assert!(combined.first_ts().is_none());
     }
 
     #[test]
@@ -826,14 +871,14 @@ mod boundary_tests {
         // Left-to-right: ((d1 + null) + d2)
         let lr = d1.combine(&null_leaf).combine(&d2);
         assert!(!lr.current_row_null); // d2 is rightmost, not null
-        assert_eq!(lr.first_ts, Some(10));
-        assert_eq!(lr.last_ts, Some(20));
+        assert_eq!(lr.first_ts(), Some(10));
+        assert_eq!(lr.last_ts(), Some(20));
 
         // Right-to-left: (d1 + (null + d2))
         let rl = d1.combine(&null_leaf.combine(&d2));
         assert!(!rl.current_row_null);
-        assert_eq!(rl.first_ts, Some(10));
-        assert_eq!(rl.last_ts, Some(20));
+        assert_eq!(rl.first_ts(), Some(10));
+        assert_eq!(rl.last_ts(), Some(20));
     }
 
     #[test]
@@ -860,8 +905,8 @@ mod boundary_tests {
         data_then_null.mark_null_row();
         let combined = data_then_null.combine(&empty);
         assert!(combined.current_row_null);
-        assert_eq!(combined.first_ts, Some(100));
-        assert_eq!(combined.last_ts, Some(100));
+        assert_eq!(combined.first_ts(), Some(100));
+        assert_eq!(combined.last_ts(), Some(100));
         assert_eq!(combined.finalize(), 1);
     }
 
@@ -892,6 +937,37 @@ mod boundary_tests {
         assert_eq!(s.finalize(), 1);
         s.update(50); // out-of-order ts < prev does not wrap to u64::MAX
         assert_eq!(s.finalize(), 1);
+    }
+
+    #[test]
+    fn test_state_size_fits_single_cache_line_and_is_copy() {
+        assert_eq!(std::mem::size_of::<SessionizeBoundaryState>(), 48);
+        let mut a = SessionizeBoundaryState::new();
+        a.threshold_us = 100;
+        a.update(10);
+        let b = a; // Copy
+        assert_eq!(a.first_ts(), b.first_ts());
+        assert_eq!(a.last_ts(), b.last_ts());
+    }
+
+    #[test]
+    fn test_out_of_order_earlier_timestamp_updates_first_threshold() {
+        // Direct Rust API regression: feeding a timestamp earlier than
+        // `first_ts` must update `first_threshold_us` alongside `first_ts` so
+        // combining on the right uses the earliest row's actual threshold.
+        let mut right = SessionizeBoundaryState::new();
+        right.threshold_us = 1_000;
+        right.update(500);
+        right.threshold_us = 50;
+        right.update(100);
+        assert_eq!(right.first_ts(), Some(100));
+        assert_eq!(right.first_threshold_us, 50);
+
+        let mut left = SessionizeBoundaryState::new();
+        left.threshold_us = 1_000;
+        left.update(0); // gap to right.first_ts = 100 > 50 -> new session
+        left.combine_in_place(&right);
+        assert_eq!(left.finalize(), 2);
     }
 }
 
@@ -999,12 +1075,12 @@ mod proptests {
             for s in [&a, &b, &c] {
                 let l = empty.combine(s);
                 let r = s.combine(&empty);
-                prop_assert_eq!(l.first_ts, s.first_ts);
-                prop_assert_eq!(l.last_ts, s.last_ts);
+                prop_assert_eq!(l.first_ts(), s.first_ts());
+                prop_assert_eq!(l.last_ts(), s.last_ts());
                 prop_assert_eq!(l.boundaries, s.boundaries);
                 prop_assert_eq!(l.current_row_null, s.current_row_null);
-                prop_assert_eq!(r.first_ts, s.first_ts);
-                prop_assert_eq!(r.last_ts, s.last_ts);
+                prop_assert_eq!(r.first_ts(), s.first_ts());
+                prop_assert_eq!(r.last_ts(), s.last_ts());
                 prop_assert_eq!(r.boundaries, s.boundaries);
                 prop_assert_eq!(r.current_row_null, s.current_row_null);
             }
@@ -1012,8 +1088,8 @@ mod proptests {
             // Full associativity including `current_row_null`.
             let ab_c = a.combine(&b).combine(&c);
             let a_bc = a.combine(&b.combine(&c));
-            prop_assert_eq!(ab_c.first_ts, a_bc.first_ts);
-            prop_assert_eq!(ab_c.last_ts, a_bc.last_ts);
+            prop_assert_eq!(ab_c.first_ts(), a_bc.first_ts());
+            prop_assert_eq!(ab_c.last_ts(), a_bc.last_ts());
             prop_assert_eq!(ab_c.boundaries, a_bc.boundaries);
             prop_assert_eq!(ab_c.current_row_null, a_bc.current_row_null);
             prop_assert_eq!(ab_c.finalize(), a_bc.finalize());

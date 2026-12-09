@@ -75,7 +75,7 @@ Combine modes: `'strict_increase, strict_once'`
 ### window_funnel_events — When did each funnel step happen?
 
 ```sql
-window_funnel_events(INTERVAL 'window', timestamp_col, cond1, ..., condN) → TIMESTAMP[]  -- matches input type (TIMESTAMPTZ[], TIMESTAMP_NS[], TIMESTAMPTZ_NS[])
+window_funnel_events(INTERVAL 'window', timestamp_col, cond1, ..., condN) → TIMESTAMP[]  -- matches input type (TIMESTAMPTZ[], TIMESTAMP_NS[], TIMESTAMPTZ_NS[]; TIMESTAMP[] for DATE/TIMESTAMP_S/TIMESTAMP_MS)
 window_funnel_events(INTERVAL 'window', 'mode_str', timestamp_col, cond1, ...) → TIMESTAMP[]
 ```
 
@@ -108,7 +108,7 @@ Counts **non-overlapping** matches.
 ### sequence_match_events — When did each step match?
 
 ```sql
-sequence_match_events('pattern', timestamp_col, cond1, cond2, ...) → LIST(TIMESTAMP)
+sequence_match_events('pattern', timestamp_col, cond1, cond2, ...) → LIST(TIMESTAMP)  -- matches input type (TIMESTAMPTZ[], TIMESTAMP_NS[], TIMESTAMPTZ_NS[]; TIMESTAMP[] for DATE/TIMESTAMP_S/TIMESTAMP_MS)
 ```
 
 Returns list of timestamps, one per matched condition in the pattern.
@@ -199,7 +199,7 @@ install, and a local build could serve different versions.
 |---|---|
 | Boolean conditions | `window_funnel`, `window_funnel_events`: 1 – 32; `retention`, `sequence_match`, `sequence_count`, `sequence_match_events`: 2 – 32; `sequence_next_node`: base condition + 1 – 32 |
 | Interval type | No month-based intervals (days, hours, minutes, seconds only) |
-| Timestamp type | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically); `*_events` return the matching list type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`). `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`. |
+| Timestamp type | Native overloads for `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically). `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` convert losslessly to microseconds internally and return `TIMESTAMP[]` on `*_events` functions (preserving backward compatibility and full ±290,000-year range without implicit-cast hijacking to `TIMESTAMP_NS`); the other four return their exact matching list type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`). |
 | Pattern length | At most 1024 steps (64 KiB raw pattern input) |
 | Configuration arguments | Pattern, window, mode, direction and base must be the same for every row of a group |
 | `sessionize` | Aggregate used with `OVER (... ORDER BY ...)` for per-row session IDs |

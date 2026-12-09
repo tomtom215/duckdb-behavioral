@@ -14,8 +14,8 @@ that implements the complete set of behavioral analytics functions found in
 [ClickHouse](https://clickhouse.com/). The extension is written entirely in
 Rust, compiles to a shared library (`.so` / `.dylib`) that is stamped with
 DuckDB's metadata footer as a `.duckdb_extension` file, and integrates with
-DuckDB via the stable C extension API (C API v1.2.0, loadable into DuckDB
-1.3.2 and later).
+DuckDB via the stable C extension API (C API v1.2.0 — 76 of 548 slots used,
+highest is 306, stable prefix is 357 — loadable into DuckDB 1.3.2 and later).
 
 The project spans several distinct engineering disciplines:
 
@@ -25,7 +25,7 @@ The project spans several distinct engineering disciplines:
 | **Database internals** | DuckDB's segment tree windowing, aggregate function lifecycle (init, update, combine, finalize, destroy), data chunk format |
 | **Algorithm design** | Feasibility-then-greedy pattern matching, recursive descent parsing, greedy funnel search, bitmask-based retention analysis |
 | **Performance engineering** | Cache-aware data structures, algorithmic complexity analysis, Criterion.rs benchmarking with confidence intervals, negative result documentation |
-| **Software quality** | 585 unit tests, 42 in-process integration tests (real extension load), 8 sqllogictest files (44 `query` + 34 `statement` directives) run against the DuckDB CLI, property-based testing (proptest), Miri + ASan/LSan + PR fuzz smoke, mutation testing (cargo-mutants, 93.9% of viable mutants detected in the 0.10.0 audit), zero clippy warnings under pedantic lints |
+| **Software quality** | 610 unit tests, 44 in-process integration tests (real extension load), 8 sqllogictest files (102 directives: 68 `query` + 34 `statement`) run against the DuckDB CLI, property-based testing (45 proptest), Miri + ASan/LSan + PR fuzz smoke (4 targets), mutation testing (cargo-mutants, 93.9% of viable mutants detected in the 0.10.0 audit), zero clippy warnings under pedantic lints |
 | **CI/CD and release engineering** | Multi-platform builds (Linux x86/ARM, macOS x86/ARM), SemVer validation, artifact attestation, reproducible builds |
 | **Technical writing** | mdBook documentation site, function reference pages, optimization history with measured data, ClickHouse compatibility matrix |
 
@@ -143,7 +143,7 @@ graph TB
 
 This architecture enables:
 
-- **Independent unit testing**: The 585 unit tests exercise Rust structs
+- **Independent unit testing**: The 610 unit tests exercise Rust structs
   directly and run in about two seconds, without loading the extension.
 - **Safe evolution**: Updating the DuckDB version only requires updating
   `libduckdb-sys` in `Cargo.toml` and re-running E2E tests. Business logic
@@ -163,8 +163,8 @@ This architecture enables:
 graph TB
     subgraph "Complementary Test Levels"
         L3["Mutation Testing<br/>93.9% detected (570/607, 0.10.0 audit)<br/>cargo-mutants"]
-        L2["Integration + E2E<br/>42 in-process LOAD tests<br/>8 sqllogictest files on the DuckDB CLI"]
-        L1["Unit Tests (585)<br/>State lifecycle, edge cases, combine correctness<br/>Property-based (42 proptest), mutation-guided (67)"]
+        L2["Integration + E2E<br/>44 in-process LOAD tests<br/>8 sqllogictest files on the DuckDB CLI"]
+        L1["Unit Tests (603)<br/>State lifecycle, edge cases, combine correctness<br/>Property-based (44 proptest), mutation-guided (67)"]
     end
 
     style L1 fill:#f5f5f5,stroke:#333333,stroke-width:2px,color:#1a1a1a
@@ -174,7 +174,7 @@ graph TB
 
 This project implements a rigorous multi-level testing strategy:
 
-**Level 1: Unit Tests (585 tests)**
+**Level 1: Unit Tests (603 tests)**
 
 Organized by category within each module:
 
@@ -184,7 +184,7 @@ Organized by category within each module:
   at type boundaries (`u32::MAX`, `i64::MIN`)
 - **Combine correctness** -- empty-into-empty, empty-into-populated,
   populated-into-empty, associativity verification, configuration propagation
-- **Property-based tests (42 proptest)** -- algebraic properties required by
+- **Property-based tests (44 proptest)** -- algebraic properties required by
   DuckDB's segment tree: combine associativity, commutativity, identity element,
   idempotency, monotonicity; nanosecond funnel oracle parity; plus three
   differential tests that check the sequence matcher against the original
@@ -194,7 +194,7 @@ Organized by category within each module:
   mutants that survived earlier test suites (51 from the v0.4.x run, 16 from
   the 0.10.0 run)
 
-**Level 2: E2E Tests (8 sqllogictest files: 44 `query` + 34 `statement` directives)**
+**Level 2: E2E Tests (8 sqllogictest files: 102 directives — 68 `query` + 34 `statement`)**
 
 SQL logic tests in `test/sql/*.test`, run against a real DuckDB CLI instance, that validate the complete
 chain: extension loading, function registration, SQL execution, and result
@@ -208,7 +208,7 @@ missed:
    configuration)
 
 This same load → register → execute chain also runs **in-process inside
-`cargo test`** (`tests/extension_load.rs`, 42 tests; run with
+`cargo test`** (`tests/extension_load.rs`, 44 tests; run with
 `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features`). It
 builds the real release `cdylib`, appends the DuckDB metadata footer via
 `quack-rs-tools`, and `LOAD`s it via
@@ -258,11 +258,11 @@ Rust aggregate state (not an end-to-end SQL query) or an end-to-end timing from
 | O(1) state (`sessionize_update`) | **1 billion elements** | Compute-bound; no per-event memory |
 | O(1) state (`retention_combine`) | **100 million states** | Current bench caps at 100M (1B was measured once, in PERF.md Session 4) |
 | Event-collecting (window_funnel, sequence_*) | **100 million elements** | 1.6 GB working set at 16 bytes/event |
-| String-carrying (sequence_next_node) | **10 million elements** | 24 bytes/event plus the value bytes |
+| String-carrying (sequence_next_node) | **10 million elements** | 24-byte `StoredEvent` (`<= 10 B` strings inline) plus external bytes for `> 10 B` values |
 
 ### Optimization History
 
-Optimization sessions recorded in `PERF.md` (Sessions 1 through 21, with
+Optimization sessions recorded in `PERF.md` (Sessions 1 through 24, with
 before/after measurements), each following a documented protocol:
 
 1. Establish baseline with 3 Criterion runs
@@ -280,13 +280,14 @@ Selected highlights:
 | NFA lazy matching (greedy to lazy) | **1,961x** | sequence_match at 1M events |
 | Arc\<str\> (String to reference counted) | 1.8--5.8x | sequence_next_node |
 | NFA fast paths (linear scan) | 39--40% alone; 56--60% combined with NFA stack reuse | sequence_count, 1K--1M events |
+| Inline 10 B `StoredEvent` + `SmallVec<[StoredEvent; 2]>` | **1.64x–1.83x** (3.42x on 2-row groups) | `sequence_next_node` SQL (10M rows, DuckDB 2.0.1) |
 
 Five attempted optimizations were negative results:
 
 - **LSD radix sort**: 4.3x slower than pdqsort for 16-byte embedded-key structs
 - **Branchless sessionize**: 5--10% regression; branch predictor handles 90/10
   patterns efficiently
-- **String pool with index vectors**: 10--55% slower than Arc\<str\> at most scales (0.10.1 later replaced `Arc<str>` itself with one byte buffer per state, for fallible allocation and half the CPU time)
+- **String pool with index vectors**: 10--55% slower than Arc\<str\> at most scales (0.10.1 later replaced `Arc<str>` itself with one byte buffer per state, and 0.12.0 upgraded to 24-byte `StoredEvent` records packing `<= 10 B` strings inline with `SmallVec<[StoredEvent; 2]>`)
 - **Compiled pattern preservation**: Caching parsed patterns did not improve performance
 - **First-condition pre-check**: Adding an early-exit branch for non-matching first conditions increased overhead
 
@@ -395,21 +396,22 @@ finalize    -- Produces the final result from the accumulated state
 Because `duckdb_aggregate_function_set_varargs` does not exist, each function
 that accepts a variable number of boolean conditions registers one overload
 per arity (and, for every function with a timestamp argument, one per supported
-timestamp type: `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` on all releases, plus
-dynamically probed `TIMESTAMPTZ_NS` on DuckDB 2.0+) via a function set:
+timestamp type: `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`,
+`TIMESTAMP_S`, `TIMESTAMP_MS` on all releases, plus dynamically probed
+`TIMESTAMPTZ_NS` on DuckDB 2.0+) via a function set:
 
 | Function | Conditions | Overloads (DuckDB 1.x / 2.0+) |
 |---|---|---|
 | `retention` (no timestamp) | 2--32 | 31 |
-| `sequence_match`, `sequence_count`, `sequence_match_events` | 2--32 | 93 / 124 each |
-| `window_funnel`, `window_funnel_events` | 1--32, with and without a mode `VARCHAR` | 192 / 256 each |
-| `sequence_next_node` | base condition + 1--32 event conditions | 96 / 128 |
+| `sequence_match`, `sequence_count`, `sequence_match_events` | 2--32 | 186 / 217 each |
+| `window_funnel`, `window_funnel_events` | 1--32, with and without a mode `VARCHAR` | 384 / 448 each |
+| `sequence_next_node` | base condition + 1--32 event conditions | 192 / 224 |
 
-With `sessionize` (3 / 4) and `behavioral_version` (1) that is 794 overloads on
-DuckDB 1.x and 1,048 on DuckDB 2.0+, numbers `tests/extension_load.rs`,
+With `sessionize` (6 / 7) and `behavioral_version` (1) that is 1,556 overloads
+on DuckDB 1.x and 1,810 on DuckDB 2.0+, numbers `tests/extension_load.rs`,
 `MockRegistrar` unit tests, and `scripts/compat-check.sh` assert.
 
-`sessionize` (fixed 2 arguments, 3/4 timestamp overloads) and the
+`sessionize` (fixed 2 arguments, 6/7 timestamp overloads) and the
 `behavioral_version()` scalar (1 signature) do not need variadic arity loops.
 
 ### Pattern Engine
@@ -467,11 +469,11 @@ incorrect results that passed all unit tests but failed E2E validation.
 
 | Metric | Value |
 |---|---|
-| Unit tests | 585 |
+| Unit tests | 610 |
 | Doc-tests | 1 |
-| In-process integration tests | 42 (`tests/extension_load.rs`) |
-| SQL logic tests | 8 files: 44 `query` + 34 `statement` directives |
-| Property-based tests | 42 (proptest) |
+| In-process integration tests | 44 (`tests/extension_load.rs`) |
+| SQL logic tests | 8 files: 102 directives (68 `query` + 34 `statement`) |
+| Property-based tests | 45 (proptest) |
 | Mutation-guided tests | 67 |
 | Mutation kill rate | 93.9% detected (570/607 viable, 0.10.0 audit of the non-FFI modules) |
 | Clippy warnings | 0 (pedantic + nursery + cargo) |
@@ -480,7 +482,7 @@ incorrect results that passed all unit tests but failed E2E validation.
 | Criterion benchmark files | 7 |
 | Max benchmark scale | 1 billion elements (`sessionize_update`) |
 | CI jobs | 14 (fmt, clippy, test on Linux/macOS/Windows, doc, MSRV, cross-check, miri, asan, fuzz-smoke, deny, hygiene, coverage, e2e, ci-gate) |
-| Documented negative results | 5 (radix sort, branchless, string pool, compiled pattern, first-condition pre-check) |
+| Documented negative results | 6 (radix sort, branchless, string pool, compiled pattern, first-condition pre-check, `SmallVec<[Event; 4]>`) |
 | ClickHouse parity | Complete (all 6 ClickHouse behavioral functions, all modes, 32 conditions) + 2 extension-only functions |
 
 ---
@@ -498,4 +500,4 @@ incorrect results that passed all unit tests but failed E2E validation.
 | Documentation | mdBook | Static site generation for GitHub Pages |
 | CI/CD | GitHub Actions | Multi-platform build, test, release, attestation |
 | Dependency audit | cargo-deny | License compliance, advisory database checks |
-| SemVer validation | cargo-semver-checks | API compatibility verification |
+| Stable C API check | `scripts/check-stable-api.py` | Verifies every called C API slot stays inside the 357-slot stable prefix (76 of 548 used; highest 306) |
