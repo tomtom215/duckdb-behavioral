@@ -7,7 +7,9 @@
 //! registration, [`quack_rs::aggregate::FfiState`] for safe state management,
 //! and the safe input and output views in [`super::view`].
 
-use super::view::{Combine, Finalize, I32Kind, States, Update, Varchars, condition_mask};
+use super::view::{
+    Combine, FastConditions, Finalize, I32Kind, Intervals, States, Update, Varchars, condition_mask,
+};
 use crate::common::config::{conflict_message, invalid_interval_message, out_of_memory_static};
 use crate::common::event::Event;
 use crate::common::timestamp::interval_to_micros;
@@ -135,12 +137,14 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
     let timestamps = unsafe { chunk.timestamps(ts_col) };
     // SAFETY: every column after the timestamp is registered as BOOLEAN.
     let conditions = unsafe { chunk.bool_range(bool_start..chunk.cols()) };
+    let ts_slice = timestamps.as_slice_if_all_valid();
+    let fast_conds = FastConditions::try_new(&conditions);
+    let windows_all_valid = windows.all_valid();
 
     // The mode and window are normally the same on every row: remember the
     // last raw value of each and its parse, and redo the parse only when a
     // row's raw value differs.
-    let mut last_mode: Option<([u8; 16], FunnelMode)> = None;
-    let mut last_window: Option<((i32, i32, i64), i64)> = None;
+    let mut cache = FunnelConfigCache::default();
     // DuckDB hands consecutive rows of one group the same state, so work per
     // run of equal state pointers: with one large group the whole chunk is
     // one run.
@@ -153,40 +157,25 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
             continue;
         };
 
-        // 1. Configuration. Rows with a NULL timestamp or a NULL window are
-        //    skipped (a zero default window would silently run a 0-length
-        //    funnel).
-        let mut any_row = false;
-        for i in run.clone() {
-            let (true, Some(iv)) = (timestamps.is_valid(i), windows.get(i)) else {
-                continue;
-            };
-            any_row = true;
-            let raw_window = (iv.months, iv.days, iv.micros);
-            match last_window {
-                Some((last, window_us))
-                    if last == raw_window
-                        && state.window_set
-                        && state.window_size_us == window_us => {}
-                _ => {
-                    if let Err(message) = apply_window(state, iv.months, iv.days, iv.micros, func) {
-                        info.set_error(&message);
-                        return;
-                    }
-                    last_window = Some((raw_window, state.window_size_us));
-                }
-            }
-            // Every non-NULL mode is parsed: an invalid or different mode
-            // anywhere in the group is an error, whatever the row order.
-            if let Some(modes) = &modes {
-                let recorded = row_mode(modes, i, &mut last_mode, func)
-                    .and_then(|mode| mode.map_or(Ok(()), |mode| record_mode(state, mode, func)));
-                if let Err(message) = recorded {
-                    info.set_error(&message);
-                    return;
-                }
-            }
+        // 1. Configuration. Validate and record every non-NULL window and mode
+        //    across all rows of the run — including rows with a NULL timestamp
+        //    or NULL window (CORR-3) — so invalid/conflicting configs cannot
+        //    slip past and valid modes on NULL-timestamp rows are preserved.
+        if let Err(message) = record_run_config(
+            &windows,
+            modes.as_ref(),
+            run.clone(),
+            func,
+            &mut cache,
+            state,
+        ) {
+            info.set_error(&message);
+            return;
         }
+        let any_row = (windows_all_valid && ts_slice.is_some())
+            || run
+                .clone()
+                .any(|i| timestamps.is_valid(i) && windows.is_valid(i));
         if !any_row {
             continue;
         }
@@ -208,15 +197,71 @@ pub(super) fn update_impl(call: Update<WindowFunnelState>, has_mode: bool, func:
         // state that has not seen its mode yet (its rows so far had a NULL
         // mode) keeps such events too.
         let keep_empty = state.keeps_conditionless_events(has_mode && !state.mode_set);
-        state.events.extend(run.filter_map(|i| {
-            if !windows.is_valid(i) {
-                return None;
-            }
-            let timestamp_us = timestamps.get(i)?;
-            let bitmask = condition_mask(&conditions, i);
-            (bitmask != 0 || keep_empty).then(|| Event::new(timestamp_us, bitmask))
-        }));
+        if windows_all_valid && let (Some(ts_slice), Some(fast)) = (ts_slice, fast_conds.as_ref()) {
+            let run_start = run.start;
+            state
+                .events
+                .extend(
+                    ts_slice[run]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(offset, &timestamp_us)| {
+                            let bitmask = fast.mask(run_start + offset);
+                            (bitmask != 0 || keep_empty).then(|| Event::new(timestamp_us, bitmask))
+                        }),
+                );
+        } else {
+            state.events.extend(run.filter_map(|i| {
+                if !windows.is_valid(i) {
+                    return None;
+                }
+                let timestamp_us = timestamps.get(i)?;
+                let bitmask = condition_mask(&conditions, i);
+                (bitmask != 0 || keep_empty).then(|| Event::new(timestamp_us, bitmask))
+            }));
+        }
     }
+}
+
+/// Per-chunk cache of the last parsed window and mode values.
+#[derive(Default)]
+struct FunnelConfigCache {
+    last_mode: Option<([u8; 16], FunnelMode)>,
+    last_window: Option<((i32, i32, i64), i64)>,
+}
+
+/// Validates and records every non-`NULL` window and mode across `run`.
+fn record_run_config(
+    windows: &Intervals,
+    modes: Option<&Varchars>,
+    run: std::ops::Range<usize>,
+    func: &str,
+    cache: &mut FunnelConfigCache,
+    state: &mut WindowFunnelState,
+) -> Result<(), String> {
+    for i in run {
+        if let Some(iv) = windows.get(i) {
+            let raw_window = (iv.months, iv.days, iv.micros);
+            match cache.last_window {
+                Some((last, window_us))
+                    if last == raw_window
+                        && state.window_set
+                        && state.window_size_us == window_us => {}
+                _ => {
+                    apply_window(state, iv.months, iv.days, iv.micros, func)?;
+                    cache.last_window = Some((raw_window, state.window_size_us));
+                }
+            }
+        }
+        // Every non-NULL mode is parsed: an invalid or different mode
+        // anywhere in the group is an error, whatever the row order.
+        if let Some(modes) = modes
+            && let Some(mode) = row_mode(modes, i, &mut cache.last_mode, func)?
+        {
+            record_mode(state, mode, func)?;
+        }
+    }
+    Ok(())
 }
 
 // SAFETY: DuckDB calls it with the handles `Combine::from_raw` requires.

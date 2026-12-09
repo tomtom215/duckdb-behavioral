@@ -11,7 +11,7 @@
 //! [`quack_rs::vector::complex::ListVector`] + [`quack_rs::vector::VectorWriter`]
 //! for LIST output.
 
-use super::view::{BoolListKind, Combine, FinalizeList, States, Update};
+use super::view::{BoolListKind, Bools, Combine, FinalizeList, States, Update};
 use crate::retention::RetentionState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
 use quack_rs::types::{LogicalType, TypeId};
@@ -65,16 +65,44 @@ quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     } = unsafe { Update::<RetentionState>::from_raw(info, input, states) };
     // SAFETY: every argument column is registered as BOOLEAN.
     let columns = unsafe { chunk.bool_range(0..chunk.cols()) };
+    let n_conds = columns.len().min(MAX_CONDITIONS);
+    let all_set = if n_conds >= MAX_CONDITIONS {
+        u32::MAX
+    } else {
+        (1u32 << n_conds) - 1
+    };
+    let slices: smallvec::SmallVec<[Option<&[u8]>; MAX_CONDITIONS]> = columns
+        .iter()
+        .take(n_conds)
+        .map(Bools::as_u8_slice_if_all_valid)
+        .collect();
 
-    let mut conditions = Vec::with_capacity(columns.len());
-    for i in 0..chunk.rows() {
-        let Some(state) = states.get_mut(i) else {
+    let mut start = 0;
+    while start < chunk.rows() {
+        let end = states.run_end(start);
+        let run = start..end;
+        start = end;
+        let Some(state) = states.get_mut(run.start) else {
             continue;
         };
-        // A NULL condition counts as false.
-        conditions.clear();
-        conditions.extend(columns.iter().map(|column| column.is_true(i)));
-        state.update(&conditions);
+        if state.num_conditions == n_conds && (state.conditions_met & all_set) == all_set {
+            continue;
+        }
+        let mut run_mask = 0u32;
+        for (bit, (col, slice)) in columns.iter().zip(slices.iter()).enumerate() {
+            if (state.conditions_met >> bit) & 1 != 0 {
+                continue;
+            }
+            // A NULL condition counts as false.
+            let hit = slice.map_or_else(
+                || run.clone().any(|row| col.is_true(row)),
+                |slice| slice[run.clone()].iter().any(|&b| b != 0),
+            );
+            if hit {
+                run_mask |= 1u32 << bit;
+            }
+        }
+        state.update_mask(run_mask, n_conds);
     }
 });
 
@@ -99,9 +127,10 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
     } = unsafe {
         FinalizeList::<RetentionState, BoolListKind>::from_raw(info, source, result, count, offset)
     };
+    let mut buf = [false; MAX_CONDITIONS];
     for i in 0..out.count() {
         match states.get(i) {
-            Some(state) => out.push(i, &state.finalize()),
+            Some(state) => out.push(i, state.finalize_into(&mut buf)),
             None => out.set_null(i),
         }
     }

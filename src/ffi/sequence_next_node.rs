@@ -9,7 +9,9 @@
 //! `Varchars`, which reads the `duckdb_string_t` 16-byte inline/pointer
 //! format).
 
-use super::view::{Combine, Finalize, States, Update, VarcharKind, Varchars, condition_mask};
+use super::view::{
+    Combine, FastConditions, Finalize, States, Update, VarcharKind, Varchars, condition_mask,
+};
 use crate::common::config::{conflict_message, out_of_memory_static};
 use crate::sequence_next_node::{Base, Direction, SequenceNextNodeState, StoreError};
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
@@ -112,51 +114,112 @@ fn update(call: Update<SequenceNextNodeState>) {
     let base_conditions = unsafe { chunk.bools(4) };
     // SAFETY: columns 5.. are registered as BOOLEAN (the event conditions).
     let event_conditions = unsafe { chunk.bool_range(FIXED_PARAMS..chunk.cols()) };
+    let ts_slice = timestamps.as_slice_if_all_valid();
+    let base_slice = base_conditions.as_u8_slice_if_all_valid();
+    let fast_conds = FastConditions::try_new(&event_conditions);
 
     // Last direction and base strings parsed in this chunk, with parses.
-    let mut last_direction: Option<([u8; 16], Direction)> = None;
-    let mut last_base: Option<([u8; 16], Base)> = None;
-    for i in 0..chunk.rows() {
-        let Some(state) = states.get_mut(i) else {
+    let mut cache = NextNodeConfigCache::default();
+
+    let mut start = 0;
+    while start < chunk.rows() {
+        let end = states.run_end(start);
+        let run = start..end;
+        start = end;
+        let Some(state) = states.get_mut(run.start) else {
             continue;
         };
 
-        // Every non-NULL direction and base is parsed: an unknown value or
-        // one that differs from the group's earlier rows is an error,
-        // whatever the row order.
-        let configured = record_direction(&directions, i, &mut last_direction, state)
-            .and_then(|()| record_base(&bases, i, &mut last_base, state));
-        if let Err(message) = configured {
+        // 1. Configuration. Every distinct non-NULL direction and base slot in
+        //    the run is parsed and checked against the state so invalid or
+        //    conflicting values cannot slip past on any row (including NULL-ts).
+        if let Err(message) = record_run_config(&directions, &bases, run.clone(), &mut cache, state)
+        {
             info.set_error(&message);
             return;
         }
 
-        // Set num_steps (once per state)
+        // Set num_steps once per state.
         if state.num_steps == 0 {
             state.num_steps = num_event_conditions;
         }
 
-        // Skip NULL timestamps
-        let Some(timestamp_us) = timestamps.get(i) else {
-            continue;
-        };
-
-        let bitmask = condition_mask(&event_conditions, i);
-
-        let Ok(value) = values.try_get(i) else {
-            info.set_error("sequence_next_node: event value is not valid UTF-8");
-            return;
-        };
-
-        // The state copies the value into its own buffer and grows fallibly:
-        // an allocation failure becomes a SQL error instead of aborting the
-        // host process.
-        if let Err(error) = state.try_push(timestamp_us, value, base_conditions.is_true(i), bitmask)
+        // 2. Events. Pre-reserve the whole run when timestamps are non-NULL.
+        if ts_slice.is_some()
+            && let Err(error) = state.try_reserve_events(run.len())
         {
             info.set_error(store_error_static(error));
             return;
         }
+
+        if let (Some(ts_slice), Some(base_slice), Some(fast)) =
+            (ts_slice, base_slice, fast_conds.as_ref())
+        {
+            for i in run {
+                let Ok(value) = values.try_get(i) else {
+                    info.set_error("sequence_next_node: event value is not valid UTF-8");
+                    return;
+                };
+                if let Err(error) =
+                    state.try_push(ts_slice[i], value, base_slice[i] != 0, fast.mask(i))
+                {
+                    info.set_error(store_error_static(error));
+                    return;
+                }
+            }
+        } else {
+            for i in run {
+                let Some(timestamp_us) = timestamps.get(i) else {
+                    continue;
+                };
+                let bitmask = condition_mask(&event_conditions, i);
+                let Ok(value) = values.try_get(i) else {
+                    info.set_error("sequence_next_node: event value is not valid UTF-8");
+                    return;
+                };
+                if let Err(error) =
+                    state.try_push(timestamp_us, value, base_conditions.is_true(i), bitmask)
+                {
+                    info.set_error(store_error_static(error));
+                    return;
+                }
+            }
+        }
     }
+}
+
+/// Per-chunk cache of the last parsed direction and base values.
+#[derive(Default)]
+struct NextNodeConfigCache {
+    last_direction: Option<([u8; 16], Direction)>,
+    last_base: Option<([u8; 16], Base)>,
+}
+
+/// Validates and records every distinct non-`NULL` direction and base slot in `run`.
+fn record_run_config(
+    directions: &Varchars,
+    bases: &Varchars,
+    run: std::ops::Range<usize>,
+    cache: &mut NextNodeConfigCache,
+    state: &mut SequenceNextNodeState,
+) -> Result<(), String> {
+    let mut checked_dir_slot: Option<[u8; 16]> = None;
+    let mut checked_base_slot: Option<[u8; 16]> = None;
+    for i in run {
+        if let Some(slot) = directions.slot(i)
+            && checked_dir_slot != Some(slot)
+        {
+            checked_dir_slot = Some(slot);
+            record_direction_slot(directions, i, slot, &mut cache.last_direction, state)?;
+        }
+        if let Some(slot) = bases.slot(i)
+            && checked_base_slot != Some(slot)
+        {
+            checked_base_slot = Some(slot);
+            record_base_slot(bases, i, slot, &mut cache.last_base, state)?;
+        }
+    }
+    Ok(())
 }
 
 /// Static non-allocating SQL error for a state that could not store another event.
@@ -167,22 +230,16 @@ const fn store_error_static(error: StoreError) -> &'static str {
     }
 }
 
-/// Records row `i`'s direction in the state, or returns the error message for
-/// an unknown direction or one that differs from the group's earlier rows.
-/// A `NULL` direction is ignored.
-///
-/// Normally the same string is on every row: its 16-byte `duckdb_string_t` slot
-/// is compared with the last row's (one comparison, however long the string),
-/// and only a new string is validated and parsed.
-fn record_direction(
+/// Records row `i`'s direction (already confirmed non-`NULL` with `raw` slot)
+/// in the state, or returns the error message for an unknown direction or one
+/// that differs from the group's earlier rows.
+fn record_direction_slot(
     directions: &Varchars,
     i: usize,
+    raw: [u8; 16],
     last: &mut Option<([u8; 16], Direction)>,
     state: &mut SequenceNextNodeState,
 ) -> Result<(), String> {
-    let Some(raw) = directions.slot(i) else {
-        return Ok(());
-    };
     let dir = match *last {
         Some((slot, dir)) if slot == raw => dir,
         _ => {
@@ -220,16 +277,15 @@ fn record_direction(
     }
 }
 
-/// Records row `i`'s base in the state; see [`record_direction`].
-fn record_base(
+/// Records row `i`'s base (already confirmed non-`NULL` with `raw` slot) in
+/// the state; see [`record_direction_slot`].
+fn record_base_slot(
     bases: &Varchars,
     i: usize,
+    raw: [u8; 16],
     last: &mut Option<([u8; 16], Base)>,
     state: &mut SequenceNextNodeState,
 ) -> Result<(), String> {
-    let Some(raw) = bases.slot(i) else {
-        return Ok(());
-    };
     let base = match *last {
         Some((slot, base)) if slot == raw => base,
         _ => {
@@ -367,9 +423,10 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
             _ => {}
         }
 
-        match state.finalize() {
-            // DuckDB copies the string, whatever its length.
-            Some(value) => out.write(i, &value),
+        match state.finalize_str() {
+            // DuckDB writes inline strings (<= 12 B) without allocation and
+            // copies longer strings into the vector's string heap.
+            Some(value) => out.write(i, value),
             None => out.set_null(i),
         }
     }

@@ -6,7 +6,7 @@
 //! `window_funnel_events` shares [`WindowFunnelState`] and the update/combine
 //! callbacks with `window_funnel` (see [`super::window_funnel`]) — it differs
 //! only in finalize, which returns the winning chain's step timestamps as
-//! `LIST(TIMESTAMP)` through [`super::view::Output`] instead of the step count.
+//! `LIST(TIMESTAMP)` through [`super::view::ListOutput`] instead of the step count.
 
 use super::view::{Combine, FinalizeList, TimestampListKind, Update};
 use super::window_funnel::{combine_impl, update_impl};

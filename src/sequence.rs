@@ -52,6 +52,12 @@ pub struct SequenceState {
     /// [`set_compiled_pattern`](Self::set_compiled_pattern), or compiled on
     /// first use in finalize).
     compiled_pattern: Option<Arc<CompiledPattern>>,
+    /// Whether this state observed at least one row with a non-`NULL`
+    /// timestamp (even if all boolean conditions on that row were false).
+    /// Allows the FFI layer to validate & record patterns on `NULL`-timestamp
+    /// rows while keeping all-`NULL`-timestamp groups returning `NULL` for
+    /// `sequence_match` / `sequence_count`.
+    pub has_valid_row: bool,
 }
 
 impl SequenceState {
@@ -62,6 +68,7 @@ impl SequenceState {
             events: smallvec::SmallVec::new_const(),
             pattern_str: None,
             compiled_pattern: None,
+            has_valid_row: false,
         }
     }
 
@@ -93,6 +100,7 @@ impl SequenceState {
     /// Only events where at least one condition is true are stored,
     /// as events with all-false conditions cannot match any `(?N)` step.
     pub fn update(&mut self, event: Event) {
+        self.has_valid_row = true;
         if event.has_any_condition() {
             self.events.push(event);
         }
@@ -107,13 +115,16 @@ impl SequenceState {
         let mut events = smallvec::SmallVec::with_capacity(self.events.len() + other.events.len());
         events.extend_from_slice(&self.events);
         events.extend_from_slice(&other.events);
+        let (pattern_str, compiled_pattern) = if self.pattern_str.is_some() {
+            (self.pattern_str.clone(), self.compiled_pattern.clone())
+        } else {
+            (other.pattern_str.clone(), other.compiled_pattern.clone())
+        };
         Self {
             events,
-            pattern_str: self
-                .pattern_str
-                .clone()
-                .or_else(|| other.pattern_str.clone()),
-            compiled_pattern: None, // Will be recompiled in finalize
+            pattern_str,
+            compiled_pattern,
+            has_valid_row: self.has_valid_row || other.has_valid_row,
         }
     }
 
@@ -129,6 +140,7 @@ impl SequenceState {
     /// layer rejects groups whose rows carry different patterns.)
     pub fn combine_in_place(&mut self, other: &Self) {
         self.events.extend_from_slice(&other.events);
+        self.has_valid_row |= other.has_valid_row;
         if self.pattern_str.is_none() {
             self.pattern_str.clone_from(&other.pattern_str);
             self.compiled_pattern.clone_from(&other.compiled_pattern);
@@ -465,6 +477,14 @@ mod tests {
         // would still give the right answer, but recompile for no reason).
         assert!(a.compiled_pattern.is_some());
         assert!(a.finalize_match().unwrap());
+
+        // API-1: `combine` preserves `compiled_pattern` just like `combine_in_place`.
+        let combined = a.combine(&b);
+        assert!(combined.compiled_pattern.is_some());
+        let empty = SequenceState::new();
+        let from_other = empty.combine(&a);
+        assert!(from_other.compiled_pattern.is_some());
+        assert!(from_other.has_valid_row);
     }
 
     #[test]

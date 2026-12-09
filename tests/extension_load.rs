@@ -60,6 +60,10 @@ fn build_release_cdylib() -> PathBuf {
 
     let status = Command::new(&cargo)
         .args(["build", "--release", "--lib"])
+        // The outer `e2e` test run may set `DUCKDB_DOWNLOAD_LIB=1` for
+        // `quack-rs-tools/bundled-test-prebuilt`, whereas `--lib` intentionally
+        // disables `libduckdb-sys`'s `download-lib` default feature.
+        .env_remove("DUCKDB_DOWNLOAD_LIB")
         .current_dir(manifest_dir)
         .status()
         .expect("failed to spawn `cargo build --release --lib`");
@@ -1562,6 +1566,7 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
             (true, '"') => quoted = false,
             (false, '"') => quoted = true,
             (false, ',') => row.push(std::mem::take(&mut field)),
+            (_, '\r') if chars.peek() == Some(&'\n') => {}
             (false, '\n') => {
                 row.push(std::mem::take(&mut field));
                 rows.push(std::mem::take(&mut row));
@@ -1637,4 +1642,126 @@ fn function_descriptions_cover_every_function_and_their_examples_run() {
     }
     described.sort_unstable();
     assert_eq!(described, expected, "one row per registered function");
+}
+
+/// CORR-1 regression: a `NULL` timestamp followed by a run of `NULL` gaps
+/// spanning `DuckDB`'s `WindowSegmentTree` node boundary (row 528) used to
+/// flip from `NULL` to `1` for 73 rows because `SessionizeBoundaryState::combine`
+/// violated monoid right-identity and `NULL` gaps were skipped instead of
+/// marking the row `NULL`.
+#[test]
+fn sessionize_null_gap_does_not_flip_across_segment_tree_boundary() {
+    let db = load_extension();
+    let bad_rows: i64 = db
+        .query_one(
+            "WITH t AS (
+               SELECT i,
+                 CASE WHEN i = 512 THEN NULL
+                      ELSE TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i) MINUTE END AS ts,
+                 CASE WHEN i BETWEEN 513 AND 600 THEN NULL
+                      ELSE INTERVAL '30 minutes' END AS gap
+               FROM range(1, 610) r(i)
+             ),
+             s AS (
+               SELECT i,
+                      sessionize(ts, gap) OVER (
+                        ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                      ) AS sid
+               FROM t
+             )
+             SELECT count(*) FROM s
+             WHERE (i BETWEEN 512 AND 600 AND sid IS NOT NULL)
+                OR (i = 511 AND sid IS DISTINCT FROM 1)
+                OR (i = 601 AND sid IS DISTINCT FROM 2)",
+        )
+        .unwrap();
+    assert_eq!(bad_rows, 0);
+}
+
+/// CORR-2 regression: 1-step `window_funnel_events` must stop at the FIRST
+/// matching event (not return the last) across every mode.
+#[test]
+fn single_step_window_funnel_events_returns_first_match() {
+    let db = load_extension();
+    let ok: bool = db
+        .query_one(
+            "WITH t(ts, c1) AS (VALUES
+               (TIMESTAMP '2026-01-01 00:00:00', true),
+               (TIMESTAMP '2026-01-01 00:01:00', true),
+               (TIMESTAMP '2026-01-01 00:02:00', true))
+             SELECT window_funnel_events(INTERVAL '1 hour', ts, c1) = [TIMESTAMP '2026-01-01 00:00:00']
+                AND window_funnel_events(INTERVAL '1 hour', 'strict_once', ts, c1) = [TIMESTAMP '2026-01-01 00:00:00']
+                AND window_funnel_events(INTERVAL '1 hour', 'strict_order', ts, c1) = [TIMESTAMP '2026-01-01 00:00:00']
+                AND window_funnel_events(INTERVAL '1 hour', 'strict_increase', ts, c1) = [TIMESTAMP '2026-01-01 00:00:00']
+                AND window_funnel_events(INTERVAL '1 hour', 'strict_deduplication', ts, c1) = [TIMESTAMP '2026-01-01 00:00:00']
+             FROM t",
+        )
+        .unwrap();
+    assert!(ok);
+}
+
+/// CORR-3 regression: `NULL`-timestamp rows must still validate and record
+/// window/mode/pattern/gap configuration, while all-`NULL`-timestamp groups
+/// continue to return `NULL` for `sequence_match` / `sequence_count`.
+#[test]
+fn null_timestamp_rows_validate_and_preserve_configs() {
+    let db = load_extension();
+    // Invalid mode on a NULL-timestamp row must error.
+    let err = db
+        .execute_batch(
+            "SELECT window_funnel(INTERVAL '1 hour', m, ts, c1, c2)
+             FROM (VALUES
+               ('totally_bogus_mode', NULL::TIMESTAMP, true, false),
+               (NULL, TIMESTAMP '2026-01-01 00:00:00', true, false),
+               (NULL, TIMESTAMP '2026-01-01 00:01:00', false, true)) t(m, ts, c1, c2)",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown mode"), "{err}");
+
+    // Invalid pattern on a NULL-timestamp row must error.
+    let err = db
+        .execute_batch(
+            "SELECT sequence_match(p, ts, c1, c2)
+             FROM (VALUES
+               ('(((INVALID PATTERN', NULL::TIMESTAMP, true, false),
+               ('(?1)(?2)', TIMESTAMP '2026-01-01 00:00:00', true, false)) t(p, ts, c1, c2)",
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid sequence pattern"),
+        "{err}"
+    );
+
+    // Valid mode on a NULL-timestamp row must apply to later rows with NULL mode.
+    let steps: i32 = db
+        .query_one(
+            "SELECT window_funnel(INTERVAL '1 hour', m, ts, c1, c2)
+             FROM (VALUES
+               ('strict_increase', NULL::TIMESTAMP, false, false),
+               (NULL, TIMESTAMP '2026-01-01 00:00:00', true, false),
+               (NULL, TIMESTAMP '2026-01-01 00:00:00', false, true)) t(m, ts, c1, c2)",
+        )
+        .unwrap();
+    assert_eq!(steps, 1);
+
+    // Valid pattern on a NULL-timestamp row must apply to later rows with NULL pattern.
+    let matched: bool = db
+        .query_one(
+            "SELECT sequence_match(p, ts, c1, c2)
+             FROM (VALUES
+               ('(?1)(?2)', NULL::TIMESTAMP, false, false),
+               (NULL, TIMESTAMP '2026-01-01 00:00:00', true, false),
+               (NULL, TIMESTAMP '2026-01-01 00:01:00', false, true)) t(p, ts, c1, c2)",
+        )
+        .unwrap();
+    assert!(matched);
+
+    // Invalid month-based gap on a NULL-timestamp row in sessionize must error.
+    let err = db
+        .execute_batch(
+            "SELECT sessionize(ts, gap) OVER (ORDER BY i)
+             FROM (VALUES (1, NULL::TIMESTAMP, INTERVAL '1 month')) t(i, ts, gap)",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("month-based"), "{err}");
 }

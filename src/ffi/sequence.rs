@@ -7,7 +7,9 @@
 //! registration, [`quack_rs::aggregate::FfiState`] for safe state management,
 //! and [`quack_rs::vector::VectorReader`] for safe vector reading.
 
-use super::view::{BoolKind, Combine, Finalize, I64Kind, States, Update, condition_mask};
+use super::view::{
+    BoolKind, Combine, FastConditions, Finalize, I64Kind, States, Update, Varchars, condition_mask,
+};
 use crate::common::config::{conflict_message, out_of_memory_static};
 use crate::common::event::Event;
 use crate::pattern::parser::{CompiledPattern, parse_pattern};
@@ -114,11 +116,14 @@ quack_rs::aggregate_finalize_callback!(
                 out.set_null(i);
                 continue;
             };
+            // An empty or all-NULL-timestamp group, or one with no non-NULL
+            // pattern, finalizes as NULL (Decision #4 / CORR-3).
+            if !state.has_valid_row || state.pattern_str.is_none() {
+                out.set_null(i);
+                continue;
+            }
             match state.finalize_match() {
                 Ok(matched) => out.write(i, matched),
-                // A NULL pattern finalizes as NULL; any other error (an
-                // invalid pattern) aborts the query.
-                Err(_) if state.pattern_str.is_none() => out.set_null(i),
                 Err(e) => {
                     info.set_error(&format!("sequence_match: {e}"));
                     out.set_null(i);
@@ -147,11 +152,12 @@ quack_rs::aggregate_finalize_callback!(
                 out.set_null(i);
                 continue;
             };
+            if !state.has_valid_row || state.pattern_str.is_none() {
+                out.set_null(i);
+                continue;
+            }
             match state.finalize_count() {
                 Ok(n) => out.write(i, n),
-                // A NULL pattern finalizes as NULL; any other error (an
-                // invalid pattern) aborts the query.
-                Err(_) if state.pattern_str.is_none() => out.set_null(i),
                 Err(e) => {
                     info.set_error(&format!("sequence_count: {e}"));
                     out.set_null(i);
@@ -201,16 +207,18 @@ fn quote_pattern(pattern: &str) -> String {
 /// Update shared by `sequence_match`, `sequence_count` and
 /// `sequence_match_events`: columns (VARCHAR pattern, TIMESTAMP, BOOLEAN...).
 ///
-/// A row with a `NULL` timestamp is skipped entirely, so a group whose
-/// timestamps are all `NULL` finalizes like an empty group. A row with a
-/// `NULL` pattern still contributes its event: the pattern is configuration
-/// for the whole group, and `NULL` means "not given on this row", so one
-/// non-`NULL` pattern in the group applies to every row (a group with no
-/// pattern at all finalizes to `NULL`). The
-/// first pattern a state sees is parsed and validated (a malformed pattern
-/// aborts the query with the parser's position-annotated message); a
-/// different pattern later in the group is an error. `func` names the SQL
-/// function in error messages.
+/// A row with a `NULL` timestamp still validates and records any non-`NULL`
+/// pattern argument (so malformed or conflicting patterns never slip past and
+/// a valid pattern on a `NULL`-timestamp row is preserved for the group),
+/// without recording an event or setting `has_valid_row` (so a group whose
+/// timestamps are all `NULL` still finalizes to `NULL`). A row with a `NULL`
+/// pattern still contributes its event: the pattern is configuration for the
+/// whole group, and `NULL` means "not given on this row", so one non-`NULL`
+/// pattern in the group applies to every row (a group with no pattern at all
+/// finalizes to `NULL`). The first pattern a state sees is parsed and
+/// validated (a malformed pattern aborts the query with the parser's
+/// position-annotated message); a different pattern later in the group is an
+/// error. `func` names the SQL function in error messages.
 pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
     let Update {
         info,
@@ -223,6 +231,8 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
     let timestamps = unsafe { chunk.timestamps(1) };
     // SAFETY: every column after the timestamp is registered as BOOLEAN.
     let conditions = unsafe { chunk.bool_range(2..chunk.cols()) };
+    let ts_slice = timestamps.as_slice_if_all_valid();
+    let fast_conds = FastConditions::try_new(&conditions);
     // The last distinct pattern in this chunk: its raw slot, text and
     // compiled form.
     let mut last_pattern: Option<([u8; 16], Arc<str>, Arc<CompiledPattern>)> = None;
@@ -239,76 +249,20 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
             continue;
         };
 
-        // 1. Patterns. Rows of the run that repeat the previous row's raw
-        //    slot carry the same string, already checked for this state.
-        let mut checked_slot: Option<[u8; 16]> = None;
-        for i in run.clone() {
-            if !timestamps.is_valid(i) {
-                continue;
-            }
-            let Some(slot) = patterns.slot(i) else {
-                continue;
-            };
-            if checked_slot == Some(slot) {
-                continue;
-            }
-            checked_slot = Some(slot);
-            // Parse each distinct value once per chunk and share it, so a
-            // state takes it without allocating.
-            if !matches!(&last_pattern, Some((cached, _, _)) if *cached == slot) {
-                let s = match patterns.try_get(i) {
-                    Ok(Some(s)) => s,
-                    Ok(None) => continue,
-                    Err(_) => {
-                        info.set_error(&format!("{func}: pattern argument is not valid UTF-8"));
-                        return;
-                    }
-                };
-                match &mut last_pattern {
-                    Some((cached, text, _)) if &**text == s => *cached = slot,
-                    _ => match parse_pattern(s) {
-                        Err(e) => {
-                            info.set_error(&format!(
-                                "invalid sequence pattern {}: {e}",
-                                quote_pattern(s)
-                            ));
-                            return;
-                        }
-                        // As in ClickHouse, a condition number beyond those
-                        // passed is an error, not a step that never matches.
-                        Ok(p) if p.max_condition().is_some_and(|n| n > conditions.len()) => {
-                            info.set_error(&format!(
-                                "invalid sequence pattern {}: condition (?{}) is out of \
-                                 range; {} conditions were passed",
-                                quote_pattern(s),
-                                p.max_condition().unwrap_or(0),
-                                conditions.len()
-                            ));
-                            return;
-                        }
-                        Ok(p) => last_pattern = Some((slot, Arc::from(s), Arc::new(p))),
-                    },
-                }
-            }
-            let Some((_, text, compiled)) = last_pattern.as_ref() else {
-                continue;
-            };
-            match &state.pattern_str {
-                None => state.set_compiled_pattern(text, compiled),
-                Some(existing) if Arc::ptr_eq(existing, text) => {}
-                // The same pattern from an earlier chunk: adopt this chunk's
-                // copy so later checks compare pointers.
-                Some(existing) if existing == text => state.replace_pattern(text, compiled),
-                Some(existing) => {
-                    info.set_error(&conflict_message(
-                        func,
-                        "pattern",
-                        &quote_pattern(existing),
-                        &quote_pattern(text),
-                    ));
-                    return;
-                }
-            }
+        // 1. Patterns. Validate and record every non-NULL pattern across ALL
+        //    rows of the run — including NULL-timestamp rows (CORR-3) — so
+        //    malformed or conflicting patterns never slip past silently and a
+        //    valid pattern on a NULL-timestamp row is preserved for the group.
+        if let Err(message) = record_run_patterns(
+            &patterns,
+            run.clone(),
+            conditions.len(),
+            func,
+            &mut last_pattern,
+            state,
+        ) {
+            info.set_error(&message);
+            return;
         }
 
         // 2. Events. Reserve the run once, fallibly (an allocation failure
@@ -321,14 +275,106 @@ pub(super) fn update_impl(call: Update<SequenceState>, func: &str) {
             info.set_error(out_of_memory_static(func));
             return;
         }
-        state.events.extend(run.filter_map(|i| {
-            let timestamp_us = timestamps.get(i)?;
-            let bitmask = condition_mask(&conditions, i);
-            // Only events with a true condition can match a `(?N)` step (as
-            // in `SequenceState::update`).
-            (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
-        }));
+        if let (Some(ts_slice), Some(fast)) = (ts_slice, fast_conds.as_ref()) {
+            if !run.is_empty() {
+                state.has_valid_row = true;
+            }
+            let run_start = run.start;
+            state
+                .events
+                .extend(
+                    ts_slice[run]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(offset, &timestamp_us)| {
+                            let bitmask = fast.mask(run_start + offset);
+                            // Only events with a true condition can match a `(?N)` step (as
+                            // in `SequenceState::update`).
+                            (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
+                        }),
+                );
+        } else {
+            state.events.extend(run.filter_map(|i| {
+                let timestamp_us = timestamps.get(i)?;
+                state.has_valid_row = true;
+                let bitmask = condition_mask(&conditions, i);
+                // Only events with a true condition can match a `(?N)` step (as
+                // in `SequenceState::update`).
+                (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
+            }));
+        }
     }
+}
+
+/// Validates and records every non-`NULL` pattern in `run` onto `state`.
+fn record_run_patterns(
+    patterns: &Varchars,
+    run: std::ops::Range<usize>,
+    num_conditions: usize,
+    func: &str,
+    last_pattern: &mut Option<([u8; 16], Arc<str>, Arc<CompiledPattern>)>,
+    state: &mut SequenceState,
+) -> Result<(), String> {
+    let mut checked_slot: Option<[u8; 16]> = None;
+    for i in run {
+        let Some(slot) = patterns.slot(i) else {
+            continue;
+        };
+        if checked_slot == Some(slot) {
+            continue;
+        }
+        checked_slot = Some(slot);
+        // Parse each distinct value once per chunk and share it, so a
+        // state takes it without allocating.
+        if !matches!(last_pattern, Some((cached, _, _)) if *cached == slot) {
+            let s = match patterns.try_get(i) {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(_) => return Err(format!("{func}: pattern argument is not valid UTF-8")),
+            };
+            match last_pattern {
+                Some((cached, text, _)) if &**text == s => *cached = slot,
+                _ => match parse_pattern(s) {
+                    Err(e) => {
+                        return Err(format!(
+                            "invalid sequence pattern {}: {e}",
+                            quote_pattern(s)
+                        ));
+                    }
+                    // As in ClickHouse, a condition number beyond those
+                    // passed is an error, not a step that never matches.
+                    Ok(p) if p.max_condition().is_some_and(|n| n > num_conditions) => {
+                        return Err(format!(
+                            "invalid sequence pattern {}: condition (?{}) is out of \
+                             range; {num_conditions} conditions were passed",
+                            quote_pattern(s),
+                            p.max_condition().unwrap_or(0),
+                        ));
+                    }
+                    Ok(p) => *last_pattern = Some((slot, Arc::from(s), Arc::new(p))),
+                },
+            }
+        }
+        let Some((_, text, compiled)) = last_pattern.as_ref() else {
+            continue;
+        };
+        match &state.pattern_str {
+            None => state.set_compiled_pattern(text, compiled),
+            Some(existing) if Arc::ptr_eq(existing, text) => {}
+            // The same pattern from an earlier chunk: adopt this chunk's
+            // copy so later checks compare pointers.
+            Some(existing) if existing == text => state.replace_pattern(text, compiled),
+            Some(existing) => {
+                return Err(conflict_message(
+                    func,
+                    "pattern",
+                    &quote_pattern(existing),
+                    &quote_pattern(text),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Combine shared by the `sequence_*` functions: appends the source's events

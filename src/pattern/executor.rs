@@ -4,9 +4,11 @@
 //! Pattern executor for sequence matching.
 //!
 //! Executes compiled patterns against sorted event streams. Common shapes
-//! (`(?1)(?2)`, `(?1).*(?2)`) use linear fast paths; every other pattern goes
-//! through a feasibility-then-greedy matcher (described below) that runs in
-//! O(s · n log n) for `n` events and `s` pattern steps.
+//! (`(?1)(?2)`, `(?1).*(?2)`) use linear fast paths (Shift-And bit-parallelism
+//! for adjacent conditions up to 1,024 steps; single-pass counter for
+//! wildcard-separated conditions); every other pattern goes through a
+//! feasibility-then-greedy matcher (described below) that runs in O(s · n)
+//! worst-case time for `n` events and `s` pattern steps.
 //!
 //! # Semantics
 //!
@@ -37,12 +39,20 @@
 //! positions from an earlier position (for the same anchor), that vector's
 //! consumed positions are exactly those a greedy walk picks when it always
 //! takes the earliest position from which the rest of the pattern can still
-//! complete. The matcher computes that "can still complete" set with one
-//! backward pass per consuming step and then walks forward greedily.
+//! complete. The matcher normalizes redundant gap gates, computes feasibility
+//! with monotonic two-pointer gate cursors in O(s · n) time (using only two
+//! rolling bitsets for `sequence_match`), and walks forward greedily.
 
-use crate::common::event::Event;
+use crate::common::event::{Event, MAX_EVENT_CONDITIONS};
 use crate::common::timestamp::MICROS_PER_SECOND;
 use crate::pattern::parser::{CompiledPattern, PatternError, PatternStep, TimeOp};
+use std::collections::BTreeSet;
+
+/// Maximum number of 64-bit words in the stack-allocated Shift-And state
+/// (16 words = 1,024 steps, matching `MAX_PATTERN_STEPS`).
+const MAX_SHIFT_AND_WORDS: usize = 16;
+/// Maximum step count handled by the Shift-And fast path.
+const MAX_SHIFT_AND_STEPS: usize = MAX_SHIFT_AND_WORDS * 64;
 
 /// Result of executing a pattern against an event stream.
 #[derive(Debug, Clone)]
@@ -64,20 +74,21 @@ pub struct MatchResult {
 ///
 /// # Algorithm
 ///
-/// - **Adjacent conditions only** (`(?1)(?2)(?3)`): a sliding window of `k`
-///   events, O(n · k) worst case (k is at most 1024; a mismatch advances one
-///   event, so typical input costs O(n)).
+/// - **Adjacent conditions only** (`(?1)(?2)(?3)`, up to 1,024 steps):
+///   bit-parallel Shift-And over condition bitmasks, O(n · ceil(k / 64))
+///   worst-case time and O(1) heap space.
 /// - **Wildcard-separated conditions** (`(?1).*(?2).*(?3)`): O(n) single-pass
 ///   linear scan with a step counter.
 /// - **Everything else** (time constraints, `.`, mixed shapes): the
-///   feasibility-then-greedy matcher, O(s · n log n) for `s` steps (see the
-///   module docs).
+///   feasibility-then-greedy matcher with normalized gaps and monotonic
+///   two-pointer gate cursors, O(s · n) worst-case time for `s` steps.
 ///
 /// # Errors
 ///
 /// Returns a [`PatternError`] if the general matcher cannot allocate its
-/// working memory (about one bit per event per `(?N)`/`.` step plus 8 bytes
-/// per event); the fast paths need none.
+/// working memory (two rolling bitsets plus one `u32` index per event for
+/// `sequence_match`, or one bit per event per `(?N)`/`.` step for
+/// `sequence_count`); the fast paths need none.
 pub fn execute_pattern(
     pattern: &CompiledPattern,
     events: &[Event],
@@ -104,13 +115,17 @@ pub fn execute_pattern(
     }
 
     match classify_pattern(pattern) {
-        PatternShape::AdjacentConditions => Ok(with_conditions(pattern, |conds| {
-            fast_adjacent(events, conds, count_all)
-        })),
+        PatternShape::AdjacentConditions if pattern.steps.len() <= MAX_SHIFT_AND_STEPS => {
+            Ok(with_conditions(pattern, |conds| {
+                fast_adjacent(events, conds, count_all)
+            }))
+        }
         PatternShape::WildcardSeparated => Ok(with_conditions(pattern, |conds| {
             fast_wildcard(events, conds, count_all)
         })),
-        PatternShape::Complex => Matcher::new(pattern, events).execute(count_all),
+        PatternShape::AdjacentConditions | PatternShape::Complex => {
+            Matcher::new(pattern, events).execute(count_all)
+        }
     }
 }
 
@@ -133,10 +148,18 @@ pub fn execute_pattern_events(
     if events.is_empty() || pattern.steps.is_empty() {
         return Ok(Vec::new());
     }
-    if classify_pattern(pattern) == PatternShape::WildcardSeparated {
-        return Ok(with_conditions(pattern, |conds| {
-            fast_wildcard_events(events, conds)
-        }));
+    match classify_pattern(pattern) {
+        PatternShape::AdjacentConditions if pattern.steps.len() <= MAX_SHIFT_AND_STEPS => {
+            return Ok(with_conditions(pattern, |conds| {
+                fast_adjacent_events(events, conds)
+            }));
+        }
+        PatternShape::WildcardSeparated => {
+            return Ok(with_conditions(pattern, |conds| {
+                fast_wildcard_events(events, conds)
+            }));
+        }
+        PatternShape::AdjacentConditions | PatternShape::Complex => {}
     }
     Matcher::new(pattern, events).execute_events()
 }
@@ -210,14 +233,12 @@ fn with_conditions<R>(pattern: &CompiledPattern, f: impl FnOnce(&[usize]) -> R) 
     f(&buffer[..len])
 }
 
-/// Fast path for adjacent-condition patterns like `(?1)(?2)(?3)`.
+/// Fast path for adjacent-condition patterns like `(?1)(?2)(?3)` (`k <= 1024`).
 ///
-/// Scans with a sliding window of `k` events, checking each window for a
-/// consecutive match of all conditions. O(1) space. Each window is checked
-/// until its first mismatch and then advances one event, so the time is
-/// O(n) when mismatches come early and O(n · k) when they come late (a
-/// 1,000-step pattern over 1M events with a mismatch at every 999th took
-/// 0.86 s in the audit).
+/// Uses Baeza-Yates–Gonnet Shift-And bit-parallelism over event condition
+/// bitmasks: O(n) for `k <= 64` (register-sized bitset) and
+/// O(n · ceil(k / 64)) for `64 < k <= 1024`, immune to late-mismatch
+/// quadratic blowup.
 fn fast_adjacent(events: &[Event], conditions: &[usize], count_all: bool) -> MatchResult {
     let k = conditions.len();
     if events.len() < k {
@@ -226,19 +247,39 @@ fn fast_adjacent(events: &[Event], conditions: &[usize], count_all: bool) -> Mat
             count: 0,
         };
     }
+    if k <= 64 {
+        fast_adjacent_single_word(events, conditions, count_all)
+    } else {
+        fast_adjacent_multi_word(events, conditions, count_all)
+    }
+}
 
-    let mut total = 0;
-    let mut i = 0;
-    while i + k <= events.len() {
-        let mut matched = true;
-        for (j, &cond_idx) in conditions.iter().enumerate() {
-            if !events[i + j].condition(cond_idx) {
-                matched = false;
-                i += 1;
-                break;
-            }
+fn fast_adjacent_single_word(
+    events: &[Event],
+    conditions: &[usize],
+    count_all: bool,
+) -> MatchResult {
+    let k = conditions.len();
+    let mut table = [0u64; MAX_EVENT_CONDITIONS];
+    let mut used_mask = 0u32;
+    for (j, &cond_idx) in conditions.iter().enumerate() {
+        if cond_idx < MAX_EVENT_CONDITIONS {
+            table[cond_idx] |= 1u64 << j;
+            used_mask |= 1u32 << cond_idx;
         }
-        if matched {
+    }
+    let accept = 1u64 << (k - 1);
+    let mut state = 0u64;
+    let mut total = 0usize;
+    for event in events {
+        let mut m = event.conditions & used_mask;
+        let mut hit = 0u64;
+        while m != 0 {
+            hit |= table[m.trailing_zeros() as usize];
+            m &= m - 1;
+        }
+        state = ((state << 1) | 1) & hit;
+        if (state & accept) != 0 {
             total += 1;
             if !count_all {
                 return MatchResult {
@@ -246,7 +287,75 @@ fn fast_adjacent(events: &[Event], conditions: &[usize], count_all: bool) -> Mat
                     count: 1,
                 };
             }
-            i += k; // Non-overlapping: advance past the match
+            // Non-overlapping: every full match has fixed length `k`, so
+            // clearing all partial prefixes resumes strictly after this event.
+            state = 0;
+        }
+    }
+    MatchResult {
+        matched: total > 0,
+        count: total,
+    }
+}
+
+fn fast_adjacent_multi_word(
+    events: &[Event],
+    conditions: &[usize],
+    count_all: bool,
+) -> MatchResult {
+    let k = conditions.len();
+    let words = k.div_ceil(64);
+    let mut table = [[0u64; MAX_SHIFT_AND_WORDS]; MAX_EVENT_CONDITIONS];
+    let mut used_mask = 0u32;
+    for (j, &cond_idx) in conditions.iter().enumerate() {
+        if cond_idx < MAX_EVENT_CONDITIONS {
+            table[cond_idx][j / 64] |= 1u64 << (j % 64);
+            used_mask |= 1u32 << cond_idx;
+        }
+    }
+    let accept_word = (k - 1) / 64;
+    let accept_bit = 1u64 << ((k - 1) % 64);
+    let mut state = [0u64; MAX_SHIFT_AND_WORDS];
+    let mut hit_buf = [0u64; MAX_SHIFT_AND_WORDS];
+    let mut total = 0usize;
+
+    for event in events {
+        let mut m = event.conditions & used_mask;
+        if m == 0 {
+            state[..words].fill(0);
+            continue;
+        }
+        let first = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let hit: &[u64] = if m == 0 {
+            &table[first][..words]
+        } else {
+            hit_buf[..words].copy_from_slice(&table[first][..words]);
+            while m != 0 {
+                let row = &table[m.trailing_zeros() as usize];
+                for (dst, &src) in hit_buf[..words].iter_mut().zip(&row[..words]) {
+                    *dst |= src;
+                }
+                m &= m - 1;
+            }
+            &hit_buf[..words]
+        };
+
+        let mut carry = 1u64;
+        for (slot, &h) in state[..words].iter_mut().zip(hit) {
+            let next_carry = *slot >> 63;
+            *slot = ((*slot << 1) | carry) & h;
+            carry = next_carry;
+        }
+        if (state[accept_word] & accept_bit) != 0 {
+            total += 1;
+            if !count_all {
+                return MatchResult {
+                    matched: true,
+                    count: 1,
+                };
+            }
+            state[..words].fill(0);
         }
     }
 
@@ -254,6 +363,126 @@ fn fast_adjacent(events: &[Event], conditions: &[usize], count_all: bool) -> Mat
         matched: total > 0,
         count: total,
     }
+}
+
+/// Event-collecting Shift-And fast path for adjacent-condition patterns
+/// (`k <= 1024`).
+///
+/// Tracks the earliest occurrence of the longest prefix reached. Because every
+/// chain of length `L` is contiguous (`events[end + 1 - L ..= end]`),
+/// updating `(best_len, best_end)` strictly on `cur_len > best_len` yields the
+/// first full match when one exists, or the lexicographically earliest chain
+/// reaching the furthest step otherwise.
+fn fast_adjacent_events(events: &[Event], conditions: &[usize]) -> Vec<i64> {
+    let (best_len, best_end) = if conditions.len() <= 64 {
+        fast_adjacent_events_single_word(events, conditions)
+    } else {
+        fast_adjacent_events_multi_word(events, conditions)
+    };
+    if best_len == 0 {
+        return Vec::new();
+    }
+    let start = best_end + 1 - best_len;
+    events[start..=best_end]
+        .iter()
+        .map(|e| e.timestamp_us)
+        .collect()
+}
+
+fn fast_adjacent_events_single_word(events: &[Event], conditions: &[usize]) -> (usize, usize) {
+    let k = conditions.len();
+    let mut table = [0u64; MAX_EVENT_CONDITIONS];
+    let mut used_mask = 0u32;
+    for (j, &cond_idx) in conditions.iter().enumerate() {
+        if cond_idx < MAX_EVENT_CONDITIONS {
+            table[cond_idx] |= 1u64 << j;
+            used_mask |= 1u32 << cond_idx;
+        }
+    }
+    let mut state = 0u64;
+    let mut best_len = 0usize;
+    let mut best_end = 0usize;
+    for (i, event) in events.iter().enumerate() {
+        let mut m = event.conditions & used_mask;
+        let mut hit = 0u64;
+        while m != 0 {
+            hit |= table[m.trailing_zeros() as usize];
+            m &= m - 1;
+        }
+        state = ((state << 1) | 1) & hit;
+        if state != 0 {
+            let cur_len = 64 - state.leading_zeros() as usize;
+            if cur_len > best_len {
+                best_len = cur_len;
+                best_end = i;
+                if best_len == k {
+                    break;
+                }
+            }
+        }
+    }
+    (best_len, best_end)
+}
+
+fn fast_adjacent_events_multi_word(events: &[Event], conditions: &[usize]) -> (usize, usize) {
+    let k = conditions.len();
+    let words = k.div_ceil(64);
+    let mut table = [[0u64; MAX_SHIFT_AND_WORDS]; MAX_EVENT_CONDITIONS];
+    let mut used_mask = 0u32;
+    for (j, &cond_idx) in conditions.iter().enumerate() {
+        if cond_idx < MAX_EVENT_CONDITIONS {
+            table[cond_idx][j / 64] |= 1u64 << (j % 64);
+            used_mask |= 1u32 << cond_idx;
+        }
+    }
+    let mut state = [0u64; MAX_SHIFT_AND_WORDS];
+    let mut hit_buf = [0u64; MAX_SHIFT_AND_WORDS];
+    let mut best_len = 0usize;
+    let mut best_end = 0usize;
+
+    for (i, event) in events.iter().enumerate() {
+        let mut m = event.conditions & used_mask;
+        if m == 0 {
+            state[..words].fill(0);
+            continue;
+        }
+        let first = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let hit: &[u64] = if m == 0 {
+            &table[first][..words]
+        } else {
+            hit_buf[..words].copy_from_slice(&table[first][..words]);
+            while m != 0 {
+                let row = &table[m.trailing_zeros() as usize];
+                for (dst, &src) in hit_buf[..words].iter_mut().zip(&row[..words]) {
+                    *dst |= src;
+                }
+                m &= m - 1;
+            }
+            &hit_buf[..words]
+        };
+
+        let mut carry = 1u64;
+        for (slot, &h) in state[..words].iter_mut().zip(hit) {
+            let next_carry = *slot >> 63;
+            *slot = ((*slot << 1) | carry) & h;
+            carry = next_carry;
+        }
+        for (w, &word) in state[..words].iter().enumerate().skip(best_len / 64).rev() {
+            if word != 0 {
+                let cur_len = w * 64 + (64 - word.leading_zeros() as usize);
+                if cur_len > best_len {
+                    best_len = cur_len;
+                    best_end = i;
+                }
+                break;
+            }
+        }
+        if best_len == k {
+            break;
+        }
+    }
+    (best_len, best_end)
 }
 
 /// Fast path for wildcard-separated patterns like `(?1).*(?2).*(?3)`.
@@ -308,7 +537,7 @@ fn fast_wildcard_events(events: &[Event], conditions: &[usize]) -> Vec<i64> {
 }
 
 /// A non-consuming step inside a gap.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GapStep {
     /// `.*`
     AnyEvents,
@@ -316,16 +545,348 @@ enum GapStep {
     Gate(TimeOp, i64),
 }
 
+/// A normalized gap between two consumers (or the trailing tail gap).
+#[derive(Debug, Clone)]
+enum Gap {
+    /// Provably unsatisfiable (e.g. `(?t>=10)(?t<=5)`).
+    Impossible,
+    /// Normalized non-consuming steps (empty means adjacent).
+    Steps(Vec<GapStep>),
+}
+
+impl Gap {
+    fn as_slice(&self) -> Option<&[GapStep]> {
+        match self {
+            Self::Impossible => None,
+            Self::Steps(steps) => Some(steps),
+        }
+    }
+
+    fn is_empty_steps(&self) -> bool {
+        matches!(self, Self::Steps(steps) if steps.is_empty())
+    }
+}
+
+/// Canonicalizes a non-tail gate against `elapsed >= 0`.
+enum CanonStep {
+    Impossible,
+    AnyEvents,
+    Gte(i64),
+    Lte(i64),
+    Eq(i64),
+    Ne(i64),
+}
+
+fn canonicalize_non_tail(step: GapStep) -> CanonStep {
+    match step {
+        GapStep::AnyEvents => CanonStep::AnyEvents,
+        GapStep::Gate(op, t) => match op {
+            TimeOp::Gte => {
+                if t <= 0 {
+                    CanonStep::AnyEvents
+                } else {
+                    CanonStep::Gte(t)
+                }
+            }
+            TimeOp::Gt => {
+                if t < 0 {
+                    CanonStep::AnyEvents
+                } else {
+                    t.checked_add(1)
+                        .map_or(CanonStep::Impossible, CanonStep::Gte)
+                }
+            }
+            TimeOp::Lte => {
+                if t < 0 {
+                    CanonStep::Impossible
+                } else {
+                    CanonStep::Lte(t)
+                }
+            }
+            TimeOp::Lt => {
+                if t <= 0 {
+                    CanonStep::Impossible
+                } else {
+                    CanonStep::Lte(t - 1)
+                }
+            }
+            TimeOp::Eq => {
+                if t < 0 {
+                    CanonStep::Impossible
+                } else {
+                    CanonStep::Eq(t)
+                }
+            }
+            TimeOp::Ne => {
+                if t < 0 {
+                    CanonStep::AnyEvents
+                } else {
+                    CanonStep::Ne(t)
+                }
+            }
+        },
+    }
+}
+
+/// Exact cursor invariants tracked while normalizing the `init` prefix of a
+/// non-tail gap:
+/// - `lb`: guaranteed lower bound `elapsed(b, p) >= lb` (also holds for all
+///   `q >= p` because elapsed time is non-decreasing).
+/// - `ub`: guaranteed upper bound `elapsed(b, p) <= ub` at the current `p`
+///   only (invalidated whenever a gate can advance `p`).
+/// - `exact`: `Some(x)` when `elapsed(b, p) == x` at the current `p`.
+/// - `neq_here`: values `v > lb` known to satisfy `elapsed(b, p) != v` at the
+///   current `p` (entries `>= T` are invalidated if `p` can advance across
+///   them).
+struct GapNormalizer {
+    out: Vec<GapStep>,
+    lb: i64,
+    ub: Option<i64>,
+    exact: Option<i64>,
+    neq_here: BTreeSet<i64>,
+}
+
+impl GapNormalizer {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            lb: 0,
+            ub: None,
+            exact: None,
+            neq_here: BTreeSet::new(),
+        }
+    }
+
+    fn push_gte(&mut self, t: i64) {
+        if t <= self.lb {
+            return;
+        }
+        self.lb = t;
+        self.ub = None;
+        self.exact = None;
+        self.neq_here.clear();
+        if let Some(GapStep::Gate(TimeOp::Gte, prev)) = self.out.last_mut() {
+            *prev = t;
+        } else {
+            self.out.push(GapStep::Gate(TimeOp::Gte, t));
+        }
+    }
+
+    fn push_lte_init(&mut self, t: i64) {
+        if let Some(GapStep::Gate(TimeOp::Lte, prev)) = self.out.last_mut() {
+            if t < *prev {
+                *prev = t;
+            }
+        } else {
+            self.out.push(GapStep::Gate(TimeOp::Lte, t));
+        }
+    }
+
+    /// Applies one `init` step; returns `false` if the gap becomes impossible.
+    fn apply_init(&mut self, step: GapStep) -> bool {
+        match canonicalize_non_tail(step) {
+            CanonStep::Impossible => return false,
+            CanonStep::AnyEvents => {}
+            CanonStep::Gte(t) => self.push_gte(t),
+            CanonStep::Lte(t) => {
+                if t < self.lb || self.exact.is_some_and(|x| x > t) {
+                    return false;
+                }
+                if self.exact.is_some() || self.ub.is_some_and(|u| u <= t) {
+                    return true;
+                }
+                self.ub = Some(t);
+                if t == self.lb {
+                    self.exact = Some(self.lb);
+                }
+                self.push_lte_init(t);
+            }
+            CanonStep::Eq(t) => {
+                if t < self.lb {
+                    return false;
+                }
+                if self.exact == Some(t) {
+                    return true;
+                }
+                if t == self.lb {
+                    // Already know `elapsed(b, p) >= t`, so `== t` only checks `<= t`.
+                    self.ub = Some(t);
+                    self.exact = Some(t);
+                    self.push_lte_init(t);
+                } else {
+                    self.lb = t;
+                    self.ub = Some(t);
+                    self.exact = Some(t);
+                    self.neq_here.clear();
+                    self.out.push(GapStep::Gate(TimeOp::Eq, t));
+                }
+            }
+            CanonStep::Ne(t) => {
+                if t < self.lb || self.exact.is_some_and(|x| x != t) {
+                    return true;
+                }
+                if self.exact == Some(t) || t == self.lb {
+                    let Some(next) = t.checked_add(1) else {
+                        return false;
+                    };
+                    self.push_gte(next);
+                    return true;
+                }
+                if self.ub.is_some_and(|u| u < t) || self.neq_here.contains(&t) {
+                    return true;
+                }
+                // `Ne(t)` may advance `p` to `elapsed >= t + 1`, invalidating
+                // `ub` and any `neq_here` entries strictly greater than `t`.
+                self.ub = None;
+                self.neq_here.retain(|&v| v < t);
+                self.neq_here.insert(t);
+                self.out.push(GapStep::Gate(TimeOp::Ne, t));
+            }
+        }
+        true
+    }
+
+    fn push_last_any(&mut self) {
+        if !matches!(self.out.last(), Some(GapStep::Gate(TimeOp::Gte, _))) {
+            self.out.push(GapStep::AnyEvents);
+        }
+    }
+
+    fn push_last_gte(&mut self, t: i64) {
+        if t <= self.lb {
+            self.push_last_any();
+        } else if let Some(GapStep::Gate(TimeOp::Gte, prev)) = self.out.last_mut() {
+            *prev = t;
+        } else {
+            self.out.push(GapStep::Gate(TimeOp::Gte, t));
+        }
+    }
+
+    fn push_last_lte(&mut self, t: i64) {
+        if let Some(GapStep::Gate(TimeOp::Lte, prev)) = self.out.last_mut()
+            && t <= *prev
+        {
+            *prev = t;
+            return;
+        }
+        self.out.push(GapStep::Gate(TimeOp::Lte, t));
+    }
+
+    /// Applies the range-producing `last` step using only invariants that hold
+    /// for ALL `q >= p` (`self.lb`, or exact trailing-gate equivalences).
+    fn finish(mut self, last_raw: GapStep) -> Gap {
+        match canonicalize_non_tail(last_raw) {
+            CanonStep::Impossible => return Gap::Impossible,
+            CanonStep::AnyEvents => self.push_last_any(),
+            CanonStep::Gte(t) => self.push_last_gte(t),
+            CanonStep::Lte(t) => {
+                if t < self.lb {
+                    return Gap::Impossible;
+                }
+                self.push_last_lte(t);
+            }
+            CanonStep::Eq(t) => {
+                if t < self.lb {
+                    return Gap::Impossible;
+                }
+                if self.out.last() == Some(&GapStep::Gate(TimeOp::Eq, t)) {
+                    // Previous `Eq(t)` already yields `[p', first_gt(b, t))`.
+                } else if t == self.lb {
+                    self.push_last_lte(t);
+                } else {
+                    self.out.push(GapStep::Gate(TimeOp::Eq, t));
+                }
+            }
+            CanonStep::Ne(t) => {
+                if t < self.lb {
+                    self.push_last_any();
+                } else if t == self.lb {
+                    let Some(next) = t.checked_add(1) else {
+                        return Gap::Impossible;
+                    };
+                    self.push_last_gte(next);
+                } else if self.out.last() != Some(&GapStep::Gate(TimeOp::Ne, t)) {
+                    self.out.push(GapStep::Gate(TimeOp::Ne, t));
+                }
+            }
+        }
+        Gap::Steps(self.out)
+    }
+}
+
+/// Normalizes a non-tail gap while preserving its exact candidate ranges for
+/// every anchor `b` and sorted event stream.
+fn normalize_non_tail(raw: &[GapStep]) -> Gap {
+    let Some((&last_raw, init_raw)) = raw.split_last() else {
+        return Gap::Steps(Vec::new());
+    };
+    let mut norm = GapNormalizer::new();
+    for &step in init_raw {
+        if !norm.apply_init(step) {
+            return Gap::Impossible;
+        }
+    }
+    norm.finish(last_raw)
+}
+
+/// Normalizes a tail gap while preserving exact `(earliest, at_end)` semantics
+/// including vacuous end-of-stream passes (`<=`, `<`, `>= 0`).
+fn normalize_tail(raw: &[GapStep]) -> Gap {
+    let mut out: Vec<GapStep> = Vec::with_capacity(raw.len());
+    for &step in raw {
+        let canon = match step {
+            GapStep::AnyEvents | GapStep::Gate(TimeOp::Gte, 0) => GapStep::AnyEvents,
+            GapStep::Gate(TimeOp::Gt, t) if t >= 0 => t
+                .checked_add(1)
+                .map_or(GapStep::Gate(TimeOp::Gt, t), |next| {
+                    GapStep::Gate(TimeOp::Gte, next)
+                }),
+            GapStep::Gate(TimeOp::Lt, t) if t >= 1 => GapStep::Gate(TimeOp::Lte, t - 1),
+            other @ GapStep::Gate(..) => other,
+        };
+        if out.last() == Some(&canon) {
+            continue;
+        }
+        // After a non-vacuous `Gte(t1)` (`t1 >= 1`), `at_end` is always false
+        // and `elapsed >= t1`, so subsequent `Gte(t2)` (`t2 >= 1`) and
+        // `Ne(t2)` (`t2 <= t1`) collapse cleanly.
+        if let Some(GapStep::Gate(TimeOp::Gte, prev)) = out.last_mut()
+            && *prev >= 1
+        {
+            match canon {
+                GapStep::Gate(TimeOp::Gte, t2) if t2 >= 1 => {
+                    *prev = (*prev).max(t2);
+                    continue;
+                }
+                GapStep::Gate(TimeOp::Ne, t2) if t2 < *prev => {
+                    continue;
+                }
+                GapStep::Gate(TimeOp::Ne, t2) if t2 == *prev => {
+                    if let Some(next) = (*prev).checked_add(1) {
+                        *prev = next;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(canon);
+    }
+    Gap::Steps(out)
+}
+
 /// A pattern split into event-consuming steps and the gaps after them.
 struct Plan {
+    /// Original step count before gap normalization (for error messages).
+    original_steps: usize,
     /// One entry per `(?N)` (`Some(N - 1)`) or `.` (`None`), in order.
     consumers: Vec<Option<usize>>,
-    /// `gaps[k]` holds the non-consuming steps after consumer `k`; the last
-    /// entry is the tail after the final consumer. Steps before the first
-    /// consumer can only be `.*` (the parser rejects a leading time
+    /// `gaps[k]` holds the normalized non-consuming steps after consumer `k`;
+    /// the last entry is the tail after the final consumer. Steps before the
+    /// first consumer can only be `.*` (the parser rejects a leading time
     /// constraint), which does not change any result: the start loop already
     /// tries every position.
-    gaps: Vec<Vec<GapStep>>,
+    gaps: Vec<Gap>,
 }
 
 impl Plan {
@@ -351,14 +912,163 @@ impl Plan {
                     current.iter().all(|s| matches!(s, GapStep::AnyEvents)),
                     "the parser rejects a time constraint before the first consuming step"
                 );
-                current.clear();
             } else {
-                gaps.push(std::mem::take(&mut current));
+                gaps.push(normalize_non_tail(&current));
             }
+            current.clear();
             consumers.push(consumer);
         }
-        gaps.push(current);
-        Self { consumers, gaps }
+        gaps.push(normalize_tail(&current));
+        Self {
+            original_steps: pattern.steps.len(),
+            consumers,
+            gaps,
+        }
+    }
+}
+
+/// Monotonic two-pointer cursor tracking `first_ge(b, target)` as anchor `b`
+/// sweeps strictly upward through `0..len`.
+///
+/// Crucially, `pos` depends ONLY on `(b, min_gap_us)` and NEVER on any
+/// preceding gate's cursor `p`. Because `events[b].timestamp_us` is
+/// non-decreasing in `b`, `pos` is unconditionally monotonic in `b`, giving
+/// O(n) total work per gate across an entire level sweep.
+#[derive(Clone, Copy)]
+struct GateCursor {
+    pos: usize,
+    /// Minimum microsecond gap required (`target_seconds * 1_000_000`), or
+    /// `None` if no `u64` microsecond gap can satisfy the target (always `len`).
+    min_gap_us: Option<u64>,
+}
+
+impl GateCursor {
+    fn ge(threshold: i64) -> Self {
+        let min_gap_us = if threshold <= 0 {
+            Some(0)
+        } else {
+            threshold
+                .cast_unsigned()
+                .checked_mul(MICROS_PER_SECOND.cast_unsigned())
+        };
+        Self { pos: 0, min_gap_us }
+    }
+
+    fn gt(threshold: i64) -> Self {
+        let min_gap_us = if threshold < 0 {
+            Some(0)
+        } else {
+            threshold.checked_add(1).and_then(|t| {
+                t.cast_unsigned()
+                    .checked_mul(MICROS_PER_SECOND.cast_unsigned())
+            })
+        };
+        Self { pos: 0, min_gap_us }
+    }
+
+    #[inline]
+    fn advance(&mut self, events: &[Event], b: usize) -> usize {
+        let len = events.len();
+        let Some(min_gap_us) = self.min_gap_us else {
+            return len;
+        };
+        let mut c = self.pos.max(b + 1);
+        if min_gap_us == 0 {
+            self.pos = c.min(len);
+            return self.pos;
+        }
+        let anchor_us = events[b].timestamp_us;
+        while c < len
+            && events[c]
+                .timestamp_us
+                .wrapping_sub(anchor_us)
+                .cast_unsigned()
+                < min_gap_us
+        {
+            c += 1;
+        }
+        self.pos = c;
+        c
+    }
+}
+
+/// Per-step cursor slot for a single gate in a gap sweep.
+#[derive(Clone, Copy)]
+enum StepCursor {
+    None,
+    One(GateCursor),
+    Two(GateCursor, GateCursor),
+}
+
+impl StepCursor {
+    fn for_init_step(step: GapStep) -> Self {
+        match step {
+            GapStep::AnyEvents | GapStep::Gate(TimeOp::Lt | TimeOp::Lte, _) => Self::None,
+            GapStep::Gate(TimeOp::Gte | TimeOp::Eq, t) => Self::One(GateCursor::ge(t)),
+            GapStep::Gate(TimeOp::Gt | TimeOp::Ne, t) => Self::One(GateCursor::gt(t)),
+        }
+    }
+
+    fn for_range_last(step: GapStep) -> Self {
+        match step {
+            GapStep::AnyEvents => Self::None,
+            GapStep::Gate(TimeOp::Lte | TimeOp::Gt, t) => Self::One(GateCursor::gt(t)),
+            GapStep::Gate(TimeOp::Lt | TimeOp::Gte, t) => Self::One(GateCursor::ge(t)),
+            GapStep::Gate(TimeOp::Eq | TimeOp::Ne, t) => {
+                Self::Two(GateCursor::ge(t), GateCursor::gt(t))
+            }
+        }
+    }
+}
+
+/// Compact `next_true` table: uses `u32` (4 bytes/event) whenever
+/// `len <= u32::MAX as usize`, falling back to `usize` only above 4B events.
+enum NextTrue {
+    U32(Vec<u32>),
+    Usize(Vec<usize>),
+}
+
+impl NextTrue {
+    fn try_new(matcher: &Matcher<'_>) -> Result<Self, PatternError> {
+        let len = matcher.len();
+        if let Ok(len_u32) = u32::try_from(len) {
+            Ok(Self::U32(matcher.try_vec(len + 1, len_u32)?))
+        } else {
+            Ok(Self::Usize(matcher.try_vec(len + 1, len)?))
+        }
+    }
+
+    fn fill_from(&mut self, above: &Bits, len: usize) {
+        match self {
+            Self::U32(buf) => {
+                let mut next = u32::try_from(len).expect("len fits in u32");
+                buf[len] = next;
+                for (i, slot) in buf[..len].iter_mut().enumerate().rev() {
+                    if above.get(i) {
+                        next = u32::try_from(i).expect("index fits in u32");
+                    }
+                    *slot = next;
+                }
+            }
+            Self::Usize(buf) => {
+                let mut next = len;
+                buf[len] = next;
+                for (i, slot) in buf[..len].iter_mut().enumerate().rev() {
+                    if above.get(i) {
+                        next = i;
+                    }
+                    *slot = next;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> usize {
+        match self {
+            Self::U32(buf) => buf[i] as usize,
+            Self::Usize(buf) => buf[i],
+        }
     }
 }
 
@@ -411,6 +1121,8 @@ impl<'a> Matcher<'a> {
     ///
     /// Gallops from `lo` before binary searching, so the cost is logarithmic
     /// in the distance to the answer rather than in the remaining events.
+    /// Used by the greedy walk (`sequence_count` / `sequence_match_events`),
+    /// where `b` jumps across matches rather than sweeping every index.
     fn first_failing(&self, anchor: usize, lo: usize, pred: impl Fn(i64) -> bool) -> usize {
         let len = self.len();
         let anchor_us = self.events[anchor].timestamp_us;
@@ -438,45 +1150,6 @@ impl<'a> Matcher<'a> {
         known + 1 + self.events[known + 1..bound].partition_point(holds)
     }
 
-    /// Positions in `[p, n)` where the gate passes after skipping from `p`.
-    fn gate_ranges(&self, op: TimeOp, threshold: i64, anchor: usize, p: usize) -> Ranges {
-        let len = self.len();
-        let none = (len, len);
-        if p >= len {
-            return [none, none];
-        }
-        match op {
-            // Satisfied on a prefix; skipping stops at the first violation.
-            TimeOp::Lt | TimeOp::Lte => [
-                (
-                    p,
-                    self.first_failing(anchor, p, |e| op.evaluate(e, threshold)),
-                ),
-                none,
-            ],
-            // Satisfied on a suffix; skipping never stops.
-            TimeOp::Gt | TimeOp::Gte => [
-                (
-                    self.first_failing(anchor, p, |e| !op.evaluate(e, threshold)),
-                    len,
-                ),
-                none,
-            ],
-            // Skipping stops once elapsed exceeds the threshold.
-            TimeOp::Eq => [
-                (
-                    self.first_failing(anchor, p, |e| e < threshold),
-                    self.first_failing(anchor, p, |e| e <= threshold),
-                ),
-                none,
-            ],
-            TimeOp::Ne => [
-                (p, self.first_failing(anchor, p, |e| e < threshold)),
-                (self.first_failing(anchor, p, |e| e <= threshold), len),
-            ],
-        }
-    }
-
     /// Earliest position below `n` where the gate passes, starting at `p`.
     fn gate_earliest(&self, op: TimeOp, threshold: i64, anchor: usize, p: usize) -> Option<usize> {
         let len = self.len();
@@ -495,11 +1168,72 @@ impl<'a> Matcher<'a> {
         (found < len && op.evaluate(self.elapsed(anchor, found), threshold)).then_some(found)
     }
 
-    /// The earliest position at which consumer `k + 1` can consume an event
-    /// when consumer `k` consumed event `b`, among positions where
-    /// `first_true(i)` (the smallest acceptable position `>= i`, or `n`)
-    /// accepts. Agrees with the earliest acceptable position in
-    /// [`Self::candidates`], without computing the ranges' upper ends.
+    /// Cursor-backed [`Self::gate_earliest`] for monotonic anchor sweeps.
+    fn gate_earliest_cursor(
+        &self,
+        op: TimeOp,
+        threshold: i64,
+        anchor: usize,
+        p: usize,
+        cursor: &mut StepCursor,
+    ) -> Option<usize> {
+        let len = self.len();
+        if p >= len {
+            return None;
+        }
+        let found = match (op, cursor) {
+            (TimeOp::Lt | TimeOp::Lte, _) => p,
+            (TimeOp::Gt | TimeOp::Gte | TimeOp::Eq, StepCursor::One(c)) => {
+                p.max(c.advance(self.events, anchor))
+            }
+            (TimeOp::Ne, StepCursor::One(c)) => {
+                if self.elapsed(anchor, p) == threshold {
+                    c.advance(self.events, anchor)
+                } else {
+                    p
+                }
+            }
+            _ => unreachable!("cursor variant matches gate op"),
+        };
+        (found < len && op.evaluate(self.elapsed(anchor, found), threshold)).then_some(found)
+    }
+
+    /// Cursor-backed candidate ranges for `last` in `reach_next_by_ranges`.
+    fn gate_ranges_cursor(
+        &self,
+        op: TimeOp,
+        anchor: usize,
+        p: usize,
+        cursor: &mut StepCursor,
+    ) -> Ranges {
+        let len = self.len();
+        let none = (len, len);
+        if p >= len {
+            return [none, none];
+        }
+        match (op, cursor) {
+            (TimeOp::Lt | TimeOp::Lte, StepCursor::One(c)) => {
+                [(p, p.max(c.advance(self.events, anchor))), none]
+            }
+            (TimeOp::Gt | TimeOp::Gte, StepCursor::One(c)) => {
+                [(p.max(c.advance(self.events, anchor)), len), none]
+            }
+            (TimeOp::Eq, StepCursor::Two(lower, upper)) => [
+                (
+                    p.max(lower.advance(self.events, anchor)),
+                    p.max(upper.advance(self.events, anchor)),
+                ),
+                none,
+            ],
+            (TimeOp::Ne, StepCursor::Two(lower, upper)) => [
+                (p, p.max(lower.advance(self.events, anchor))),
+                (p.max(upper.advance(self.events, anchor)), len),
+            ],
+            _ => unreachable!("cursor variant matches gate op"),
+        }
+    }
+
+    /// Standalone [`Self::first_candidate`] used by [`Self::walk`].
     fn first_candidate(
         &self,
         k: usize,
@@ -507,13 +1241,15 @@ impl<'a> Matcher<'a> {
         first_true: impl Fn(usize) -> usize,
     ) -> Option<usize> {
         let len = self.len();
-        let mut p = b + 1;
+        let p = b + 1;
         if p >= len {
             return None;
         }
-        let Some((last, init)) = self.plan.gaps[k].split_last() else {
+        let steps = self.plan.gaps[k].as_slice()?;
+        let Some((last, init)) = steps.split_last() else {
             return (first_true(p) == p).then_some(p);
         };
+        let mut p = p;
         for step in init {
             if let GapStep::Gate(op, threshold) = *step {
                 p = self.gate_earliest(op, threshold, b, p)?;
@@ -522,16 +1258,11 @@ impl<'a> Matcher<'a> {
         let found = match *last {
             GapStep::AnyEvents => first_true(p),
             GapStep::Gate(op, threshold) => match op {
-                // Passes on a prefix of [p, n): the first acceptable
-                // position is in range iff it passes.
                 TimeOp::Lt | TimeOp::Lte => first_true(p),
-                // Passes on a suffix.
                 TimeOp::Gt | TimeOp::Gte => {
                     first_true(self.first_failing(b, p, |e| !op.evaluate(e, threshold)))
                 }
-                // Passes on the run with elapsed == threshold.
                 TimeOp::Eq => first_true(self.first_failing(b, p, |e| e < threshold)),
-                // Passes everywhere except the run with elapsed == threshold.
                 TimeOp::Ne => {
                     let found = first_true(p);
                     if found < len && self.elapsed(b, found) == threshold {
@@ -549,34 +1280,75 @@ impl<'a> Matcher<'a> {
         (found < len && passes(found)).then_some(found)
     }
 
-    /// Positions where consumer `k + 1` may consume an event when consumer
-    /// `k` consumed event `b`.
-    ///
-    /// Only positions below `n` matter here (a consumer needs an event), and
-    /// below `n` each gap step reaches a superset of positions from an
-    /// earlier position. So every step but the last contributes only its
-    /// earliest position, and the last step's full range is the answer.
-    fn candidates(&self, k: usize, b: usize) -> Ranges {
+    /// Cursor-backed [`Self::first_candidate`] for O(n) monotonic sweeps.
+    fn first_candidate_cursor(
+        &self,
+        steps: &[GapStep],
+        cursors: &mut [StepCursor],
+        b: usize,
+        next_true: &NextTrue,
+    ) -> Option<usize> {
+        let len = self.len();
+        let mut p = b + 1;
+        if p >= len {
+            return None;
+        }
+        let Some((last, init)) = steps.split_last() else {
+            return (next_true.get(p) == p).then_some(p);
+        };
+        for (step, cursor) in init.iter().zip(cursors.iter_mut()) {
+            if let GapStep::Gate(op, threshold) = *step {
+                p = self.gate_earliest_cursor(op, threshold, b, p, cursor)?;
+            }
+        }
+        let last_cursor = cursors.last_mut().expect("cursor per step");
+        let found = match (*last, last_cursor) {
+            (GapStep::AnyEvents | GapStep::Gate(TimeOp::Lt | TimeOp::Lte, _), _) => {
+                next_true.get(p)
+            }
+            (GapStep::Gate(TimeOp::Gt | TimeOp::Gte | TimeOp::Eq, _), StepCursor::One(c)) => {
+                next_true.get(p.max(c.advance(self.events, b)))
+            }
+            (GapStep::Gate(TimeOp::Ne, threshold), StepCursor::One(c)) => {
+                let found = next_true.get(p);
+                if found < len && self.elapsed(b, found) == threshold {
+                    next_true.get(c.advance(self.events, b))
+                } else {
+                    found
+                }
+            }
+            _ => unreachable!("cursor variant matches last step"),
+        };
+        let passes = |found: usize| match *last {
+            GapStep::AnyEvents => true,
+            GapStep::Gate(op, threshold) => op.evaluate(self.elapsed(b, found), threshold),
+        };
+        (found < len && passes(found)).then_some(found)
+    }
+
+    /// Cursor-backed candidate ranges for `reach_next_by_ranges`.
+    fn candidates_cursor(&self, steps: &[GapStep], cursors: &mut [StepCursor], b: usize) -> Ranges {
         let len = self.len();
         let none = (len, len);
         let mut p = b + 1;
         if p >= len {
             return [none, none];
         }
-        let Some((last, init)) = self.plan.gaps[k].split_last() else {
+        let Some((last, init)) = steps.split_last() else {
             return [(p, p + 1), none];
         };
-        for step in init {
+        for (step, cursor) in init.iter().zip(cursors.iter_mut()) {
             if let GapStep::Gate(op, threshold) = *step {
-                match self.gate_earliest(op, threshold, b, p) {
-                    Some(found) => p = found,
-                    None => return [none, none],
-                }
+                let Some(found) = self.gate_earliest_cursor(op, threshold, b, p, cursor) else {
+                    return [none, none];
+                };
+                p = found;
             }
         }
+        let last_cursor = cursors.last_mut().expect("cursor per step");
         match *last {
             GapStep::AnyEvents => [(p, len), none],
-            GapStep::Gate(op, threshold) => self.gate_ranges(op, threshold, b, p),
+            GapStep::Gate(op, _) => self.gate_ranges_cursor(op, b, p, last_cursor),
         }
     }
 
@@ -586,17 +1358,15 @@ impl<'a> Matcher<'a> {
     /// last gap event is too late). `None` if the tail cannot finish.
     fn tail_end(&self, b: usize) -> Option<usize> {
         let len = self.len();
-        // Earliest reachable position below n, and whether n is reachable.
+        let steps = self.plan.gaps.last().expect("tail gap").as_slice()?;
         let mut earliest = (b + 1 < len).then_some(b + 1);
         let mut at_end = b + 1 >= len;
-        for step in self.plan.gaps.last().expect("tail gap") {
+        for step in steps {
             match *step {
                 GapStep::AnyEvents => at_end |= earliest.is_some(),
                 GapStep::Gate(op, threshold) => {
                     let vacuous_at_end = matches!(op, TimeOp::Lte | TimeOp::Lt)
                         || (op == TimeOp::Gte && threshold == 0);
-                    // From a position below n the gate skips to the end
-                    // only if it can skip every remaining event.
                     let skips_to_end = || match op {
                         TimeOp::Lte | TimeOp::Lt => {
                             op.evaluate(self.elapsed(b, len - 1), threshold)
@@ -611,12 +1381,43 @@ impl<'a> Matcher<'a> {
         earliest.or_else(|| at_end.then_some(len))
     }
 
+    /// Cursor-backed [`Self::tail_end`] for monotonic sweeps across `b = 0..len`.
+    fn tail_end_cursor(
+        &self,
+        steps: &[GapStep],
+        cursors: &mut [StepCursor],
+        b: usize,
+    ) -> Option<usize> {
+        let len = self.len();
+        let mut earliest = (b + 1 < len).then_some(b + 1);
+        let mut at_end = b + 1 >= len;
+        for (step, cursor) in steps.iter().zip(cursors.iter_mut()) {
+            match *step {
+                GapStep::AnyEvents => at_end |= earliest.is_some(),
+                GapStep::Gate(op, threshold) => {
+                    let vacuous_at_end = matches!(op, TimeOp::Lte | TimeOp::Lt)
+                        || (op == TimeOp::Gte && threshold == 0);
+                    let skips_to_end = || match op {
+                        TimeOp::Lte | TimeOp::Lt => {
+                            op.evaluate(self.elapsed(b, len - 1), threshold)
+                        }
+                        _ => true,
+                    };
+                    at_end = vacuous_at_end && (at_end || (earliest.is_some() && skips_to_end()));
+                    earliest = earliest
+                        .and_then(|p| self.gate_earliest_cursor(op, threshold, b, p, cursor));
+                }
+            }
+        }
+        earliest.or_else(|| at_end.then_some(len))
+    }
+
     /// The error for a working-memory allocation that failed.
     fn out_of_memory(&self) -> PatternError {
         PatternError {
             message: format!(
                 "out of memory matching a pattern of {} steps against {} events in one group",
-                self.plan.consumers.len() + self.plan.gaps.iter().map(Vec::len).sum::<usize>(),
+                self.plan.original_steps,
                 self.len()
             ),
             position: PatternError::NO_POSITION,
@@ -637,42 +1438,131 @@ impl<'a> Matcher<'a> {
         Ok(Bits(self.try_vec(self.len().div_ceil(64), 0u64)?))
     }
 
+    /// Fills `top` with all positions feasible at consumer `last` (including
+    /// the tail gap if `with_tail` is set).
+    fn fill_top_level(&self, last: usize, with_tail: bool, top: &mut Bits) {
+        let len = self.len();
+        let tail = self.plan.gaps.last().expect("tail gap");
+        let check_tail = with_tail && !tail.is_empty_steps();
+        if !check_tail {
+            for b in 0..len {
+                if self.consumes(last, b) {
+                    top.set(b);
+                }
+            }
+            return;
+        }
+        let Some(tail_steps) = tail.as_slice() else {
+            return;
+        };
+        let mut cursors: Vec<StepCursor> = tail_steps
+            .iter()
+            .copied()
+            .map(StepCursor::for_init_step)
+            .collect();
+        for b in 0..len {
+            if self.consumes(last, b) && self.tail_end_cursor(tail_steps, &mut cursors, b).is_some()
+            {
+                top.set(b);
+            }
+        }
+    }
+
+    /// Fills `level` for consumer `k` given `next_true` of level `k + 1`.
+    fn fill_level(&self, k: usize, next_true: &NextTrue, level: &mut Bits) {
+        let Some(steps) = self.plan.gaps[k].as_slice() else {
+            return;
+        };
+        let len = self.len();
+        if steps.is_empty() {
+            // Adjacent gap: b is feasible iff consumes(k, b) and next_true(b + 1) == b + 1.
+            for b in 0..len.saturating_sub(1) {
+                if self.consumes(k, b) && next_true.get(b + 1) == b + 1 {
+                    level.set(b);
+                }
+            }
+            return;
+        }
+        let mut cursors: Vec<StepCursor> = steps
+            .iter()
+            .copied()
+            .map(StepCursor::for_init_step)
+            .collect();
+        for b in 0..len {
+            if self.consumes(k, b)
+                && self
+                    .first_candidate_cursor(steps, &mut cursors, b, next_true)
+                    .is_some()
+            {
+                level.set(b);
+            }
+        }
+    }
+
+    /// Rolling 2-buffer feasibility check for `sequence_match`
+    /// (`count_all == false`). Uses O(n / 8) bitset memory plus one compact
+    /// `NextTrue` table regardless of the number of pattern steps, and
+    /// short-circuits as soon as any level becomes empty.
+    fn feasibility_match_only(&self, last: usize) -> Result<bool, PatternError> {
+        let mut above = self.try_bits()?;
+        self.fill_top_level(last, true, &mut above);
+        if above.is_empty() {
+            return Ok(false);
+        }
+        if last == 0 {
+            return Ok(true);
+        }
+        let len = self.len();
+        let mut current = self.try_bits()?;
+        let mut next_true = NextTrue::try_new(self)?;
+        for k in (0..last).rev() {
+            if self.plan.gaps[k].as_slice().is_none() {
+                return Ok(false);
+            }
+            next_true.fill_from(&above, len);
+            current.clear();
+            self.fill_level(k, &next_true, &mut current);
+            std::mem::swap(&mut above, &mut current);
+            if above.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `feasible[k]` holds `b` when consumer `k` can consume event `b` and
     /// consumers `k + 1 ..= last` can still follow (plus the tail, if
-    /// `with_tail`). One bit per event per consumer, plus one transient
-    /// `usize` per event.
-    fn feasibility(&self, last: usize, with_tail: bool) -> Result<Vec<Bits>, PatternError> {
+    /// `with_tail`). Returns `Ok(None)` immediately when any level is empty.
+    fn feasibility(&self, last: usize, with_tail: bool) -> Result<Option<Vec<Bits>>, PatternError> {
         let len = self.len();
         let mut levels = Vec::new();
         levels
             .try_reserve_exact(last + 1)
             .map_err(|_| self.out_of_memory())?;
-        // An empty tail always finishes (at the next position).
-        let check_tail = with_tail && !self.plan.gaps.last().expect("tail gap").is_empty();
         let mut top = self.try_bits()?;
-        for b in 0..len {
-            if self.consumes(last, b) && (!check_tail || self.tail_end(b).is_some()) {
-                top.set(b);
-            }
+        self.fill_top_level(last, with_tail, &mut top);
+        if top.is_empty() {
+            return Ok(None);
         }
         levels.push(top);
-        // next_true[i]: smallest feasible position >= i in the level above.
-        let mut next_true = self.try_vec(len + 1, len)?;
-        for k in (0..last).rev() {
-            let above = levels.last().expect("level k + 1");
-            for i in (0..len).rev() {
-                next_true[i] = if above.get(i) { i } else { next_true[i + 1] };
-            }
-            let mut level = self.try_bits()?;
-            for b in 0..len {
-                if self.consumes(k, b) && self.first_candidate(k, b, |i| next_true[i]).is_some() {
-                    level.set(b);
+        if last > 0 {
+            let mut next_true = NextTrue::try_new(self)?;
+            for k in (0..last).rev() {
+                if self.plan.gaps[k].as_slice().is_none() {
+                    return Ok(None);
                 }
+                let above = levels.last().expect("level k + 1");
+                next_true.fill_from(above, len);
+                let mut level = self.try_bits()?;
+                self.fill_level(k, &next_true, &mut level);
+                if level.is_empty() {
+                    return Ok(None);
+                }
+                levels.push(level);
             }
-            levels.push(level);
         }
         levels.reverse();
-        Ok(levels)
+        Ok(Some(levels))
     }
 
     /// The greedy walk from `b0` through consumer `levels.len() - 1`: at each
@@ -705,7 +1595,19 @@ impl<'a> Matcher<'a> {
                 count,
             });
         }
-        let levels = self.feasibility(num_consumers - 1, true)?;
+        if !count_all {
+            let matched = self.feasibility_match_only(num_consumers - 1)?;
+            return Ok(MatchResult {
+                matched,
+                count: usize::from(matched),
+            });
+        }
+        let Some(levels) = self.feasibility(num_consumers - 1, true)? else {
+            return Ok(MatchResult {
+                matched: false,
+                count: 0,
+            });
+        };
         let first = &levels[0];
         let mut count = 0;
         let mut start = 0;
@@ -715,9 +1617,6 @@ impl<'a> Matcher<'a> {
                 break;
             }
             count += 1;
-            if !count_all {
-                break;
-            }
             let last = self.walk(&levels, b0, |_, _| {});
             // Non-overlapping: resume after the match. It consumed at least
             // one event, so this always advances.
@@ -734,21 +1633,27 @@ impl<'a> Matcher<'a> {
     ///
     /// For an empty gap, a lone `.*` or a lone gate other than `==`, whether
     /// `b'` is reachable depends on one representative earlier reachable
-    /// event: the gate passes at `b'` from anchor `b` exactly when its
-    /// comparison holds for the elapsed time from `b` to `b'`, and that time
-    /// shrinks as `b` moves later. So `<`/`<=` test the latest reachable `b`,
-    /// `>`/`>=` the earliest, and `!=` both (every `b` between them has an
-    /// elapsed time between theirs). That is O(n) per step; other gaps mark
-    /// every candidate range, which costs a galloping search per reachable
-    /// event.
-    fn reach_next(&self, k: usize, reach: &mut Bits, delta: &mut [i64]) {
+    /// event (`earliest`/`latest`), running in O(n) with zero extra memory.
+    /// Multi-gate and `==` gaps mark every candidate range using monotonic
+    /// two-pointer cursors and a lazily allocated difference array, also in
+    /// `O(g_k · n)` worst-case time.
+    fn reach_next(
+        &self,
+        k: usize,
+        reach: &mut Bits,
+        delta: &mut Option<Vec<i64>>,
+    ) -> Result<(), PatternError> {
+        let Some(steps) = self.plan.gaps[k].as_slice() else {
+            reach.clear();
+            return Ok(());
+        };
         let len = self.len();
-        let single_gate = match self.plan.gaps[k].as_slice() {
+        let single_gate = match steps {
             [] | [GapStep::AnyEvents] => None,
             [GapStep::Gate(op, threshold)] if *op != TimeOp::Eq => Some((*op, *threshold)),
-            _ => return self.reach_next_by_ranges(k, reach, delta),
+            _ => return self.reach_next_by_ranges(steps, k, reach, delta),
         };
-        let empty_gap = self.plan.gaps[k].is_empty();
+        let empty_gap = steps.is_empty();
         let mut next = Bits(std::mem::take(&mut reach.0));
         let (mut earliest, mut latest) = (None::<usize>, None::<usize>);
         for b in 0..len {
@@ -781,29 +1686,77 @@ impl<'a> Matcher<'a> {
             }
         }
         *reach = next;
+        Ok(())
     }
 
-    /// [`Self::reach_next`] for any gap: marks every candidate range of every
-    /// reachable position with a difference array.
-    fn reach_next_by_ranges(&self, k: usize, reach: &mut Bits, delta: &mut [i64]) {
+    /// [`Self::reach_next`] for multi-gate and `==` gaps: marks every
+    /// candidate range of every reachable position with a lazily allocated
+    /// difference array and monotonic two-pointer gate cursors.
+    fn reach_next_by_ranges(
+        &self,
+        steps: &[GapStep],
+        k: usize,
+        reach: &mut Bits,
+        delta: &mut Option<Vec<i64>>,
+    ) -> Result<(), PatternError> {
         let len = self.len();
-        delta.fill(0);
+        let delta_buf = match delta {
+            Some(buf) => {
+                buf.fill(0);
+                buf
+            }
+            None => delta.insert(self.try_vec(len + 1, 0i64)?),
+        };
+        let mut cursors: Vec<StepCursor> = Vec::with_capacity(steps.len());
+        if let Some((&last, init)) = steps.split_last() {
+            for &step in init {
+                cursors.push(StepCursor::for_init_step(step));
+            }
+            cursors.push(StepCursor::for_range_last(last));
+        }
         for b in (0..len).filter(|&b| reach.get(b)) {
-            for (lo, hi) in self.candidates(k, b) {
+            for (lo, hi) in self.candidates_cursor(steps, &mut cursors, b) {
                 if lo < hi {
-                    delta[lo] += 1;
-                    delta[hi] -= 1;
+                    delta_buf[lo] += 1;
+                    delta_buf[hi] -= 1;
                 }
             }
         }
         let mut covering = 0;
         reach.clear();
-        for (b, d) in delta.iter().take(len).enumerate() {
+        for (b, d) in delta_buf.iter().take(len).enumerate() {
             covering += d;
             if covering > 0 && self.consumes(k + 1, b) {
                 reach.set(b);
             }
         }
+        Ok(())
+    }
+
+    /// Returns whether any position in `reach` (consumer `num_consumers - 1`)
+    /// can complete the tail gap.
+    fn reach_has_valid_tail(&self, reach: &Bits) -> bool {
+        let tail = self.plan.gaps.last().expect("tail gap");
+        if tail.is_empty_steps() {
+            return !reach.is_empty();
+        }
+        let Some(tail_steps) = tail.as_slice() else {
+            return false;
+        };
+        let len = self.len();
+        let mut cursors: Vec<StepCursor> = tail_steps
+            .iter()
+            .copied()
+            .map(StepCursor::for_init_step)
+            .collect();
+        let mut b = reach.next_set(0, len);
+        while b < len {
+            if self.tail_end_cursor(tail_steps, &mut cursors, b).is_some() {
+                return true;
+            }
+            b = reach.next_set(b + 1, len);
+        }
+        false
     }
 
     /// The timestamps of the `(?N)` steps on the greedy walk from `b0`.
@@ -817,43 +1770,63 @@ impl<'a> Matcher<'a> {
         timestamps
     }
 
+    /// Forward-first event extraction: runs the lightweight O(n/8) reachability
+    /// pass first to determine whether a full match exists or which furthest
+    /// `(?N)` consumer is reachable, avoiding full multi-level feasibility
+    /// allocation when no chain (or only step 0) is reached.
     fn execute_events(&self) -> Result<Vec<i64>, PatternError> {
         let len = self.len();
         let num_consumers = self.plan.consumers.len();
         if num_consumers == 0 {
             return Ok(Vec::new());
         }
-        let levels = self.feasibility(num_consumers - 1, true)?;
-        let b0 = levels[0].next_set(0, len);
-        if b0 < len {
-            return Ok(self.walk_timestamps(&levels, b0));
-        }
-        drop(levels);
 
-        // No full match: find the furthest consumer any chain reaches.
         let mut reach = self.try_bits()?;
         for b in (0..len).filter(|&b| self.consumes(0, b)) {
             reach.set(b);
         }
-        let mut delta = self.try_vec(len + 1, 0i64)?;
+        let mut delta: Option<Vec<i64>> = None;
         let mut furthest = None;
+        let mut reached_last = false;
         for k in 0..num_consumers {
-            if reach.next_set(0, len) == len {
+            if reach.is_empty() {
                 break;
             }
             if self.plan.consumers[k].is_some() {
                 furthest = Some(k);
             }
             if k + 1 == num_consumers {
+                reached_last = true;
                 break;
             }
-            self.reach_next(k, &mut reach, &mut delta);
+            self.reach_next(k, &mut reach, &mut delta)?;
         }
-        drop((reach, delta));
+
         let Some(furthest) = furthest else {
             return Ok(Vec::new());
         };
-        let levels = self.feasibility(furthest, false)?;
+        let has_full_match = reached_last && self.reach_has_valid_tail(&reach);
+        drop((reach, delta));
+
+        if has_full_match {
+            let levels = self
+                .feasibility(num_consumers - 1, true)?
+                .expect("reachable position with valid tail admits a full match");
+            let b0 = levels[0].next_set(0, len);
+            debug_assert!(b0 < len, "full match exists");
+            return Ok(self.walk_timestamps(&levels, b0));
+        }
+
+        if furthest == 0 {
+            let b0 = (0..len)
+                .find(|&b| self.consumes(0, b))
+                .expect("consumer 0 was reached");
+            return Ok(vec![self.events[b0].timestamp_us]);
+        }
+
+        let levels = self
+            .feasibility(furthest, false)?
+            .expect("the furthest consumer is reachable");
         let b0 = levels[0].next_set(0, len);
         debug_assert!(b0 < len, "the furthest consumer is reachable");
         Ok(self.walk_timestamps(&levels, b0))
@@ -878,6 +1851,10 @@ impl Bits {
 
     fn clear(&mut self) {
         self.0.fill(0);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
     }
 
     /// The smallest member `>= from`, or `len` (the number of positions) if
@@ -2086,5 +3063,124 @@ mod memory_tests {
         assert!(bits.get(130) && !bits.get(129));
         bits.clear();
         assert_eq!(bits.next_set(0, 140), 140);
+    }
+
+    #[test]
+    fn shift_and_adjacent_handles_multiword_and_events() {
+        // Test k = 64, k = 65 (word boundary), and k = 1000 (late mismatch DoS).
+        for k in [1usize, 64, 65, 130, 1000] {
+            let mut pat_str = String::new();
+            for _ in 0..k - 1 {
+                pat_str.push_str("(?1)");
+            }
+            pat_str.push_str("(?2)");
+            let pattern = parse_pattern(&pat_str).unwrap();
+
+            // Late-mismatch stream: every event matches (?1) only, except the final
+            // event also matches (?2).
+            let n = k + 200;
+            let mut events: Vec<Event> = (0..n)
+                .map(|i| Event::new(i64::try_from(i).unwrap() * 1_000, 0b01))
+                .collect();
+            // No match yet: longest partial prefix should be first k-1 events.
+            let no_match = execute_pattern(&pattern, &events, false).unwrap();
+            assert!(!no_match.matched, "k={k}");
+            let partial = execute_pattern_events(&pattern, &events).unwrap();
+            assert_eq!(partial.len(), k - 1, "k={k}");
+            if k > 1 {
+                assert_eq!(partial[0], 0);
+                assert_eq!(
+                    *partial.last().unwrap(),
+                    i64::try_from(k - 2).unwrap() * 1_000
+                );
+            }
+
+            // Now set (?2) on event[k - 1] AND event[k + 50] (multi-bit event: both (?1) and (?2)).
+            events[k - 1].conditions |= 0b10;
+            events[k + 50].conditions |= 0b10;
+            let m = execute_pattern(&pattern, &events, false).unwrap();
+            assert!(m.matched, "k={k}");
+            let full = execute_pattern_events(&pattern, &events).unwrap();
+            assert_eq!(full.len(), k, "k={k}");
+            assert_eq!(full[0], 0);
+            assert_eq!(*full.last().unwrap(), i64::try_from(k - 1).unwrap() * 1_000);
+        }
+    }
+
+    #[test]
+    fn gap_normalization_collapses_redundant_gates_and_preserves_semantics() {
+        // SEC-1B: 255 repetitions of (?t>=1)(?t!=1) collapse to a single Gte(2) gate.
+        let mut pat = String::from("(?1)");
+        for _ in 0..255 {
+            pat.push_str("(?t>=1)(?t!=1)");
+        }
+        pat.push_str("(?2)");
+        let compiled = parse_pattern(&pat).unwrap();
+        let plan = Plan::new(&compiled);
+        assert_eq!(plan.gaps.len(), 2);
+        assert_eq!(
+            plan.gaps[0].as_slice(),
+            Some(&[GapStep::Gate(TimeOp::Gte, 2)][..])
+        );
+
+        // (?t<=5)(?t>=10) is SATISFIABLE (t=0, t=2s, t=12s) — must NOT become Impossible.
+        let sat = parse_pattern("(?1)(?t<=5)(?t>=10)(?2)").unwrap();
+        let events = vec![
+            Event::new(0, 0b01),
+            Event::new(2_000_000, 0b00),
+            Event::new(12_000_000, 0b10),
+        ];
+        assert!(execute_pattern(&sat, &events, false).unwrap().matched);
+
+        // (?t>=10)(?t<=5) IS provably impossible.
+        let unsat = parse_pattern("(?1)(?t>=10)(?t<=5)(?2)").unwrap();
+        assert!(matches!(Plan::new(&unsat).gaps[0], Gap::Impossible));
+        assert!(!execute_pattern(&unsat, &events, false).unwrap().matched);
+
+        // (?t!=5)(?t!=3)(?t!=5): second Ne(5) is NOT redundant because Ne(3) can advance into 5.
+        let ne_seq = parse_pattern("(?1)(?t!=5)(?t!=3)(?t!=5)(?2)").unwrap();
+        let ev_no = vec![
+            Event::new(0, 0b01),
+            Event::new(3_000_000, 0b00),
+            Event::new(5_000_000, 0b10),
+        ];
+        assert!(!execute_pattern(&ne_seq, &ev_no, false).unwrap().matched);
+        let ev_yes = vec![
+            Event::new(0, 0b01),
+            Event::new(3_000_000, 0b00),
+            Event::new(5_000_000, 0b00),
+            Event::new(6_000_000, 0b10),
+        ];
+        assert!(execute_pattern(&ne_seq, &ev_yes, false).unwrap().matched);
+
+        // Tail (?t<0) still passes vacuously at the final event.
+        let vacuous = parse_pattern("(?1)(?t<0)").unwrap();
+        let last_only = vec![Event::new(0, 0b01)];
+        assert!(
+            execute_pattern(&vacuous, &last_only, false)
+                .unwrap()
+                .matched
+        );
+    }
+
+    #[test]
+    fn two_pointer_cursors_handle_non_monotonic_ne_positions() {
+        // SEC-1D counterexample: ts = [0s, 5s, 5s, 10s] with (?1)(?t!=5)(?t==0)(?2).
+        // At b=0: Ne(5) jumps to p=3 (elapsed 10 != 0 -> fail).
+        // At b=1: Ne(5) stays at p=2 (elapsed 0 == 0 -> match!).
+        let pattern = parse_pattern("(?1)(?t!=5)(?t==0)(?2)").unwrap();
+        let events = vec![
+            Event::new(0, 0b01),
+            Event::new(5_000_000, 0b01),
+            Event::new(5_000_000, 0b10),
+            Event::new(10_000_000, 0b10),
+        ];
+        let res = execute_pattern(&pattern, &events, true).unwrap();
+        assert!(res.matched);
+        assert_eq!(res.count, 1);
+        assert_eq!(
+            execute_pattern_events(&pattern, &events).unwrap(),
+            vec![5_000_000, 5_000_000]
+        );
     }
 }

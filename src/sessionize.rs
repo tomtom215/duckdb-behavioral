@@ -71,13 +71,18 @@ pub struct SessionizeBoundaryState {
     /// the boundary between two combined segments is judged by the right
     /// segment's first row.
     pub first_threshold_us: i64,
-    /// Whether the rightmost row in this segment had a `NULL` timestamp.
-    /// Used by the FFI finalize to emit `NULL` for `NULL`-timestamp rows.
+    /// Whether the rightmost row in this segment had a `NULL` timestamp or
+    /// `NULL` gap. Used by the FFI finalize to emit `NULL` for such rows.
     pub current_row_null: bool,
+    /// Whether this state has observed at least one row (valid or `NULL`).
+    /// Makes [`SessionizeBoundaryState::new`] a true two-sided monoid identity
+    /// so combining a non-empty segment with an empty segment never overwrites
+    /// `current_row_null`.
+    pub has_rows: bool,
 }
 
 impl SessionizeBoundaryState {
-    /// Creates a new empty state.
+    /// Creates a new empty state (the two-sided identity of [`combine`](Self::combine)).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -87,22 +92,31 @@ impl SessionizeBoundaryState {
             threshold_us: 0,
             first_threshold_us: 0,
             current_row_null: false,
+            has_rows: false,
         }
     }
 
-    /// Marks this state as representing a `NULL`-timestamp row.
+    /// Returns `true` if this state has not observed any row (valid or `NULL`).
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        !self.has_rows && self.first_ts.is_none() && !self.current_row_null
+    }
+
+    /// Marks this state as representing a `NULL`-timestamp or `NULL`-gap row.
     ///
-    /// Called from the FFI layer when the current row's timestamp is `NULL`.
-    /// The flag propagates through `combine` so that the rightmost segment's
-    /// `NULL` status is preserved.
+    /// Called from the FFI layer when the current row's timestamp or gap is
+    /// `NULL`. The flag propagates through `combine` so that the rightmost
+    /// non-empty segment's `NULL` status is preserved.
     #[inline]
     pub fn mark_null_row(&mut self) {
+        self.has_rows = true;
         self.current_row_null = true;
     }
 
     /// Updates the state with a single non-`NULL` timestamp.
     #[inline]
     pub fn update(&mut self, timestamp_us: i64) {
+        self.has_rows = true;
         self.current_row_null = false;
         match self.last_ts {
             None => {
@@ -115,15 +129,13 @@ impl SessionizeBoundaryState {
                 // contract (non-decreasing timestamps): the true gap — up to
                 // 2*i64::MAX with DuckDB's ±infinity timestamps — fits in
                 // u64, and two's-complement wrapping_sub reinterpreted as u64
-                // IS that gap. threshold_us is validated non-negative at the
-                // FFI boundary. Cost: a single sub + compare, same as the
-                // naive subtraction. Feeding unordered timestamps (plain
-                // GROUP BY misuse) yields unspecified boundary counts —
-                // session IDs are only meaningful over ordered frames.
-                if timestamp_us.wrapping_sub(prev).cast_unsigned()
-                    > u64::try_from(self.threshold_us).unwrap_or(0)
+                // IS that gap. Guarding `timestamp_us >= prev` and negative
+                // `threshold_us` keeps direct Rust callers safe from wraparound.
+                let threshold = u64::try_from(self.threshold_us).unwrap_or(0);
+                if timestamp_us >= prev
+                    && timestamp_us.wrapping_sub(prev).cast_unsigned() > threshold
                 {
-                    self.boundaries += 1;
+                    self.boundaries = self.boundaries.saturating_add(1);
                 }
                 if timestamp_us > prev {
                     self.last_ts = Some(timestamp_us);
@@ -139,40 +151,53 @@ impl SessionizeBoundaryState {
 
     /// Combines two states representing adjacent ordered segments.
     ///
-    /// O(1) operation: only checks the cross-segment boundary.
-    ///
-    /// The `current_row_null` flag always propagates from `other` (the right/later
-    /// segment), because in `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` the
-    /// current row is the rightmost element of the frame.
+    /// O(1) monoid operation: [`SessionizeBoundaryState::new`] is both a left
+    /// and right identity, and for two non-empty segments `other` (the right /
+    /// later segment) supplies `current_row_null` while the cross-segment gap
+    /// is checked between `self.last_ts` and `other.first_ts`.
     #[must_use]
     #[inline]
     pub fn combine(&self, other: &Self) -> Self {
+        if self.is_empty() {
+            return other.clone();
+        }
+        if other.is_empty() {
+            return self.clone();
+        }
         match (self.first_ts, other.first_ts) {
-            (None, _) => other.clone(),
-            (_, None) => {
-                // other has no timestamp data — propagate other's null flag
+            (None, _) => {
+                let mut result = other.clone();
+                result.has_rows = true;
+                result
+            }
+            (Some(_), None) => {
+                // `other` is a non-empty all-NULL segment — propagate its null flag
                 let mut result = self.clone();
                 result.current_row_null = other.current_row_null;
+                result.has_rows = true;
                 result
             }
             (Some(_), Some(other_first)) => {
                 let cross_boundary = self.last_ts.map_or(0, |self_last| {
-                    // The same exact u64 gap as update() (segments are in
-                    // frame order, so the gap is non-negative), judged by the
-                    // threshold of the row that starts the right segment.
-                    i64::from(
-                        other_first.wrapping_sub(self_last).cast_unsigned()
-                            > u64::try_from(other.first_threshold_us).unwrap_or(0),
-                    )
+                    if other_first < self_last {
+                        0
+                    } else {
+                        let threshold = u64::try_from(other.first_threshold_us).unwrap_or(0);
+                        i64::from(other_first.wrapping_sub(self_last).cast_unsigned() > threshold)
+                    }
                 });
 
                 Self {
                     first_ts: self.first_ts,
                     last_ts: other.last_ts.or(self.last_ts),
-                    boundaries: self.boundaries + other.boundaries + cross_boundary,
+                    boundaries: self
+                        .boundaries
+                        .saturating_add(other.boundaries)
+                        .saturating_add(cross_boundary),
                     threshold_us: other.threshold_us,
                     first_threshold_us: self.first_threshold_us,
                     current_row_null: other.current_row_null,
+                    has_rows: true,
                 }
             }
         }
@@ -182,7 +207,7 @@ impl SessionizeBoundaryState {
     #[must_use]
     pub const fn finalize(&self) -> i64 {
         if self.first_ts.is_some() {
-            self.boundaries + 1
+            self.boundaries.saturating_add(1)
         } else {
             0
         }
@@ -801,6 +826,57 @@ mod boundary_tests {
         // A freshly initialized state is NOT a null row — it's "no data yet"
         let state = SessionizeBoundaryState::new();
         assert!(!state.current_row_null);
+        assert!(!state.has_rows);
+    }
+
+    #[test]
+    fn test_empty_state_is_two_sided_monoid_identity_even_with_null_row() {
+        // CORR-1 regression: combining a segment ending in a NULL row with an
+        // empty state must preserve `current_row_null = true` (right identity).
+        let empty = SessionizeBoundaryState::new();
+        let mut null_row = SessionizeBoundaryState::new();
+        null_row.mark_null_row();
+        assert!(null_row.combine(&empty).current_row_null);
+        assert!(empty.combine(&null_row).current_row_null);
+
+        let mut data_then_null = SessionizeBoundaryState::new();
+        data_then_null.threshold_us = 1_000_000;
+        data_then_null.update(100);
+        data_then_null.mark_null_row();
+        let combined = data_then_null.combine(&empty);
+        assert!(combined.current_row_null);
+        assert_eq!(combined.first_ts, Some(100));
+        assert_eq!(combined.last_ts, Some(100));
+        assert_eq!(combined.finalize(), 1);
+    }
+
+    #[test]
+    fn test_boundaries_saturate_on_extreme_synthetic_state() {
+        let mut a = SessionizeBoundaryState::new();
+        a.threshold_us = 0;
+        a.update(1);
+        a.boundaries = i64::MAX;
+        a.update(2);
+        assert_eq!(a.boundaries, i64::MAX);
+        assert_eq!(a.finalize(), i64::MAX);
+
+        let mut b = SessionizeBoundaryState::new();
+        b.threshold_us = 0;
+        b.update(3);
+        let c = a.combine(&b);
+        assert_eq!(c.boundaries, i64::MAX);
+        assert_eq!(c.finalize(), i64::MAX);
+    }
+
+    #[test]
+    fn test_direct_rust_negative_threshold_and_out_of_order_guard() {
+        let mut s = SessionizeBoundaryState::new();
+        s.threshold_us = -500;
+        s.update(100);
+        s.update(100); // gap 0, negative threshold clamped to 0 -> not > 0
+        assert_eq!(s.finalize(), 1);
+        s.update(50); // out-of-order ts < prev does not wrap to u64::MAX
+        assert_eq!(s.finalize(), 1);
     }
 }
 
@@ -876,6 +952,56 @@ mod proptests {
 
             prop_assert!(sessions_2 >= sessions_1);
             prop_assert!(sessions_3 >= sessions_2);
+        }
+
+        #[test]
+        fn combine_monoid_with_null_and_empty_segments(
+            kind_a in 0u8..3,
+            kind_b in 0u8..3,
+            kind_c in 0u8..3,
+            d1 in 0i64..500_000,
+            d2 in 0i64..500_000,
+            threshold in 0i64..400_000,
+        ) {
+            let make = |kind: u8, ts: i64| {
+                let mut s = SessionizeBoundaryState::new();
+                match kind {
+                    0 => {} // empty identity
+                    1 => s.mark_null_row(),
+                    _ => {
+                        s.threshold_us = threshold;
+                        s.update(ts);
+                    }
+                }
+                s
+            };
+            let a = make(kind_a, 0);
+            let b = make(kind_b, d1);
+            let c = make(kind_c, d1 + d2);
+            let empty = SessionizeBoundaryState::new();
+
+            // Two-sided identity for all segment kinds (empty, null-row, data).
+            for s in [&a, &b, &c] {
+                let l = empty.combine(s);
+                let r = s.combine(&empty);
+                prop_assert_eq!(l.first_ts, s.first_ts);
+                prop_assert_eq!(l.last_ts, s.last_ts);
+                prop_assert_eq!(l.boundaries, s.boundaries);
+                prop_assert_eq!(l.current_row_null, s.current_row_null);
+                prop_assert_eq!(r.first_ts, s.first_ts);
+                prop_assert_eq!(r.last_ts, s.last_ts);
+                prop_assert_eq!(r.boundaries, s.boundaries);
+                prop_assert_eq!(r.current_row_null, s.current_row_null);
+            }
+
+            // Full associativity including `current_row_null`.
+            let ab_c = a.combine(&b).combine(&c);
+            let a_bc = a.combine(&b.combine(&c));
+            prop_assert_eq!(ab_c.first_ts, a_bc.first_ts);
+            prop_assert_eq!(ab_c.last_ts, a_bc.last_ts);
+            prop_assert_eq!(ab_c.boundaries, a_bc.boundaries);
+            prop_assert_eq!(ab_c.current_row_null, a_bc.current_row_null);
+            prop_assert_eq!(ab_c.finalize(), a_bc.finalize());
         }
     }
 }

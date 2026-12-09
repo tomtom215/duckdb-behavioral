@@ -65,6 +65,14 @@ impl RetentionState {
         }
     }
 
+    /// Updates the state directly from a pre-packed condition bitmask and
+    /// condition count (`0..=32`), avoiding an intermediate `&[bool]` buffer.
+    #[inline]
+    pub const fn update_mask(&mut self, mask: u32, num_conditions: usize) {
+        self.num_conditions = num_conditions;
+        self.conditions_met |= mask;
+    }
+
     /// Combines two states by OR-ing their bitmasks.
     ///
     /// This is correct because retention only cares whether each condition
@@ -76,6 +84,23 @@ impl RetentionState {
             conditions_met: self.conditions_met | other.conditions_met,
             num_conditions: self.num_conditions.max(other.num_conditions),
         }
+    }
+
+    /// Writes the final retention flags into a caller-supplied stack buffer
+    /// and returns the initialized prefix (`len == num_conditions.min(32)`),
+    /// avoiding a per-group `Vec<bool>` heap allocation.
+    #[must_use]
+    #[inline]
+    pub fn finalize_into<'a>(&self, buf: &'a mut [bool; MAX_CONDITIONS]) -> &'a [bool] {
+        let n = self.num_conditions.min(MAX_CONDITIONS);
+        if self.conditions_met & 1 == 0 {
+            buf[..n].fill(false);
+        } else {
+            for (i, slot) in buf[..n].iter_mut().enumerate() {
+                *slot = (self.conditions_met >> i) & 1 != 0;
+            }
+        }
+        &buf[..n]
     }
 
     /// Produces the final retention result.

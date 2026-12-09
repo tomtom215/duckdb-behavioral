@@ -167,10 +167,16 @@ impl Chunk {
 
     /// Columns `range` as `BOOLEAN` (the trailing condition arguments).
     ///
+    /// Stored inline in a [`smallvec::SmallVec`] for up to 32 conditions
+    /// (every registered overload), avoiding a per-chunk heap allocation.
+    ///
     /// # Safety
     ///
     /// Every column in `range` must be a `BOOLEAN` column.
-    pub unsafe fn bool_range(&self, range: std::ops::Range<usize>) -> Vec<Bools> {
+    pub unsafe fn bool_range(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> smallvec::SmallVec<[Bools; 32]> {
         // SAFETY: forwarded from this function's contract.
         range.map(|col| unsafe { self.bools(col) }).collect()
     }
@@ -204,6 +210,21 @@ fn is_valid(reader: &VectorReader, i: usize) -> bool {
 pub struct Bools(VectorReader);
 
 impl Bools {
+    /// Raw byte view (`!= 0` means `true`) when every row is non-`NULL`.
+    ///
+    /// Reads `u8` (never `bool`) to uphold Pitfall L5 while skipping per-row
+    /// bounds and validity checks on the common non-null path.
+    #[inline]
+    pub fn as_u8_slice_if_all_valid(&self) -> Option<&[u8]> {
+        if !self.0.all_valid() {
+            return None;
+        }
+        // SAFETY: the column is registered as `BOOLEAN` (1 byte per row) and
+        // `all_valid()` guarantees every row's byte is initialized; reading as
+        // `u8` satisfies `VectorReader::as_slice`'s Pitfall L5 requirement.
+        Some(unsafe { self.0.as_slice::<u8>() })
+    }
+
     /// The value at row `i`, or `None` for `NULL`.
     #[inline]
     pub fn get(&self, i: usize) -> Option<bool> {
@@ -226,6 +247,18 @@ impl Bools {
 pub struct Timestamps(VectorReader);
 
 impl Timestamps {
+    /// Bulk slice of microsecond timestamps when every row is non-`NULL`.
+    #[inline]
+    pub fn as_slice_if_all_valid(&self) -> Option<&[i64]> {
+        if !self.0.all_valid() {
+            return None;
+        }
+        // SAFETY: flat `TIMESTAMP`/`TIMESTAMPTZ` vectors store aligned `i64`
+        // microsecond values, and `all_valid()` guarantees every slot is
+        // initialized.
+        Some(unsafe { self.0.as_slice::<i64>() })
+    }
+
     /// Whether row `i` is non-`NULL`.
     #[inline]
     pub fn is_valid(&self, i: usize) -> bool {
@@ -248,6 +281,12 @@ impl Timestamps {
 pub struct Intervals(VectorReader);
 
 impl Intervals {
+    /// Whether every row in this column is non-`NULL` (no validity bitmap).
+    #[inline]
+    pub const fn all_valid(&self) -> bool {
+        self.0.all_valid()
+    }
+
     /// Whether row `i` is non-`NULL`.
     #[inline]
     pub fn is_valid(&self, i: usize) -> bool {
@@ -346,6 +385,35 @@ impl Varchars {
     }
 }
 
+/// Pre-resolved non-null byte slices for a chunk's `BOOLEAN` condition
+/// columns, avoiding per-row validity checks on the common non-null path.
+pub struct FastConditions<'a> {
+    slices: smallvec::SmallVec<[&'a [u8]; 32]>,
+}
+
+impl<'a> FastConditions<'a> {
+    /// Returns `Some` when every condition column in `conditions` has no
+    /// validity mask (all rows non-`NULL`).
+    #[inline]
+    pub fn try_new(conditions: &'a [Bools]) -> Option<Self> {
+        let mut slices = smallvec::SmallVec::new();
+        for c in conditions.iter().take(u32::BITS as usize) {
+            slices.push(c.as_u8_slice_if_all_valid()?);
+        }
+        Some(Self { slices })
+    }
+
+    /// Packs the true conditions at `row` into a bitmask without validity checks.
+    #[inline]
+    pub fn mask(&self, row: usize) -> u32 {
+        let mut mask = 0u32;
+        for (bit, slice) in self.slices.iter().enumerate() {
+            mask |= u32::from(slice[row] != 0) << bit;
+        }
+        mask
+    }
+}
+
 /// Packs the conditions that are true at `row` into a bitmask: bit `c` is
 /// condition `c`, and `NULL` counts as false.
 ///
@@ -361,12 +429,7 @@ pub fn condition_mask(conditions: &[Bools], row: usize) -> u32 {
     );
     let mut mask = 0u32;
     for (bit, condition) in conditions.iter().take(u32::BITS as usize).enumerate() {
-        if condition.is_true(row)
-            && let Ok(shift) = u32::try_from(bit)
-            && let Some(flag) = 1u32.checked_shl(shift)
-        {
-            mask |= flag;
-        }
+        mask |= u32::from(condition.is_true(row)) << bit;
     }
     mask
 }
@@ -528,10 +591,7 @@ impl<K> Output<K> {
     pub unsafe fn from_raw(raw: duckdb_vector, count: idx_t, offset: idx_t) -> Self {
         let count = to_usize(count);
         let offset = to_usize(offset);
-        assert!(
-            count == 0 || !raw.is_null(),
-            "DuckDB passed a null result vector with non-zero count {count}"
-        );
+        assert!(!raw.is_null(), "DuckDB passed a null result vector");
         // SAFETY: `raw` is a live result vector (this function's contract).
         let writer = unsafe { VectorWriter::new(raw) };
         Self {
@@ -618,7 +678,7 @@ const MAX_LIST_CHILD: usize = 1 << 28;
 
 /// Result vector of a `finalize` callback returning `LIST(T)`, backed by
 /// `quack-rs`'s [`ListBuilder`] for checked capacity limits, geometric child
-/// growth, cached child writer, empty-list fast path, and bulk slice copies.
+/// growth, cached child writer, and empty-list fast path.
 pub struct ListOutput<K> {
     raw: duckdb_vector,
     parent_writer: VectorWriter,
@@ -639,10 +699,7 @@ impl<K> ListOutput<K> {
     pub unsafe fn from_raw(raw: duckdb_vector, count: idx_t, offset: idx_t) -> Self {
         let count = to_usize(count);
         let offset = to_usize(offset);
-        assert!(
-            count == 0 || !raw.is_null(),
-            "DuckDB passed a null list result vector with non-zero count {count}"
-        );
+        assert!(!raw.is_null(), "DuckDB passed a null list result vector");
         // SAFETY: `raw` is a live `LIST` result vector (this function's contract).
         let parent_writer = unsafe { VectorWriter::new(raw) };
         // SAFETY: `raw` is a live `LIST` result vector (this function's contract).
@@ -703,13 +760,16 @@ impl ListOutput<TimestampListKind> {
     pub fn push(&mut self, i: usize, micros: &[i64]) {
         let idx = self.idx(i);
         let write = |child: &mut VectorWriter, base: usize| {
-            let end = base
+            let _end = base
                 .checked_add(micros.len())
                 .expect("list child index overflow");
-            // SAFETY: `ListBuilder::push_row` reserved at least `end`
-            // `i64` elements in the flat child vector.
-            let dst = unsafe { child.as_mut_slice::<i64>(end) };
-            dst[base..end].copy_from_slice(micros);
+            // Write element-by-element via raw pointer rather than forming
+            // `&mut [i64]` over newly reserved (uninitialized) child slots.
+            for (offset, &us) in micros.iter().enumerate() {
+                // SAFETY: `ListBuilder::push_row` reserved `base + micros.len()`
+                // `i64` elements in the flat child vector.
+                unsafe { child.write_i64(base + offset, us) };
+            }
         };
         // SAFETY: `idx` is in bounds of the parent vector, and the child holds
         // `i64` timestamps (`TIMESTAMP` or `TIMESTAMPTZ`).
@@ -723,14 +783,15 @@ impl ListOutput<BoolListKind> {
     pub fn push(&mut self, i: usize, values: &[bool]) {
         let idx = self.idx(i);
         let write = |child: &mut VectorWriter, base: usize| {
-            let end = base
+            let _end = base
                 .checked_add(values.len())
                 .expect("list child index overflow");
-            // SAFETY: `ListBuilder::push_row` reserved at least `end`
-            // 1-byte `BOOLEAN` elements in the flat child vector.
-            let dst = unsafe { child.as_mut_slice::<u8>(end) };
-            for (slot, &v) in dst[base..end].iter_mut().zip(values) {
-                *slot = u8::from(v);
+            // Write element-by-element via raw pointer rather than forming
+            // `&mut [u8]` over newly reserved (uninitialized) child slots.
+            for (offset, &v) in values.iter().enumerate() {
+                // SAFETY: `ListBuilder::push_row` reserved `base + values.len()`
+                // 1-byte `BOOLEAN` elements in the flat child vector.
+                unsafe { child.write_bool(base + offset, v) };
             }
         };
         // SAFETY: `idx` is in bounds of the parent vector, and the child holds

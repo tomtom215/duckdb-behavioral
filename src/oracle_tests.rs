@@ -162,6 +162,9 @@ fn funnel_reference(
                         path: vec![ts],
                     });
                     entered = true;
+                    if steps == 1 {
+                        return (1, levels[0].clone());
+                    }
                     continue;
                 }
                 if flags.dedup && !levels[c].is_empty() {

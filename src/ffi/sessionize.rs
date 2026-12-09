@@ -95,31 +95,32 @@ fn update(call: Update<SessionizeBoundaryState>) {
             continue;
         };
 
-        // NULL timestamps: mark state so finalize emits NULL for this row
-        let Some(timestamp_us) = timestamps.get(i) else {
+        // Validate any non-NULL gap even on NULL-timestamp rows (CORR-3), so
+        // month-based, overflowing, or negative intervals cannot slip past
+        // silently.
+        let threshold_us = match gaps.get(i) {
+            None => None,
+            Some(gap) => match interval_to_micros(gap.months, gap.days, gap.micros) {
+                Some(us) if us >= 0 => Some(us),
+                Some(_) => {
+                    info.set_error("sessionize: INTERVAL gap must be non-negative");
+                    return;
+                }
+                None => {
+                    info.set_error(&invalid_interval_message("sessionize", "gap", gap.months));
+                    return;
+                }
+            },
+        };
+
+        // NULL timestamp or NULL gap: mark row NULL so finalize emits NULL
+        // consistently and WindowSegmentTree combines stay associative (CORR-1).
+        let (Some(timestamp_us), Some(threshold_us)) = (timestamps.get(i), threshold_us) else {
             state.mark_null_row();
             continue;
         };
 
-        // NULL gap threshold: skip the row entirely
-        let Some(gap) = gaps.get(i) else {
-            continue;
-        };
-
-        // The gap is read per row, because each row's gap judges that row.
-        // Invalid gaps (month-based, overflowing or negative) abort the query
-        // instead of silently sessionizing with a zero threshold.
-        match interval_to_micros(gap.months, gap.days, gap.micros) {
-            Some(threshold_us) if threshold_us >= 0 => state.threshold_us = threshold_us,
-            Some(_) => {
-                info.set_error("sessionize: INTERVAL gap must be non-negative");
-                return;
-            }
-            None => {
-                info.set_error(&invalid_interval_message("sessionize", "gap", gap.months));
-                return;
-            }
-        }
+        state.threshold_us = threshold_us;
 
         // Rows of one state arrive in window order. A timestamp below the
         // previous one means the window is not ordered by ascending

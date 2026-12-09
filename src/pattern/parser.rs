@@ -79,11 +79,15 @@ impl CompiledPattern {
 
 /// Maximum number of steps in a pattern (after collapsing `.*.*`).
 ///
-/// The general matcher's working memory is one bit per event per `(?N)` or
-/// `.` step, outside `DuckDB`'s `memory_limit`, so the step count bounds it:
-/// 1024 steps over 10 million events is 1.28 GB. Real patterns are far
-/// shorter.
+/// The general matcher's working memory is bounded by the step count; real
+/// patterns are far shorter.
 pub const MAX_PATTERN_STEPS: usize = 1024;
+
+/// Maximum raw byte length of a pattern string (64 KiB).
+///
+/// Caps input size before scanning so multi-megabyte whitespace or digit-padded
+/// pattern strings cannot waste CPU in `parse_pattern`.
+pub const MAX_PATTERN_BYTES: usize = 65_536;
 
 /// Error returned when pattern parsing fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +137,12 @@ impl std::error::Error for PatternError {}
 /// assert_eq!(pattern.steps.len(), 3);
 /// ```
 pub fn parse_pattern(input: &str) -> Result<CompiledPattern, PatternError> {
+    if input.len() > MAX_PATTERN_BYTES {
+        return Err(PatternError {
+            message: format!("pattern exceeds maximum length of {MAX_PATTERN_BYTES} bytes"),
+            position: MAX_PATTERN_BYTES,
+        });
+    }
     let mut parser = Parser::new(input);
     let steps = parser.parse()?;
     if steps.is_empty() {
@@ -256,8 +266,17 @@ impl<'a> Parser<'a> {
                 position: start,
             });
         }
-        // Convert from 1-indexed (user-facing) to 0-indexed (internal)
-        Ok(PatternStep::Condition(num - 1))
+        let max_cond = crate::common::event::MAX_EVENT_CONDITIONS;
+        if num > max_cond as u64 {
+            return Err(PatternError {
+                message: format!("condition index {num} exceeds maximum {max_cond}"),
+                position: start,
+            });
+        }
+        // Convert from 1-indexed (user-facing) to 0-indexed (internal).
+        // `num <= MAX_EVENT_CONDITIONS (32)` always fits in `usize`.
+        let idx = usize::try_from(num - 1).expect("condition index <= 32 fits in usize");
+        Ok(PatternStep::Condition(idx))
     }
 
     fn parse_time_constraint(&mut self) -> Result<PatternStep, PatternError> {
@@ -265,7 +284,7 @@ impl<'a> Parser<'a> {
         let op = self.parse_time_op()?;
         let number_pos = self.pos;
         let raw = self.parse_number()?;
-        // An unchecked `as i64` would wrap values in (i64::MAX, usize::MAX]
+        // An unchecked `as i64` would wrap values in (i64::MAX, u64::MAX]
         // to negative thresholds, silently inverting the constraint.
         let seconds = i64::try_from(raw).map_err(|_| PatternError {
             message: format!("time constraint {raw} exceeds maximum {}", i64::MAX),
@@ -323,15 +342,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_number(&mut self) -> Result<usize, PatternError> {
+    fn parse_number(&mut self) -> Result<u64, PatternError> {
         let start = self.pos;
-        let mut num: usize = 0;
+        let mut num: u64 = 0;
         let mut digits = 0;
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {
                 num = num
                     .checked_mul(10)
-                    .and_then(|n| n.checked_add((c - b'0') as usize))
+                    .and_then(|n| n.checked_add(u64::from(c - b'0')))
                     .ok_or_else(|| PatternError {
                         message: "number overflow in pattern".to_string(),
                         position: start,
@@ -660,7 +679,7 @@ mod overflow_tests {
 
     #[test]
     fn test_time_constraint_over_i64_max_rejected() {
-        // usize::MAX > i64::MAX: an unchecked `as i64` would wrap to -1.
+        // u64::MAX > i64::MAX: an unchecked `as i64` would wrap to -1.
         let pattern = format!("(?1)(?t>={})(?2)", u64::MAX);
         let err = parse_pattern(&pattern).unwrap_err();
         assert!(
@@ -669,6 +688,30 @@ mod overflow_tests {
             err.message
         );
         assert_eq!(err.position, 9, "position points at the number");
+    }
+
+    #[test]
+    fn test_time_constraint_over_u32_max_parses_for_wasm32_parity() {
+        // WASM-1: values > u32::MAX must parse identically on 32-bit and 64-bit.
+        let pattern = "(?1)(?t>=5000000000)(?2)";
+        let compiled = parse_pattern(pattern).unwrap();
+        assert_eq!(
+            compiled.steps[1],
+            PatternStep::TimeConstraint(TimeOp::Gte, 5_000_000_000)
+        );
+    }
+
+    #[test]
+    fn test_condition_over_max_rejected() {
+        let err = parse_pattern("(?33)").unwrap_err();
+        assert!(err.message.contains("exceeds maximum"), "{err}");
+    }
+
+    #[test]
+    fn test_raw_pattern_byte_limit_enforced() {
+        let too_long = " ".repeat(MAX_PATTERN_BYTES + 1);
+        let err = parse_pattern(&too_long).unwrap_err();
+        assert!(err.message.contains("exceeds maximum length"), "{err}");
     }
 }
 
