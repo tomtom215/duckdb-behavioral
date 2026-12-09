@@ -59,7 +59,7 @@ checksums and GitHub artifact attestations via
 `actions/attest-build-provenance`.
 
 For the full security model, see the
-[Security & Supply Chain](https://tomtom215.github.io/duckdb-behavioral/operations/security.html)
+[Security & Supply Chain](https://duckdb-behavioral.com/operations/security.html)
 documentation.
 
 ## Supported Versions

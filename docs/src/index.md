@@ -293,7 +293,7 @@ design, empirical performance engineering, and release hardening. See the
 | [SQL Cookbook](./cookbook.md) | 25+ copy-paste SQL recipes for funnels, sessions, cohorts, patterns, and Parquet |
 | [Quick Reference](./quick-reference.md) | One-page cheat sheet for signatures, modes, pattern syntax, NULLs, and limits |
 | [FAQ](./faq.md) | Installation, NULLs, timestamps, memory/scaling, known limitations, and integrations |
-| [Interactive Demo](https://tomtom215.github.io/duckdb-behavioral/demo.html) | Browser showcase of git-mining & product analytics queries with verified output |
+| [Interactive Demo](https://duckdb-behavioral.com/demo.html) | Browser showcase of git-mining & product analytics queries with verified output |
 | [Engineering Overview](./engineering.md) | Systems design, testing pyramid, optimization methodology, and FFI architecture |
 | [Architecture](./internals/architecture.md) | Module layout, inline state sizing, pattern engine, and safe FFI views |
 | [Performance](./internals/performance.md) | Criterion baselines, end-to-end SQL benchmarks, complexity, and optimization log |

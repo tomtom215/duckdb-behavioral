@@ -15,7 +15,7 @@
   <a href="https://github.com/tomtom215/duckdb-behavioral/releases/latest"><img src="https://img.shields.io/github/v/release/tomtom215/duckdb-behavioral?label=release&color=blue" alt="Latest Release"></a>
   <a href="https://duckdb.org/community_extensions/extensions/behavioral.html"><img src="https://img.shields.io/badge/DuckDB-Community%20Extension-FFF000?logo=duckdb&logoColor=000" alt="DuckDB Community Extension"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://tomtom215.github.io/duckdb-behavioral/"><img src="https://img.shields.io/badge/docs-mdBook-blue.svg" alt="Documentation"></a>
+  <a href="https://duckdb-behavioral.com/"><img src="https://img.shields.io/badge/docs-mdBook-blue.svg" alt="Documentation"></a>
 </p>
 
 <p align="center">
@@ -24,8 +24,8 @@
   <a href="#examples">Examples</a> &bull;
   <a href="#known-limitations">Limitations</a> &bull;
   <a href="#performance">Performance</a> &bull;
-  <a href="https://tomtom215.github.io/duckdb-behavioral/">Documentation</a> &bull;
-  <a href="https://tomtom215.github.io/duckdb-behavioral/demo.html">Demo</a>
+  <a href="https://duckdb-behavioral.com/">Documentation</a> &bull;
+  <a href="https://duckdb-behavioral.com/demo.html">Demo</a>
 </p>
 
 ---
@@ -105,9 +105,9 @@ a C compiler and Python 3.
 |---|---|---|---|
 | `sessionize` | `(TIMESTAMP, INTERVAL)` | `BIGINT` | Which session is each event in? Window function: a new session after an inactivity gap |
 | `retention` | `(BOOLEAN, BOOLEAN, ...)` | `BOOLEAN[]` | Who came back? Was condition *i* met, given condition 1? |
-| `window_funnel` | `(INTERVAL [, VARCHAR], TIMESTAMP, BOOLEAN, ...)` | `INTEGER` | How far did each user get through ordered steps within a time limit? Furthest step reached, with [6 combinable modes](https://tomtom215.github.io/duckdb-behavioral/functions/window-funnel.html) |
+| `window_funnel` | `(INTERVAL [, VARCHAR], TIMESTAMP, BOOLEAN, ...)` | `INTEGER` | How far did each user get through ordered steps within a time limit? Furthest step reached, with [6 combinable modes](https://duckdb-behavioral.com/functions/window-funnel.html) |
 | `window_funnel_events` | `(INTERVAL [, VARCHAR], TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]`\* | When did each of those steps happen? The best funnel chain's timestamps |
-| `sequence_match` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `BOOLEAN` | Did an [event pattern](https://tomtom215.github.io/duckdb-behavioral/functions/sequence-match.html) occur? |
+| `sequence_match` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `BOOLEAN` | Did an [event pattern](https://duckdb-behavioral.com/functions/sequence-match.html) occur? |
 | `sequence_count` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `BIGINT` | How many times, without overlap? |
 | `sequence_match_events` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]`\* | When did each pattern step happen? |
 | `sequence_next_node` | `(VARCHAR, VARCHAR, TIMESTAMP, VARCHAR, BOOLEAN, ...)` | `VARCHAR` | What did the user do right after (or before) a pattern? |
@@ -120,7 +120,7 @@ internally and return `TIMESTAMP[]` on `window_funnel_events` and
 `sequence_match_events` (preserving backward compatibility), while the other
 four return their matching list type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`,
 `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
-[`behavioral_version()`](https://tomtom215.github.io/duckdb-behavioral/functions/behavioral-version.html)
+[`behavioral_version()`](https://duckdb-behavioral.com/functions/behavioral-version.html)
 returns the loaded version. `window_funnel` and `window_funnel_events` take 1 to
 32 conditions, `retention` and the `sequence_*` pattern functions 2 to 32, and
 `sequence_next_node` a base condition plus 1 to 32 event conditions (DuckDB's
@@ -146,14 +146,14 @@ What to expect from all of them:
   values saturate cleanly when scaled to nanoseconds).
 
 Reference pages, with edge cases per function:
-[Function Reference](https://tomtom215.github.io/duckdb-behavioral/functions/sessionize.html).
+[Function Reference](https://duckdb-behavioral.com/functions/sessionize.html).
 
 ## Examples
 
-The examples share one table. The [SQL Cookbook](https://tomtom215.github.io/duckdb-behavioral/cookbook.html)
-and [Use Cases](https://tomtom215.github.io/duckdb-behavioral/use-cases.html)
+The examples share one table. The [SQL Cookbook](https://duckdb-behavioral.com/cookbook.html)
+and [Use Cases](https://duckdb-behavioral.com/use-cases.html)
 have many more, [`examples/`](examples/) holds runnable scripts, and an
-[interactive demo](https://tomtom215.github.io/duckdb-behavioral/demo.html) applies
+[interactive demo](https://duckdb-behavioral.com/demo.html) applies
 the functions to a git history.
 
 ```sql
@@ -284,7 +284,7 @@ neighbouring steps. Events that satisfy none of the passed conditions are
 dropped before matching, so with conditions for a view and a purchase only, a
 cart event between them is invisible and `(?1)(?2)` still matches (add a final
 always-true condition to make every row count; see
-[Which events count](https://tomtom215.github.io/duckdb-behavioral/functions/sequence-match.html#which-events-count)).
+[Which events count](https://duckdb-behavioral.com/functions/sequence-match.html#which-events-count)).
 
 From Python, Node.js, dbt, or files:
 
@@ -346,7 +346,7 @@ depend on thread count or row order.
   these shapes. None of these shapes is needed: the functions sort by timestamp
   themselves, so on DuckDB older than 2.0 use `GROUP BY` (and a join to put the
   result back on each row) or a bounded frame. Details:
-  [FAQ](https://tomtom215.github.io/duckdb-behavioral/faq.html#which-query-shapes-crash-duckdb).
+  [FAQ](https://duckdb-behavioral.com/faq.html#which-query-shapes-crash-duckdb).
 - **`GROUP BY … LIMIT n` without `ORDER BY` leaks memory for spilled groups.**
   When DuckDB stops a grouped scan early (`LIMIT`, an interrupt) it never
   destroys the aggregate states it did not reach, so any heap-allocated event
@@ -424,7 +424,7 @@ Same-machine warm in-memory comparison on the first 10 partitions of ClickBench
 distinct users, `threads=8`, median of 3 runs on the same shared,
 noisy-neighbor CPU — full `threads=4` & `threads=8` tables and the archived
 100M-row v0.11.0 run are in the
-[ClickBench `hits` Benchmark](https://tomtom215.github.io/duckdb-behavioral/internals/hits-benchmark.html)):
+[ClickBench `hits` Benchmark](https://duckdb-behavioral.com/internals/hits-benchmark.html)):
 
 | Query | DuckDB `v0.11.0` | **DuckDB `v0.12.0`** | `v0.12 / v0.11` | ClickHouse `v26.12.1` | `v0.12` vs CH |
 |---|---:|---:|---:|---:|---|
@@ -447,7 +447,7 @@ fast path and O(s · n) general matcher have no iteration cap.
 Full Criterion.rs microbenchmarks (1 billion `sessionize` updates at 845
 Melem/s, 100 million events for the other state functions, with 95% confidence
 intervals) and all 26 optimization sessions are in [`PERF.md`](PERF.md) and
-[Performance](https://tomtom215.github.io/duckdb-behavioral/internals/performance.html).
+[Performance](https://duckdb-behavioral.com/internals/performance.html).
 Reproduce with `cargo bench` and `scripts/bench-sql.sh <duckdb> <extension>`.
 
 ## ClickHouse parity
@@ -459,7 +459,7 @@ every mode combination, random patterns. For the `sequence_*` functions a small
 model of each engine predicts every one of 57.6 million results (two seeds)
 ([`scripts/clickhouse-sequence-diff.py`](scripts/clickhouse-sequence-diff.py)
 reruns it). Counts and the remaining differences are in
-[ClickHouse Compatibility](https://tomtom215.github.io/duckdb-behavioral/internals/clickhouse-compatibility.html).
+[ClickHouse Compatibility](https://duckdb-behavioral.com/internals/clickhouse-compatibility.html).
 
 | Function | Result |
 |---|---|
@@ -486,7 +486,7 @@ microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` converted to microseconds) or nanoseconds (`TIMESTAMP_NS` /
 `TIMESTAMPTZ_NS`) with `(?t)` thresholds in whole seconds, windows are `INTERVAL`s, and
 `retention` over zero rows returns `[]`. The complete list is in
-[ClickHouse Compatibility](https://tomtom215.github.io/duckdb-behavioral/internals/clickhouse-compatibility.html).
+[ClickHouse Compatibility](https://duckdb-behavioral.com/internals/clickhouse-compatibility.html).
 
 ## Quality
 
@@ -515,22 +515,22 @@ make configure release test_release # the extension, as the community CI builds 
 the release steps, [`PERF.md`](PERF.md) the benchmark protocol and history, and
 [`CHANGELOG.md`](CHANGELOG.md) the release notes. This project follows
 [Semantic Versioning](https://semver.org/); the
-[versioning policy](https://tomtom215.github.io/duckdb-behavioral/operations/security.html#versioning)
+[versioning policy](https://duckdb-behavioral.com/operations/security.html#versioning)
 applies it to SQL signatures.
 
 ## Documentation
 
-[Getting Started](https://tomtom215.github.io/duckdb-behavioral/getting-started.html) ·
-[Function Reference](https://tomtom215.github.io/duckdb-behavioral/functions/sessionize.html) ·
-[Use Cases](https://tomtom215.github.io/duckdb-behavioral/use-cases.html) ·
-[SQL Cookbook](https://tomtom215.github.io/duckdb-behavioral/cookbook.html) ·
-[Quick Reference](https://tomtom215.github.io/duckdb-behavioral/quick-reference.html) ·
-[FAQ](https://tomtom215.github.io/duckdb-behavioral/faq.html) ·
-[Interactive Demo](https://tomtom215.github.io/duckdb-behavioral/demo.html) ·
-[Engineering Overview](https://tomtom215.github.io/duckdb-behavioral/engineering.html) ·
-[Performance](https://tomtom215.github.io/duckdb-behavioral/internals/performance.html) ·
-[ClickBench `hits` Benchmark](https://tomtom215.github.io/duckdb-behavioral/internals/hits-benchmark.html) ·
-[ClickHouse Compatibility](https://tomtom215.github.io/duckdb-behavioral/internals/clickhouse-compatibility.html)
+[Getting Started](https://duckdb-behavioral.com/getting-started.html) ·
+[Function Reference](https://duckdb-behavioral.com/functions/sessionize.html) ·
+[Use Cases](https://duckdb-behavioral.com/use-cases.html) ·
+[SQL Cookbook](https://duckdb-behavioral.com/cookbook.html) ·
+[Quick Reference](https://duckdb-behavioral.com/quick-reference.html) ·
+[FAQ](https://duckdb-behavioral.com/faq.html) ·
+[Interactive Demo](https://duckdb-behavioral.com/demo.html) ·
+[Engineering Overview](https://duckdb-behavioral.com/engineering.html) ·
+[Performance](https://duckdb-behavioral.com/internals/performance.html) ·
+[ClickBench `hits` Benchmark](https://duckdb-behavioral.com/internals/hits-benchmark.html) ·
+[ClickHouse Compatibility](https://duckdb-behavioral.com/internals/clickhouse-compatibility.html)
 
 ## Project status
 

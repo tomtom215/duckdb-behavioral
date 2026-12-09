@@ -34,7 +34,8 @@ import sys
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SITE = "https://tomtom215.github.io/duckdb-behavioral/"
+SITE = "https://duckdb-behavioral.com/"
+LEGACY_SITE = "https://tomtom215.github.io/duckdb-behavioral"
 problems: list[str] = []
 
 
@@ -317,7 +318,9 @@ for doc in LINK_FILES:
         for target in targets:
             links += 1
             where = f"{rel(doc)}:{number}"
-            if target.startswith(SITE):
+            if target.startswith(LEGACY_SITE):
+                problem(f"{where}: uses redirecting github.io URL {target} instead of {SITE}")
+            elif target.startswith(SITE):
                 page, _, fragment = target[len(SITE):].partition("#")
                 page = page or "index.html"
                 source = ROOT / "docs/src" / (page[:-5] + ".md" if page.endswith(".html") else page)
