@@ -26,6 +26,8 @@ unused-allowed-license = "deny"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# `behavioral-fuzz` is `publish = false` and links the parent crate via `path = ".."`.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
