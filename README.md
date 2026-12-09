@@ -405,13 +405,15 @@ process startup, `LOAD`, DuckDB's scan and grouping):
 difference on the two sub-300 ms queries (`retention` and the single-group
 `window_funnel`). `sequence_next_node` is 1.64x faster than v0.11.0 in Session 24
 (1.83x faster than pre-overhaul `v0.12-pre`) from 10-byte inline `StoredEvent`
-values and `SmallVec<[StoredEvent; 2]>`; Session 25 further reduced
-`sequence_next_node` to 0.787 s, `sequence_count` to 0.533 s, and
-`sequence_match_events` to 0.500 s (7-run `scripts/bench-sql.sh` @ 4 threads;
-1.13x–1.29x faster on in-memory SQL at 4 threads) via a thread-local pattern
-cache, pre-normalized `PreparedPattern`, O(N) `sequence_next_node` selection,
-and first-spill tuning — full tables and single-thread runs are in
-[`PERF.md`](PERF.md) Sessions 24–25. Compare only with numbers taken
+values and `SmallVec<[StoredEvent; 2]>`; Sessions 25–26 further reduced
+`window_funnel` to 0.498 s, `sequence_count` to 0.506 s, `sequence_match_events`
+to 0.485 s, and `sequence_next_node` to 0.771 s (7-run `scripts/bench-sql.sh` @
+4 threads; 1.21x–1.59x faster on `sequence_*` over ClickBench's 10M real rows /
+1.53M users) via a lock-free interned pattern table (`pattern_slot: u16`),
+thread-local pattern cache, pre-normalized `PreparedPattern`, zero-byte
+`seen_conditions` / `has_anchor` O(1) finalize short-circuits, read-only
+non-matching rows, O(N) `sequence_next_node` selection, and first-spill tuning —
+full tables and single-thread runs are in [`PERF.md`](PERF.md) Sessions 24–26. Compare only with numbers taken
 on one machine. The Criterion microbenchmarks of the Rust state functions
 (a billion `sessionize` updates at 845 Melem/s, 100 million events for the
 others, with 95% confidence intervals and history) are in [`PERF.md`](PERF.md).
@@ -459,7 +461,7 @@ microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`,
 
 | | |
 |---|---|
-| Unit tests | 607, plus 1 doc-test, including 45 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
+| Unit tests | 610, plus 1 doc-test, including 45 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
 | Integration tests | 44, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, native `DATE` / `TIMESTAMP_S` / `TIMESTAMP_MS` / `TIMESTAMP_NS` / `TIMESTAMPTZ_NS`, `±infinity` timestamps, and parallel determinism |
 | End-to-end | `make test_release` (8 SQL logic files with 102 directives — 68 result-checked queries + 34 statements — in `test/sql/`) and 25 asserted queries (`scripts/compat-check.sh`; 33 on DuckDB 2.x, where the crash shapes above and `TIMESTAMPTZ_NS` checks also run) on Linux and macOS in DuckDB 2.0.1, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 |
 | Differential | Against ClickHouse, see above |

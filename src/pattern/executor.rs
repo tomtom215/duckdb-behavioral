@@ -48,6 +48,7 @@ use crate::common::timestamp::{MICROS_PER_SECOND, NANOS_PER_SECOND, TimestampUni
 use crate::pattern::parser::{CompiledPattern, PatternError, PatternStep, TimeOp};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
 
 /// Ticks per second for microsecond timestamps (const generic parameter).
 const MICROS_PER_SEC: u64 = MICROS_PER_SECOND.cast_unsigned();
@@ -104,22 +105,136 @@ enum PreparedPlan {
     Complex(Plan),
 }
 
+/// Maximum number of short SQL patterns interned into the lock-free-on-read
+/// process-wide table (`slot` IDs `1..=256`).
+pub(crate) const MAX_INTERNED_PATTERNS: usize = 256;
+
+/// Maximum byte length of a pattern eligible for process-wide interning.
+pub(crate) const MAX_INTERNED_PATTERN_BYTES: usize = 128;
+
+/// One immutable entry in the process-wide interned pattern table.
+#[derive(Debug)]
+pub(crate) struct InternedPattern {
+    pub(crate) text: Box<str>,
+    pub(crate) prepared: PreparedPattern,
+}
+
+static INTERNED_SLOTS: [OnceLock<InternedPattern>; MAX_INTERNED_PATTERNS] =
+    [const { OnceLock::new() }; MAX_INTERNED_PATTERNS];
+static INTERN_WRITE_LOCK: Mutex<usize> = Mutex::new(0);
+
+/// Returns the interned entry for `slot` (`1..=256`) using a single acquire
+/// load (zero locks, zero atomic RMWs).
+#[inline]
+pub(crate) fn get_interned_pattern(slot: u16) -> Option<&'static InternedPattern> {
+    let idx = usize::from(slot).checked_sub(1)?;
+    INTERNED_SLOTS.get(idx)?.get()
+}
+
+/// Interns a short pattern (`<= 128 B`) into the process-wide table, returning
+/// its 1-based `slot` ID (`1..=256`) and static entry if the table has room (or
+/// if the pattern was already interned). Returns `None` for patterns longer
+/// than 128 bytes or once all 256 slots are full, in which case callers fall
+/// back cleanly to `Arc<PreparedPattern>`.
+pub(crate) fn intern_pattern(
+    text: &str,
+    compiled: &CompiledPattern,
+) -> Option<(u16, &'static InternedPattern)> {
+    if text.len() > MAX_INTERNED_PATTERN_BYTES {
+        return None;
+    }
+    let mut next = INTERN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (idx, cell) in INTERNED_SLOTS.iter().take(*next).enumerate() {
+        if let Some(entry) = cell.get()
+            && &*entry.text == text
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "idx < MAX_INTERNED_PATTERNS (256), so idx + 1 fits in u16"
+            )]
+            let slot = (idx + 1) as u16;
+            return Some((slot, entry));
+        }
+    }
+    let idx = *next;
+    if idx >= MAX_INTERNED_PATTERNS {
+        return None;
+    }
+    let entry = InternedPattern {
+        text: text.into(),
+        prepared: PreparedPattern::new(compiled),
+    };
+    let stored = INTERNED_SLOTS[idx].get_or_init(|| entry);
+    *next = idx + 1;
+    drop(next);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "idx < MAX_INTERNED_PATTERNS (256), so idx + 1 fits in u16"
+    )]
+    let slot = (idx + 1) as u16;
+    Some((slot, stored))
+}
+
 /// Immutable, pre-normalized execution form of a [`CompiledPattern`].
 ///
-/// Built once per distinct pattern string and shared across groups via `Arc`,
-/// eliminating per-group pattern classification, condition extraction, and
-/// `Plan::new` / `GapNormalizer` heap allocations.
+/// Built once per distinct pattern string and shared across groups via an
+/// interned slot ID (or `Arc` fallback), eliminating per-group pattern
+/// classification, condition extraction, and `Plan::new` / `GapNormalizer`
+/// heap allocations. Also precomputes `required_mask`, `first_cond_bit`, and
+/// `min_events` for O(1) impossible-group rejection before sorting.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedPattern {
     plan: PreparedPlan,
+    /// Bitmask of all `(?N)` condition bits (`0..32`) required for a full match.
+    required_mask: u32,
+    /// Bit `1 << idx` of the first consuming step if it is `(?N)` (`idx < 32`),
+    /// or `0` if the pattern starts with `.`, has no conditions, or is OOB.
+    first_cond_bit: u32,
+    /// Minimum number of events needed for a full match (count of `(?N)` + `.`).
+    min_events: usize,
+    /// True if any step references a condition index `>= 32` (never satisfiable).
+    has_oob_condition: bool,
 }
 
 impl PreparedPattern {
     /// Compiles a [`CompiledPattern`] into its ready-to-execute plan.
     pub(crate) fn new(pattern: &CompiledPattern) -> Self {
+        let mut required_mask = 0u32;
+        let mut first_cond_bit = 0u32;
+        let mut seen_first_consumer = false;
+        let mut min_events = 0usize;
+        let mut has_oob_condition = false;
+        for step in &pattern.steps {
+            match *step {
+                PatternStep::Condition(idx) => {
+                    min_events += 1;
+                    if idx < MAX_EVENT_CONDITIONS {
+                        let bit = 1u32 << idx;
+                        required_mask |= bit;
+                        if !seen_first_consumer {
+                            first_cond_bit = bit;
+                        }
+                    } else {
+                        has_oob_condition = true;
+                    }
+                    seen_first_consumer = true;
+                }
+                PatternStep::OneEvent => {
+                    min_events += 1;
+                    seen_first_consumer = true;
+                }
+                PatternStep::AnyEvents | PatternStep::TimeConstraint(_, _) => {}
+            }
+        }
         if pattern.steps.is_empty() {
             return Self {
                 plan: PreparedPlan::Empty,
+                required_mask,
+                first_cond_bit,
+                min_events,
+                has_oob_condition,
             };
         }
         if pattern
@@ -129,6 +244,10 @@ impl PreparedPattern {
         {
             return Self {
                 plan: PreparedPlan::AnyOnly,
+                required_mask,
+                first_cond_bit,
+                min_events,
+                has_oob_condition,
             };
         }
         let plan = match classify_pattern(pattern) {
@@ -140,7 +259,73 @@ impl PreparedPattern {
                 PreparedPlan::Complex(Plan::new(pattern))
             }
         };
-        Self { plan }
+        Self {
+            plan,
+            required_mask,
+            first_cond_bit,
+            min_events,
+            has_oob_condition,
+        }
+    }
+
+    /// Returns `Some(MatchResult)` in O(1) without sorting when the pattern
+    /// result is already determined by `seen_conditions` and `event_len` alone.
+    #[inline]
+    pub(crate) const fn fast_short_circuit(
+        &self,
+        seen_conditions: u32,
+        event_len: usize,
+        count_all: bool,
+    ) -> Option<MatchResult> {
+        match self.plan {
+            PreparedPlan::Empty => Some(MatchResult {
+                matched: false,
+                count: 0,
+            }),
+            PreparedPlan::AnyOnly => Some(MatchResult {
+                matched: true,
+                count: if event_len == 0 {
+                    0
+                } else if count_all {
+                    event_len
+                } else {
+                    1
+                },
+            }),
+            PreparedPlan::Adjacent(_) | PreparedPlan::Wildcard(_) | PreparedPlan::Complex(_) => {
+                if event_len == 0
+                    || self.has_oob_condition
+                    || event_len < self.min_events
+                    || (seen_conditions & self.required_mask) != self.required_mask
+                {
+                    Some(MatchResult {
+                        matched: false,
+                        count: 0,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when `sequence_match_events` is guaranteed to return an
+    /// empty list without sorting `events`.
+    #[inline]
+    pub(crate) const fn events_guaranteed_empty(
+        &self,
+        seen_conditions: u32,
+        event_len: usize,
+    ) -> bool {
+        if event_len == 0 {
+            return true;
+        }
+        match self.plan {
+            PreparedPlan::Empty | PreparedPlan::AnyOnly => true,
+            PreparedPlan::Adjacent(_) | PreparedPlan::Wildcard(_) | PreparedPlan::Complex(_) => {
+                self.first_cond_bit != 0 && (seen_conditions & self.first_cond_bit) == 0
+            }
+        }
     }
 }
 

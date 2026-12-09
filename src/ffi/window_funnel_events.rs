@@ -234,7 +234,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
     for i in 0..out.count() {
         match states.get_mut(i) {
             Some(state) => {
-                state.finalize_events_into(&mut buf);
+                state.finalize_events_into(&mut buf, true);
                 out.push(i, &buf);
             }
             None => out.set_null(i),

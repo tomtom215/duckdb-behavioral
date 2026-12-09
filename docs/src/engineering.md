@@ -25,7 +25,7 @@ The project spans several distinct engineering disciplines:
 | **Database internals** | DuckDB's segment tree windowing, aggregate function lifecycle (init, update, combine, finalize, destroy), data chunk format |
 | **Algorithm design** | Feasibility-then-greedy pattern matching, recursive descent parsing, greedy funnel search, bitmask-based retention analysis |
 | **Performance engineering** | Cache-aware data structures, algorithmic complexity analysis, Criterion.rs benchmarking with confidence intervals, negative result documentation |
-| **Software quality** | 607 unit tests, 44 in-process integration tests (real extension load), 8 sqllogictest files (102 directives: 68 `query` + 34 `statement`) run against the DuckDB CLI, property-based testing (45 proptest), Miri + ASan/LSan + PR fuzz smoke (4 targets), mutation testing (cargo-mutants, 93.9% of viable mutants detected in the 0.10.0 audit), zero clippy warnings under pedantic lints |
+| **Software quality** | 610 unit tests, 44 in-process integration tests (real extension load), 8 sqllogictest files (102 directives: 68 `query` + 34 `statement`) run against the DuckDB CLI, property-based testing (45 proptest), Miri + ASan/LSan + PR fuzz smoke (4 targets), mutation testing (cargo-mutants, 93.9% of viable mutants detected in the 0.10.0 audit), zero clippy warnings under pedantic lints |
 | **CI/CD and release engineering** | Multi-platform builds (Linux x86/ARM, macOS x86/ARM), SemVer validation, artifact attestation, reproducible builds |
 | **Technical writing** | mdBook documentation site, function reference pages, optimization history with measured data, ClickHouse compatibility matrix |
 
@@ -143,7 +143,7 @@ graph TB
 
 This architecture enables:
 
-- **Independent unit testing**: The 607 unit tests exercise Rust structs
+- **Independent unit testing**: The 610 unit tests exercise Rust structs
   directly and run in about two seconds, without loading the extension.
 - **Safe evolution**: Updating the DuckDB version only requires updating
   `libduckdb-sys` in `Cargo.toml` and re-running E2E tests. Business logic
@@ -469,7 +469,7 @@ incorrect results that passed all unit tests but failed E2E validation.
 
 | Metric | Value |
 |---|---|
-| Unit tests | 607 |
+| Unit tests | 610 |
 | Doc-tests | 1 |
 | In-process integration tests | 44 (`tests/extension_load.rs`) |
 | SQL logic tests | 8 files: 102 directives (68 `query` + 34 `statement`) |

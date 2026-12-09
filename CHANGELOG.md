@@ -159,15 +159,22 @@ Windows testing, and `fuzz/` `cargo-deny` auditing.
   - `sequence_match_events` runs lightweight forward reachability first,
     avoiding multi-level feasibility allocation when no chain (or only step 0)
     is reached.
-  - `sequence_*` uses an 8-slot thread-local MRU pattern cache (`<= 1,024 B`
-    patterns) so repeated chunks reuse the same `Arc` pointers (`Arc::ptr_eq`
-    hits in 1 cycle with zero per-row atomic refcount replacement), stores a
-    pre-normalized `PreparedPattern` on `SequenceState` (same 80 B `FfiState`),
-    keeps `Matcher` scratch buffers (`Bits`, `NextTrue::U32`, `levels`,
-    `StepCursor`) stack-inline via `SmallVec` for `<= 63` filtered events, and
-    reuses a single `Vec<i64>` buffer across finalize rows in
-    `window_funnel_events` and `sequence_match_events` (`1.14x–1.29x` faster on
-    10M-row / 100k-group in-memory SQL at 4 threads).
+  - `sequence_*` uses a lock-free-on-read process-wide pattern interner
+    (`[OnceLock<InternedPattern>; 256]` for patterns `<= 128 B`, storing only a
+    `pattern_slot: u16` inside `SequenceState`'s existing trailing padding with
+    zero cross-core `Arc` atomic RMWs) backed by an 8-slot thread-local MRU
+    cache (`<= 1,024 B` patterns) and `Arc` fallback for longer/overflow
+    patterns, pre-normalized `PreparedPattern` with `seen_conditions: u32` O(1)
+    impossible-group short-circuits (same 80 B `FfiState`), stack-inline
+    `SmallVec` scratch buffers inside `Matcher`, and reusable finalize
+    `Vec<i64>` buffers in `window_funnel_events` and `sequence_match_events`
+    (`1.21x–1.59x` faster on `sequence_*` over ClickBench's 10M real rows /
+    1.53M users; `1.14x–1.29x` faster on 10M-row / 100k-group in-memory SQL).
+    `WindowFunnelState` similarly packs `seen_conditions: u32` (same 72 B
+    `FfiState`) for O(1) 0/1-step exits and `stop_at` early stops,
+    `SequenceNextNodeState` packs `has_anchor: bool` (same 104 B `FfiState`) for
+    O(1) anchor-less exits, and `window_funnel`/`sequence_*`/`retention` keep
+    non-matching rows strictly read-only.
   - `sequence_next_node` stores `<= 10 B` UTF-8 values directly inline inside
     its 24-byte `Copy` `StoredEvent` record (spilling only `> 10 B` values to
     its per-state `String` buffer with adjacent deduplication), keeps the first
@@ -181,12 +188,12 @@ Windows testing, and `fuzz/` `cargo-deny` auditing.
     growth jumps directly to 8 slots (`window_funnel` / `sequence_*`) or 16
     slots (`sequence_next_node`) with exact `+1` OOM fallback. Measured on
     DuckDB 2.0.1 LTS (`scripts/bench-sql.sh`, 10M rows in 100k groups, 4
-    threads): `sequence_next_node` drops from `1.434 s` (`v0.11.0`) / `1.605 s`
-    (`v0.12-pre`) to `0.787 s` (`0.875 s` in Session 24), `sequence_count` to
-    `0.533 s`, `sequence_match_events` to `0.500 s`, 1M tiny 2-row
-    `sequence_next_node` groups improve `3.42x` (`0.978 s → 0.286 s`), and
-    `LIMIT 10` RSS leak on 1–2 event `<= 10 B` groups drops `+45.50 MB →
-    +0.00 MB/query`.
+    threads): `window_funnel` drops to `0.498 s`, `sequence_count` to
+    `0.506 s`, `sequence_match_events` to `0.485 s`, and `sequence_next_node`
+    from `1.434 s` (`v0.11.0`) / `1.605 s` (`v0.12-pre`) to `0.771 s`
+    (`1.86x` vs v0.11.0), while 1M tiny 2-row `sequence_next_node` groups
+    improve `3.42x` (`0.978 s → 0.286 s`) and `LIMIT 10` RSS leak on 1–2 event
+    `<= 10 B` groups drops `+45.50 MB → +0.00 MB/query`.
   - Enabled `smallvec`'s `union` feature and packed `SessionizeBoundaryState`
     (`has_valid_ts: bool`, `Copy`) from 64 B to 48 B (`FfiState` = 56 B, single
     64-byte cache line). All five `FfiState<T>` layouts live inline inside

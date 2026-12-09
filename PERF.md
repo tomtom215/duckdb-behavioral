@@ -34,6 +34,7 @@ reproducible via `cargo bench`.
 - [Session 23: Same-Machine Check of quack-rs 0.20.0 and the 1.99.1 Toolchain](#session-23-same-machine-check-of-quack-rs-0200-and-the-1991-toolchain)
 - [Session 24: v0.12.0 Inline StoredEvent, SmallVec/union, Compact States, and DuckDB 2.0.1 Baseline](#session-24-v0120-inline-storedevent-smallvecunion-compact-states-and-duckdb-201-baseline)
 - [Session 25: v0.12.0 Thread-Local Pattern Cache, PreparedPattern, O(N) `sequence_next_node` Selection, and First-Spill Tuning](#session-25-v0120-thread-local-pattern-cache-preparedpattern-on-sequence_next_node-selection-and-first-spill-tuning)
+- [Session 26: v0.12.0 ClickBench-Driven Lock-Free Pattern Interning, O(1) Bitmask Short-Circuits, and Read-Only Non-Matching Rows](#session-26-v0120-clickbench-driven-lock-free-pattern-interning-o1-bitmask-short-circuits-and-read-only-non-matching-rows)
 - [Current Baseline](#current-baseline)
   - [Sessionize](#sessionize)
   - [Retention](#retention)
@@ -1393,6 +1394,98 @@ workloads. Keeping `SmallVec<[Event; 2]>` with the first-spill jump (`2 → 8`
 for filtered `Event` states, `2 → 16` for all-rows `StoredEvent` states)
 captured the allocation win with zero struct bloat and zero tiny-group penalty
 (`374.1 MB` MaxRSS, `0.064 s` / `0.125 s` / `0.078 s`).
+
+---
+
+## Session 26: v0.12.0 ClickBench-Driven Lock-Free Pattern Interning, O(1) Bitmask Short-Circuits, and Read-Only Non-Matching Rows
+
+### Diagnosis (Real-World ClickBench `hits`: 10M Rows, 1,530,334 Users)
+
+Benchmarking Session 25 (`a47d97e`) on the first 10 partitions of ClickBench's
+real web-analytics `hits` dataset (`hits_0..9.parquet`: 10,000,000 rows,
+1,530,334 distinct `UserID`s, 59.5% with `<= 2` rows) revealed a striking
+parallel scaling divergence: at `threads=1`, `sequence_count` (`0.310 s`) and
+`window_funnel` (`0.308 s`) were identical, yet at `threads=4` and `threads=8`,
+`sequence_*` fell `59%–71%` behind `window_funnel` (`0.178 s` vs `0.104 s` at
+`t=4`; `0.111 s` vs `0.070 s` at `t=8`).
+
+Root cause: across 1.53M users × 4–8 worker threads (~6M–12M partial states),
+every partial `SequenceState` held `Arc<str>` + `Arc<PreparedPattern>`, causing
+12M–24M cross-core atomic refcount RMWs during parallel `combine` and `destroy`.
+Additionally, 98.4% of ClickBench users never reached step 2 of the search →
+click → download funnel, and ~90% of rows matched zero conditions yet dirtied
+hash-table cache lines by rewriting unchanged config fields.
+
+### Changes (100% Safe Rust, Zero Struct Size Growth)
+
+All three state structs kept their exact `size_of` / `FfiState` sizes by
+packing metadata into existing trailing struct padding (`WindowFunnelState`
+64 B / `FfiState` 72 B; `SequenceState` 72 B / `FfiState` 80 B;
+`SequenceNextNodeState` 96 B / `FfiState` 104 B):
+
+1. **Lock-free-on-read pattern interning (`pattern_slot: u16`)**:
+   `src/pattern/executor.rs` adds a bounded 256-slot process-wide table
+   (`[OnceLock<InternedPattern>; 256]`) for short SQL patterns (`<= 128 B`),
+   with `Arc` fallback for longer/overflow patterns. `SequenceState` stores
+   `pattern_slot: u16` (0 extra bytes), turning per-state pattern init,
+   conflict checks, combine, and drop into plain `u16` copies with zero atomic
+   RMWs.
+2. **Zero-byte `seen_conditions: u32` & `has_anchor: bool` O(1) short-circuits**:
+   - `SequenceState` tracks `seen_conditions: u32` and `PreparedPattern`
+     precomputes `required_mask`, `first_cond_bit`, `min_events`, and
+     `has_oob_condition`, rejecting impossible groups in O(1) without sorting.
+   - `WindowFunnelState` tracks `seen_conditions: u32`: `max_possible =
+     (!seen).trailing_zeros().min(steps)` returns `0`/`1` in O(1) for
+     count-only `window_funnel`, returns `[]`/`[ts]` in O(1) for
+     `window_funnel_events` when `max_possible == 0` or (`max_possible == 1`
+     and `events.len() == 1`), and tightens count-only early stop to
+     `stop_at = max_possible` while keeping `steps` intact for `strict_order`.
+   - `SequenceNextNodeState` tracks `has_anchor: bool` (`base_condition &&
+     (conditions & 1 != 0)`), rejecting anchor-less groups in O(1) across all
+     8 `(Direction, Base)` pairs.
+   - Direct Rust `pub events` mutations remain exact: only FFI finalize paths
+     trust `seen_conditions`; public `finalize*` methods recompute `seen` from
+     `events`.
+3. **Read-only non-matching rows & register-accumulated `seen_run`**:
+   `src/ffi/{window_funnel,sequence,retention}.rs` guard unchanged config
+   writes (`timestamp_unit`, `window_size_us`, `mode`, `num_conditions`,
+   `has_valid_row`) so non-matching rows never dirty cache lines, and accumulate
+   `seen_run: u32` in a register per run before OR-ing into
+   `state.seen_conditions` once per run (eliminating a 19 ms single-group
+   regression caused by per-row stores inside the 10M-row loop).
+4. **Spill-capacity A/B check (`2 → 16` vs `2 → 8` vs `2 → 4` on
+   `sequence_next_node`)**: Strictly interleaved 5-round testing confirmed
+   `2 → 16` matches `2 → 8` and `2 → 4` on ClickBench `hits` (1.53M users,
+   both wall time and MaxRSS `1083–1091 MB`) while outperforming `2 → 8` by
+   `1.15x` and `2 → 4` by `1.24x` on 100-row groups (`ev.parquet`: `0.647 s`
+   vs `0.745 s` vs `0.802 s` at `t=4`), so `2 → 16` was kept.
+
+### Strictly Interleaved A/B Results (Session 25 `a47d97e` vs Session 26)
+
+5 alternating rounds per build on DuckDB `v2.0.1 LTS` (`EXACT` result parity):
+
+**ClickBench `hits` (10M REAL rows, 1,530,334 users, Warm In-Memory):**
+
+| Query | `t=4` S25 | `t=4` S26 | `t=4` Speedup | `t=8` S25 | `t=8` S26 | `t=8` Speedup (min) |
+|---|---:|---:|---:|---:|---:|---:|
+| `seq_match_t300` | 0.214 s | **0.135 s** | **1.59x** | 0.150 s | **0.118 s** | **1.27x** (`0.146 → 0.107 s`, 1.36x) |
+| `seq_count` | 0.202 s | **0.155 s** | **1.30x** | 0.144 s | **0.115 s** | **1.25x** (`0.136 → 0.102 s`, 1.33x) |
+| `seq_match_ev` | 0.215 s | **0.140 s** | **1.54x** | 0.147 s | **0.121 s** | **1.21x** (`0.144 → 0.104 s`, 1.38x) |
+| `retention_7d` | 0.103 s | **0.095 s** | **1.08x** | 0.075 s | 0.084 s | min `0.074 → 0.072 s` |
+| `window_funnel` | 0.124 s | 0.130 s | min `0.123 → 0.115 s` | 0.106 s | 0.113 s | min `0.103 → 0.100 s` |
+
+**Fresh-Process SQL Timings (`scripts/bench-sql.sh`, 7 reps, `threads=4`, DuckDB `v2.0.1 LTS`):**
+
+| Query | S25 (`a47d97e`) | **S26 (final)** | vs S25 / vs Session 24 (`ae90b28`) |
+|---|---|---|---|
+| `window_funnel`, 100k groups | 0.528 s | **0.498 [0.484-0.529]** | **1.06x** / **1.12x** |
+| `window_funnel_events`, 100k groups | 0.543 s | **0.527 [0.510-0.553]** | **1.03x** / 1.01x |
+| `sequence_count`, 100k groups | 0.533 s | **0.506 [0.480-0.525]** | **1.05x** / **1.17x** |
+| `sequence_match_events`, 100k groups | 0.500 s | **0.485 [0.468-0.527]** | **1.03x** / **1.16x** |
+| `sequence_next_node`, 100k groups | 0.787 s | **0.771 [0.757-0.799]** | **1.02x** / **1.13x** (**1.86x** vs v0.11.0) |
+| `retention`, 100k groups | 0.255 s | **0.214 [0.206-0.217]** | clean baseline |
+| `sessionize`, `OVER (PARTITION BY u ORDER BY ts)` | 0.976 s | **0.851 [0.841-0.871]** | unchanged code |
+| `window_funnel`, one 10M-row group | 0.273 s | **0.272 [0.261-1.620]** | `seen_run` hoist restored 0.261 s min |
 
 ## Current Baseline
 

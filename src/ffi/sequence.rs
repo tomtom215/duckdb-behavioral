@@ -16,7 +16,7 @@ use crate::common::config::{
     conflict_message, out_of_memory_static, quote_truncated, timestamp_overflow_message,
 };
 use crate::common::event::Event;
-use crate::pattern::executor::PreparedPattern;
+use crate::pattern::executor::{InternedPattern, PreparedPattern, intern_pattern};
 use crate::pattern::parser::{CompiledPattern, PatternError, parse_pattern};
 use crate::sequence::SequenceState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
@@ -145,11 +145,11 @@ quack_rs::aggregate_finalize_callback!(
             };
             // An empty or all-NULL-timestamp group, or one with no non-NULL
             // pattern, finalizes as NULL (Decision #4 / CORR-3).
-            if !state.has_valid_row || state.pattern_str.is_none() {
+            if !state.has_valid_row || !state.has_pattern() {
                 out.set_null(i);
                 continue;
             }
-            match state.finalize_match() {
+            match state.finalize_match_ffi() {
                 Ok(matched) => out.write(i, matched),
                 Err(e) => {
                     if e.position == PatternError::NO_POSITION {
@@ -183,11 +183,11 @@ quack_rs::aggregate_finalize_callback!(
                 out.set_null(i);
                 continue;
             };
-            if !state.has_valid_row || state.pattern_str.is_none() {
+            if !state.has_valid_row || !state.has_pattern() {
                 out.set_null(i);
                 continue;
             }
-            match state.finalize_count() {
+            match state.finalize_count_ffi() {
                 Ok(n) => out.write(i, n),
                 Err(e) => {
                     if e.position == PatternError::NO_POSITION {
@@ -316,23 +316,43 @@ const MAX_CACHED_PATTERN_BYTES: usize = 1024;
 /// with multiple `sequence_*` calls in the same `SELECT` without thrashing).
 const THREAD_PATTERN_CACHE_CAP: usize = 8;
 
+/// Pattern resolved once per chunk (or distinct row) and applied across all
+/// groups in a run.
+///
+/// Short patterns (`<= 128 B`, up to 256 distinct per process) use
+/// [`Interned`](Self::Interned) — storing only a `u16` slot ID on each
+/// [`SequenceState`] with zero atomic refcount RMWs across worker threads.
+/// Longer patterns or overflow past 256 slots fall back to thread-local
+/// [`Owned`](Self::Owned) `Arc`s.
+#[derive(Debug, Clone)]
+enum ResolvedPattern {
+    Interned(u16, &'static InternedPattern),
+    Owned(Arc<str>, Arc<PreparedPattern>),
+}
+
+impl ResolvedPattern {
+    #[inline]
+    fn text(&self) -> &str {
+        match self {
+            Self::Interned(_, entry) => &entry.text,
+            Self::Owned(text, _) => text,
+        }
+    }
+}
+
 /// One entry in a worker thread's compiled-pattern cache.
 struct ThreadPatternEntry {
-    text: Arc<str>,
-    prepared: Arc<PreparedPattern>,
+    resolved: ResolvedPattern,
     max_condition: usize,
 }
 
 thread_local! {
     /// Per-thread MRU cache of parsed & pre-normalized patterns.
     ///
-    /// Keeping the `Arc`s thread-local serves two purposes:
-    /// 1. Every chunk processed by a worker thread receives the **exact same**
-    ///    `Arc<str>` pointer, so `apply_prepared_pattern` succeeds on a single
-    ///    `Arc::ptr_eq` check (1 cycle, zero byte compares, zero atomic RMWs)
-    ///    instead of re-parsing per chunk and replacing `Arc`s on every row.
-    /// 2. Worker threads never contend on a shared global `Arc` refcount cache
-    ///    line when initializing states in parallel.
+    /// Keeping the lookup table thread-local avoids global synchronization on
+    /// every chunk while returning either a copyable `u16` interned slot ID
+    /// (zero atomic RMWs across worker threads) or a pointer-identical
+    /// thread-local `Arc` fallback for long/overflow patterns.
     static THREAD_PATTERNS: RefCell<Vec<ThreadPatternEntry>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -377,20 +397,17 @@ fn compile_and_validate_pattern(
     }
 }
 
-/// Shared pattern text and pre-normalized plan cached per worker thread.
-type CachedPattern = (Arc<str>, Arc<PreparedPattern>);
-
 /// Looks up `pattern` in this thread's MRU cache or parses, normalizes, and
-/// caches it. Always enforces `max_condition <= num_conditions`.
+/// interns/caches it. Always enforces `max_condition <= num_conditions`.
 fn get_or_prepare_pattern(
     pattern: &str,
     num_conditions: usize,
     func: &str,
-) -> Result<CachedPattern, String> {
+) -> Result<ResolvedPattern, String> {
     if pattern.len() <= MAX_CACHED_PATTERN_BYTES
         && let Some(hit) = THREAD_PATTERNS.with(|cell| {
             let mut entries = cell.borrow_mut();
-            let pos = entries.iter().position(|e| &*e.text == pattern)?;
+            let pos = entries.iter().position(|e| e.resolved.text() == pattern)?;
             if pos > 0 {
                 let entry = entries.remove(pos);
                 entries.insert(0, entry);
@@ -404,7 +421,7 @@ fn get_or_prepare_pattern(
                     func,
                 )))
             } else {
-                Some(Ok((Arc::clone(&entry.text), Arc::clone(&entry.prepared))))
+                Some(Ok(entry.resolved.clone()))
             }
         })
     {
@@ -413,8 +430,13 @@ fn get_or_prepare_pattern(
 
     let compiled = compile_and_validate_pattern(pattern, num_conditions, func)?;
     let max_condition = compiled.max_condition().unwrap_or(0);
-    let text: Arc<str> = Arc::from(pattern);
-    let prepared = Arc::new(PreparedPattern::new(&compiled));
+    let resolved = if let Some((slot, entry)) = intern_pattern(pattern, &compiled) {
+        ResolvedPattern::Interned(slot, entry)
+    } else {
+        let text: Arc<str> = Arc::from(pattern);
+        let prepared = Arc::new(PreparedPattern::new(&compiled));
+        ResolvedPattern::Owned(text, prepared)
+    };
 
     if pattern.len() <= MAX_CACHED_PATTERN_BYTES {
         THREAD_PATTERNS.with(|cell| {
@@ -425,40 +447,71 @@ fn get_or_prepare_pattern(
             entries.insert(
                 0,
                 ThreadPatternEntry {
-                    text: Arc::clone(&text),
-                    prepared: Arc::clone(&prepared),
+                    resolved: resolved.clone(),
                     max_condition,
                 },
             );
         });
     }
 
-    Ok((text, prepared))
+    Ok(resolved)
 }
 
-/// Records an already-validated prepared pattern on `state`, sharing `Arc`
-/// allocations across chunks on the same thread and rejecting conflicts.
+/// Records an already-validated prepared pattern on `state` and rejects
+/// conflicts. On already-initialized states this is strictly read-only (zero
+/// cache-line dirtying and zero atomic RMWs).
 #[inline]
 fn apply_prepared_pattern(
     state: &mut SequenceState,
-    text: &Arc<str>,
-    prepared: &Arc<PreparedPattern>,
+    pattern: &ResolvedPattern,
     func: &str,
 ) -> Result<(), String> {
-    match &state.pattern_str {
-        None => state.set_prepared_pattern(text, prepared),
-        Some(existing) if Arc::ptr_eq(existing, text) => {}
-        Some(existing) if existing == text => state.ensure_prepared_pattern(prepared),
-        Some(existing) => {
-            return Err(conflict_message(
-                func,
-                "pattern",
-                &quote_truncated(existing),
-                &quote_truncated(text),
-            ));
+    match pattern {
+        ResolvedPattern::Interned(slot, entry) => {
+            if state.pattern_slot == *slot {
+                return Ok(());
+            }
+            if !state.has_pattern() {
+                state.pattern_slot = *slot;
+                return Ok(());
+            }
+            let existing = state.pattern_text().unwrap_or("");
+            if existing == &*entry.text {
+                state.pattern_slot = *slot;
+                Ok(())
+            } else {
+                Err(conflict_message(
+                    func,
+                    "pattern",
+                    &quote_truncated(existing),
+                    &quote_truncated(&entry.text),
+                ))
+            }
+        }
+        ResolvedPattern::Owned(text, prepared) => {
+            if !state.has_pattern() {
+                state.set_prepared_pattern(text, prepared);
+                return Ok(());
+            }
+            if let Some(existing) = state.pattern_str.as_ref()
+                && Arc::ptr_eq(existing, text)
+            {
+                return Ok(());
+            }
+            let existing = state.pattern_text().unwrap_or("");
+            if existing == &**text {
+                state.ensure_prepared_pattern(prepared);
+                Ok(())
+            } else {
+                Err(conflict_message(
+                    func,
+                    "pattern",
+                    &quote_truncated(existing),
+                    &quote_truncated(text),
+                ))
+            }
         }
     }
-    Ok(())
 }
 
 /// Resolves and validates a chunk-uniform SQL literal pattern once per chunk.
@@ -466,7 +519,7 @@ fn parse_uniform_pattern(
     patterns: &Varchars,
     num_conditions: usize,
     func: &str,
-) -> Result<Option<CachedPattern>, String> {
+) -> Result<Option<ResolvedPattern>, String> {
     if patterns.uniform_slot().is_none() {
         return Ok(None);
     }
@@ -478,7 +531,7 @@ fn parse_uniform_pattern(
 }
 
 /// Pushes one run's matching events into `state` lazily so non-matching rows
-/// never spill `SmallVec<[Event; 2]>` onto the heap.
+/// neither spill `SmallVec<[Event; 2]>` nor dirty the state's cache line.
 #[inline]
 fn push_run_events(
     state: &mut SequenceState,
@@ -490,21 +543,27 @@ fn push_run_events(
     func: &str,
 ) -> Result<(), Cow<'static, str>> {
     if let (Some(ts_slice), Some(fast)) = (ts_slice, fast_conds) {
-        if !run.is_empty() {
+        if !run.is_empty() && !state.has_valid_row {
             state.has_valid_row = true;
         }
         let run_start = run.start;
+        let mut seen_run = 0u32;
         for (offset, &timestamp_us) in ts_slice[run].iter().enumerate() {
             let bitmask = fast.mask(run_start + offset);
             // Only events with a true condition can match a `(?N)` step
             // (as in `SequenceState::update`).
-            if bitmask != 0
-                && try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
-            {
-                return Err(Cow::Borrowed(out_of_memory_static(func)));
+            if bitmask != 0 {
+                if try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err() {
+                    return Err(Cow::Borrowed(out_of_memory_static(func)));
+                }
+                seen_run |= bitmask;
             }
         }
+        if seen_run & !state.seen_conditions != 0 {
+            state.seen_conditions |= seen_run;
+        }
     } else if let Some(conds) = nullable_conds {
+        let mut seen_run = 0u32;
         for i in run {
             let timestamp_us = match timestamps.try_get(i) {
                 Ok(Some(ts)) => ts,
@@ -513,13 +572,19 @@ fn push_run_events(
                     return Err(Cow::Owned(timestamp_overflow_message(func, type_name)));
                 }
             };
-            state.has_valid_row = true;
-            let bitmask = conds.mask(i);
-            if bitmask != 0
-                && try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
-            {
-                return Err(Cow::Borrowed(out_of_memory_static(func)));
+            if !state.has_valid_row {
+                state.has_valid_row = true;
             }
+            let bitmask = conds.mask(i);
+            if bitmask != 0 {
+                if try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err() {
+                    return Err(Cow::Borrowed(out_of_memory_static(func)));
+                }
+                seen_run |= bitmask;
+            }
+        }
+        if seen_run & !state.seen_conditions != 0 {
+            state.seen_conditions |= seen_run;
         }
     }
     Ok(())
@@ -568,7 +633,7 @@ pub(super) fn update_impl(call: Update<SequenceState>, kind: TimestampInputKind,
     let nullable_conds = (ts_slice.is_none() || fast_conds.is_none())
         .then(|| ConditionCols::new(&conditions, chunk.rows()));
     // The last distinct pattern in this chunk (used only when patterns vary).
-    let mut last_pattern: Option<([u8; 16], Arc<str>, Arc<PreparedPattern>)> = None;
+    let mut last_pattern: Option<([u8; 16], ResolvedPattern)> = None;
 
     // DuckDB hands consecutive rows of one group the same state, so work per
     // run of equal state pointers: with one large group the whole chunk is
@@ -581,14 +646,16 @@ pub(super) fn update_impl(call: Update<SequenceState>, kind: TimestampInputKind,
         let Some(state) = states.get_mut(run.start) else {
             continue;
         };
-        state.timestamp_unit = unit;
+        if state.timestamp_unit != unit {
+            state.timestamp_unit = unit;
+        }
 
         // 1. Patterns. Validate and record every non-NULL pattern across ALL
         //    rows of the run — including NULL-timestamp rows (CORR-3) — so
         //    malformed or conflicting patterns never slip past silently and a
         //    valid pattern on a NULL-timestamp row is preserved for the group.
-        if let Some((text, prepared)) = uniform_pattern.as_ref() {
-            if let Err(message) = apply_prepared_pattern(state, text, prepared, func) {
+        if let Some(pattern) = uniform_pattern.as_ref() {
+            if let Err(message) = apply_prepared_pattern(state, pattern, func) {
                 info.set_error(&message);
                 return;
             }
@@ -628,7 +695,7 @@ fn record_run_patterns(
     run: std::ops::Range<usize>,
     num_conditions: usize,
     func: &str,
-    last_pattern: &mut Option<([u8; 16], Arc<str>, Arc<PreparedPattern>)>,
+    last_pattern: &mut Option<([u8; 16], ResolvedPattern)>,
     state: &mut SequenceState,
 ) -> Result<(), String> {
     let mut checked_slot: Option<[u8; 16]> = None;
@@ -641,25 +708,25 @@ fn record_run_patterns(
         }
         checked_slot = Some(slot);
         // Resolve each distinct value through the thread-local cache so a
-        // state reuses the same `Arc` pointers without reallocating.
-        if !matches!(last_pattern, Some((cached, _, _)) if *cached == slot) {
+        // state reuses interned slot IDs (or thread-local `Arc`s) without reallocating.
+        if !matches!(last_pattern, Some((cached, _)) if *cached == slot) {
             let s = match patterns.try_get(i) {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
                 Err(_) => return Err(format!("{func}: pattern argument is not valid UTF-8")),
             };
             match last_pattern {
-                Some((cached, text, _)) if &**text == s => *cached = slot,
+                Some((cached, resolved)) if resolved.text() == s => *cached = slot,
                 _ => {
-                    let (text, prepared) = get_or_prepare_pattern(s, num_conditions, func)?;
-                    *last_pattern = Some((slot, text, prepared));
+                    let resolved = get_or_prepare_pattern(s, num_conditions, func)?;
+                    *last_pattern = Some((slot, resolved));
                 }
             }
         }
-        let Some((_, text, prepared)) = last_pattern.as_ref() else {
+        let Some((_, resolved)) = last_pattern.as_ref() else {
             continue;
         };
-        apply_prepared_pattern(state, text, prepared, func)?;
+        apply_prepared_pattern(state, resolved, func)?;
     }
     Ok(())
 }
@@ -676,17 +743,27 @@ pub(super) fn combine_impl(call: Combine<SequenceState>, func: &str) {
         let Some((src, tgt)) = States::pair(&source, &mut target, i) else {
             continue;
         };
-        if let (Some(a), Some(b)) = (tgt.pattern_str.as_ref(), src.pattern_str.as_ref())
-            && !Arc::ptr_eq(a, b)
-            && a != b
-        {
-            info.set_error(&conflict_message(
-                func,
-                "pattern",
-                &quote_truncated(a),
-                &quote_truncated(b),
-            ));
-            return;
+        if src.has_pattern() && tgt.has_pattern() {
+            let same_slot = tgt.pattern_slot != 0 && tgt.pattern_slot == src.pattern_slot;
+            if !same_slot {
+                let same_arc = matches!(
+                    (tgt.pattern_str.as_ref(), src.pattern_str.as_ref()),
+                    (Some(a), Some(b)) if Arc::ptr_eq(a, b)
+                );
+                if !same_arc {
+                    let a = tgt.pattern_text().unwrap_or("");
+                    let b = src.pattern_text().unwrap_or("");
+                    if a != b {
+                        info.set_error(&conflict_message(
+                            func,
+                            "pattern",
+                            &quote_truncated(a),
+                            &quote_truncated(b),
+                        ));
+                        return;
+                    }
+                }
+            }
         }
         if !src.events.is_empty() && tgt.events.try_reserve(src.events.len()).is_err() {
             info.set_error(out_of_memory_static(func));
@@ -832,41 +909,72 @@ mod tests {
     }
 
     #[test]
-    fn thread_local_pattern_cache_reuses_arcs_checks_bounds_and_evicts() {
-        // Repeated lookups of the same pattern return pointer-equal Arcs.
-        let (t1, p1) = get_or_prepare_pattern("(?1).*(?2).*(?3)", 3, "sequence_count").unwrap();
-        let (t2, p2) = get_or_prepare_pattern("(?1).*(?2).*(?3)", 3, "sequence_count").unwrap();
-        assert!(Arc::ptr_eq(&t1, &t2));
-        assert!(Arc::ptr_eq(&p1, &p2));
+    fn thread_local_pattern_cache_interns_checks_bounds_evicts_and_falls_back() {
+        // Repeated lookups of a short pattern return the same interned slot ID
+        // (zero Arc refcount RMWs).
+        let r1 = get_or_prepare_pattern("(?1).*(?2).*(?3)", 3, "sequence_count").unwrap();
+        let r2 = get_or_prepare_pattern("(?1).*(?2).*(?3)", 3, "sequence_count").unwrap();
+        match (&r1, &r2) {
+            (ResolvedPattern::Interned(s1, _), ResolvedPattern::Interned(s2, _)) => {
+                assert_ne!(*s1, 0);
+                assert_eq!(s1, s2);
+            }
+            _ => panic!("expected short pattern to be interned"),
+        }
 
         // Cache hit still enforces `num_conditions` range validation.
         let err = get_or_prepare_pattern("(?1).*(?2).*(?3)", 2, "sequence_match").unwrap_err();
         assert!(err.contains("condition (?3) is out of range"), "{err}");
         assert!(err.contains("valid range: (?1)..=(?2)"), "{err}");
 
+        // Medium patterns (> MAX_INTERNED_PATTERN_BYTES, <= MAX_CACHED_PATTERN_BYTES)
+        // stay in the TLS cache and return pointer-equal Arcs.
+        let med = format!("{}(?1)(?2)", " ".repeat(200));
+        let m1 = get_or_prepare_pattern(&med, 2, "sequence_match").unwrap();
+        let m2 = get_or_prepare_pattern(&med, 2, "sequence_match").unwrap();
+        match (&m1, &m2) {
+            (ResolvedPattern::Owned(t1, p1), ResolvedPattern::Owned(t2, p2)) => {
+                assert!(Arc::ptr_eq(t1, t2));
+                assert!(Arc::ptr_eq(p1, p2));
+            }
+            _ => panic!("expected >128B pattern to use Owned TLS cache"),
+        }
+
         // Eviction past THREAD_PATTERN_CACHE_CAP works cleanly.
         for i in 0..=(THREAD_PATTERN_CACHE_CAP + 2) {
-            let distinct = format!("{}(?1).*(?2)", " ".repeat(i));
+            let distinct = format!("{}(?1).*(?2)", " ".repeat(140 + i));
             let _ = get_or_prepare_pattern(&distinct, 2, "sequence_count").unwrap();
         }
 
         // Oversized patterns (> MAX_CACHED_PATTERN_BYTES) bypass TLS cache cleanly.
         let huge = format!("{}(?1)(?2)", " ".repeat(MAX_CACHED_PATTERN_BYTES + 16));
-        let (h1, _) = get_or_prepare_pattern(&huge, 2, "sequence_match").unwrap();
-        let (h2, _) = get_or_prepare_pattern(&huge, 2, "sequence_match").unwrap();
-        assert!(!Arc::ptr_eq(&h1, &h2));
+        let h1 = get_or_prepare_pattern(&huge, 2, "sequence_match").unwrap();
+        let h2 = get_or_prepare_pattern(&huge, 2, "sequence_match").unwrap();
+        match (&h1, &h2) {
+            (ResolvedPattern::Owned(t1, _), ResolvedPattern::Owned(t2, _)) => {
+                assert!(!Arc::ptr_eq(t1, t2));
+            }
+            _ => panic!("expected oversized pattern to use Owned fallback"),
+        }
 
-        // `apply_prepared_pattern` keeps the original `Arc<str>` on equal text
-        // from a different `Arc` (avoiding atomic replacement) and rejects conflicts.
+        // `apply_prepared_pattern` sets the interned slot cleanly (no Arc alloc)
+        // and rejects conflicting patterns.
         let mut st = SequenceState::new();
-        apply_prepared_pattern(&mut st, &t1, &p1, "sequence_count").unwrap();
-        let fresh_text: Arc<str> = Arc::from("(?1).*(?2).*(?3)");
-        apply_prepared_pattern(&mut st, &fresh_text, &p1, "sequence_count").unwrap();
-        assert!(Arc::ptr_eq(st.pattern_str.as_ref().unwrap(), &t1));
+        apply_prepared_pattern(&mut st, &r1, "sequence_count").unwrap();
+        assert_ne!(st.pattern_slot, 0);
+        assert!(st.pattern_str.is_none());
+        assert_eq!(st.pattern_text(), Some("(?1).*(?2).*(?3)"));
 
-        let (other_t, other_p) = get_or_prepare_pattern("(?1)(?2)", 2, "sequence_count").unwrap();
-        let conflict =
-            apply_prepared_pattern(&mut st, &other_t, &other_p, "sequence_count").unwrap_err();
+        // Re-applying an Owned copy of the exact same text succeeds without conflict.
+        let compiled = parse_pattern("(?1).*(?2).*(?3)").unwrap();
+        let same_owned = ResolvedPattern::Owned(
+            Arc::from("(?1).*(?2).*(?3)"),
+            Arc::new(PreparedPattern::new(&compiled)),
+        );
+        apply_prepared_pattern(&mut st, &same_owned, "sequence_count").unwrap();
+
+        let other = get_or_prepare_pattern("(?1)(?2)", 2, "sequence_count").unwrap();
+        let conflict = apply_prepared_pattern(&mut st, &other, "sequence_count").unwrap_err();
         assert!(
             conflict.contains("the pattern argument must be the same"),
             "{conflict}"

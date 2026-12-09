@@ -112,7 +112,7 @@ sorting all `n` events.
 ## Optimization History
 
 `PERF.md` records the optimization sessions (numbered from Session 1 to
-Session 25) that produced the current performance profile. Each
+Session 26) that produced the current performance profile. Each
 optimization below was measured independently with before/after Criterion data
 and non-overlapping confidence intervals (except where noted as negative results).
 
@@ -353,6 +353,33 @@ Follow-up profiling on DuckDB v2.0.1 LTS (`PERF.md` Session 25, 100% safe Rust):
   at `t=8`). Widening `SmallVec<[Event; 2]>` to `[Event; 4]` was rejected as a
   documented negative result (`+72.9 MB` MaxRSS and `-8% to -13%` on tiny groups
   and single-thread `strict_order`).
+
+### Session 26 (v0.12.0): lock-free pattern interning, zero-byte O(1) short-circuits, and read-only non-matching rows
+
+Driven by profiling ClickBench's real web-analytics `hits` dataset (10M rows,
+1.53M users) on DuckDB v2.0.1 LTS (`PERF.md` Session 26, 100% safe Rust, zero
+struct-size growth):
+
+- **Lock-free-on-read pattern interning (`pattern_slot: u16`)**: Short SQL
+  patterns (`<= 128 B`, up to 256 per process) intern into a static
+  `[OnceLock<InternedPattern>; 256]` table and store only a `u16` slot ID in
+  `SequenceState`'s existing trailing padding (`FfiState` stays 80 B),
+  eliminating 12M–24M cross-core `Arc::clone`/`Arc::drop` atomic RMWs across
+  parallel partial states. On ClickBench `hits` (1.53M users, strictly
+  interleaved 5 rounds), `sequence_match` (`(?t<=300)`) improved `1.59x`
+  (`0.214 → 0.135 s` at `t=4`; `1.27x` at `t=8`), `sequence_count` `1.30x`
+  (`0.202 → 0.155 s` at `t=4`; `1.25x` at `t=8`), and `sequence_match_events`
+  `1.54x` (`0.215 → 0.140 s` at `t=4`; `1.21x` at `t=8`).
+- **Zero-byte `seen_conditions: u32` & `has_anchor: bool` O(1) short-circuits
+  and read-only non-matching rows**: Packed `seen_conditions: u32` into
+  `WindowFunnelState` (64 B) and `SequenceState` (72 B) and `has_anchor: bool`
+  into `SequenceNextNodeState` (96 B) to reject impossible/1-step groups in
+  O(1) without sorting, guarded unchanged config writes across
+  `window_funnel`, `sequence_*`, and `retention` so non-matching rows never
+  dirty hash-table cache lines, and hoisted per-run `seen_run` accumulation out
+  of inner loops. Fresh-process `scripts/bench-sql.sh` (`t=4`, 7 reps) dropped
+  further to `0.498 s` (`window_funnel`), `0.506 s` (`sequence_count`),
+  `0.485 s` (`sequence_match_events`), and `0.771 s` (`sequence_next_node`).
 
 ## Benchmark Inventory
 

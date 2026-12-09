@@ -450,7 +450,7 @@ tests (feature `e2e`) load the build into a real DuckDB, so a bare
 
 ## Running Tests
 
-The extension includes 607 unit tests, 44 in-process integration tests
+The extension includes 610 unit tests, 44 in-process integration tests
 (`tests/extension_load.rs`), and 1 doc-test:
 
 ```bash

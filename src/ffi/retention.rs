@@ -103,7 +103,9 @@ quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
                 run_mask |= 1u32 << bit;
             }
         }
-        state.update_mask(run_mask, n_conds);
+        if run_mask != 0 || state.num_conditions != n_conds {
+            state.update_mask(run_mask, n_conds);
+        }
     }
 });
 
@@ -113,7 +115,9 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
         source, mut target, ..
     } = unsafe { Combine::<RetentionState>::from_raw(info, source, target, count) };
     for i in 0..source.count() {
-        if let Some((src, tgt)) = States::pair(&source, &mut target, i) {
+        if let Some((src, tgt)) = States::pair(&source, &mut target, i)
+            && (src.conditions_met != 0 || tgt.num_conditions < src.num_conditions)
+        {
             *tgt = tgt.combine(src);
         }
     }

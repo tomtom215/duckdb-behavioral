@@ -248,7 +248,9 @@ fn push_run_events(
     func: &str,
 ) -> Result<(), Cow<'static, str>> {
     if windows_all_valid && let (Some(ts_slice), Some(fast)) = (ts_slice, fast_conds) {
-        state.num_conditions = num_conditions;
+        if state.num_conditions != num_conditions {
+            state.num_conditions = num_conditions;
+        }
         let run_start = run.start;
         if keep_empty {
             // Every row in `run` will be pushed unconditionally, so
@@ -259,27 +261,40 @@ fn push_run_events(
             {
                 return Err(Cow::Borrowed(out_of_memory_static(func)));
             }
+            let mut seen_run = 0u32;
             state.events.extend(
                 ts_slice[run]
                     .iter()
                     .enumerate()
                     .map(|(offset, &timestamp_us)| {
-                        Event::new(timestamp_us, fast.mask(run_start + offset))
+                        let bitmask = fast.mask(run_start + offset);
+                        seen_run |= bitmask;
+                        Event::new(timestamp_us, bitmask)
                     }),
             );
+            if seen_run & !state.seen_conditions != 0 {
+                state.seen_conditions |= seen_run;
+            }
         } else {
-            // Push matching events lazily so non-matching rows never spill
-            // `SmallVec<[Event; 2]>` onto the heap.
+            // Push matching events lazily so non-matching rows neither spill
+            // `SmallVec<[Event; 2]>` onto the heap nor dirty the state cache line.
+            let mut seen_run = 0u32;
             for (offset, &timestamp_us) in ts_slice[run].iter().enumerate() {
                 let bitmask = fast.mask(run_start + offset);
-                if bitmask != 0
-                    && try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
-                {
-                    return Err(Cow::Borrowed(out_of_memory_static(func)));
+                if bitmask != 0 {
+                    if try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
+                    {
+                        return Err(Cow::Borrowed(out_of_memory_static(func)));
+                    }
+                    seen_run |= bitmask;
                 }
+            }
+            if seen_run & !state.seen_conditions != 0 {
+                state.seen_conditions |= seen_run;
             }
         }
     } else if let Some(conds) = nullable_conds {
+        let mut seen_run = 0u32;
         for i in run {
             let timestamp_us = match timestamps.try_get(i) {
                 Ok(Some(ts)) => ts,
@@ -291,13 +306,19 @@ fn push_run_events(
             if !windows_all_valid && !windows.is_valid(i) {
                 continue;
             }
-            state.num_conditions = num_conditions;
-            let bitmask = conds.mask(i);
-            if (bitmask != 0 || keep_empty)
-                && try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
-            {
-                return Err(Cow::Borrowed(out_of_memory_static(func)));
+            if state.num_conditions != num_conditions {
+                state.num_conditions = num_conditions;
             }
+            let bitmask = conds.mask(i);
+            if bitmask != 0 || keep_empty {
+                if try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err() {
+                    return Err(Cow::Borrowed(out_of_memory_static(func)));
+                }
+                seen_run |= bitmask;
+            }
+        }
+        if seen_run & !state.seen_conditions != 0 {
+            state.seen_conditions |= seen_run;
         }
     }
     Ok(())
@@ -374,7 +395,9 @@ pub(super) fn update_impl(
         let Some(state) = states.get_mut(run.start) else {
             continue;
         };
-        state.timestamp_unit = unit;
+        if state.timestamp_unit != unit {
+            state.timestamp_unit = unit;
+        }
 
         // 1. Configuration. Validate and record every non-NULL window and mode
         //    across all rows of the run — including rows with a NULL timestamp
@@ -448,13 +471,16 @@ fn record_window_us(
     window_us: i64,
     func: &str,
 ) -> Result<(), String> {
-    if state.window_set && window_us != state.window_size_us {
-        return Err(conflict_message(
-            func,
-            "window",
-            &describe_micros(state.window_size_us),
-            &describe_micros(window_us),
-        ));
+    if state.window_set {
+        if window_us != state.window_size_us {
+            return Err(conflict_message(
+                func,
+                "window",
+                &describe_micros(state.window_size_us),
+                &describe_micros(window_us),
+            ));
+        }
+        return Ok(());
     }
     state.window_size_us = window_us;
     state.window_set = true;
@@ -571,13 +597,16 @@ fn parse_mode(text: &str, func: &str) -> Result<FunnelMode, String> {
 /// Records a row's mode in the state, or returns the error for a mode that
 /// differs from one the state already holds.
 fn record_mode(state: &mut WindowFunnelState, mode: FunnelMode, func: &str) -> Result<(), String> {
-    if state.mode_set && mode != state.mode {
-        return Err(conflict_message(
-            func,
-            "mode",
-            &format!("'{}'", state.mode),
-            &format!("'{mode}'"),
-        ));
+    if state.mode_set {
+        if mode != state.mode {
+            return Err(conflict_message(
+                func,
+                "mode",
+                &format!("'{}'", state.mode),
+                &format!("'{mode}'"),
+            ));
+        }
+        return Ok(());
     }
     state.mode = mode;
     state.mode_set = true;
@@ -636,7 +665,7 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
     };
     for i in 0..out.count() {
         match states.get_mut(i) {
-            Some(state) => out.write(i, i32::try_from(state.finalize()).unwrap_or(i32::MAX)),
+            Some(state) => out.write(i, i32::try_from(state.finalize_ffi()).unwrap_or(i32::MAX)),
             None => out.set_null(i),
         }
     }

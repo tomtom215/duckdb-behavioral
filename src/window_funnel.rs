@@ -368,6 +368,11 @@ struct Scan<P, const N: usize> {
     first_event: bool,
     window: u64,
     steps: usize,
+    /// Level count at which the scan may stop early: `max_possible` for
+    /// count-only `window_funnel` (`NoPath`), or `steps` for
+    /// `window_funnel_events` (`StepPath`, where a later chain reaching
+    /// `max_possible < steps` must still replace earlier ties).
+    stop_at: usize,
     mode: FunnelMode,
     /// `strict_increase`, or the `timestamp_dedup` extension mode, which
     /// skips a step at the timestamp of the step before it, i.e. the same.
@@ -460,7 +465,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
             if idx == 0 {
                 self.offer(0, &Chain::start(ts));
                 self.first_event = true;
-                if self.steps == 1 {
+                if self.stop_at == 1 {
                     return Err(Stop);
                 }
                 continue;
@@ -483,7 +488,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
                 };
                 if let Some(chain) = source.filter(|c| self.in_window(ts, c.first)) {
                     self.offer(idx, &chain.extended(idx, idx, ts));
-                    if idx + 1 == self.steps {
+                    if idx + 1 == self.stop_at {
                         return Err(Stop);
                     }
                 }
@@ -522,7 +527,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
                 if !matcher.candidates[0].is_empty() {
                     self.offer(0, &Chain::start(ts));
                     self.first_event = true;
-                    if self.steps == 1 {
+                    if self.stop_at == 1 {
                         return Err(Stop);
                     }
                 }
@@ -539,7 +544,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
                 }
                 if let Some(chain) = self.extend_once(matcher, group, idx, u, ts) {
                     self.offer(idx, &chain);
-                    if idx + 1 == self.steps {
+                    if idx + 1 == self.stop_at {
                         return Err(Stop);
                     }
                 }
@@ -579,7 +584,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
                 }
                 if let Some(chain) = self.extend_once(matcher, group, idx, v, ts) {
                     self.offer(idx, &chain);
-                    if idx + 1 == self.steps {
+                    if idx + 1 == self.stop_at {
                         return Err(Stop);
                     }
                 }
@@ -613,7 +618,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
             if idx == 0 {
                 self.offer(0, &Chain::start(ts));
                 self.first_event = true;
-                if self.steps == 1 {
+                if self.stop_at == 1 {
                     return Err(Stop);
                 }
                 continue;
@@ -623,7 +628,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
             }
             if let Some(chain) = self.extend_once(matcher, group, idx, 0, ts) {
                 self.offer(idx, &chain);
-                if idx + 1 == self.steps {
+                if idx + 1 == self.stop_at {
                     return Err(Stop);
                 }
             }
@@ -666,7 +671,7 @@ impl<P: PathStore, const N: usize> Scan<P, N> {
             };
             if let Some(chain) = extended {
                 self.offer(idx, &chain);
-                if idx + 1 == self.steps {
+                if idx + 1 == self.stop_at {
                     return Err(Stop);
                 }
             }
@@ -944,6 +949,12 @@ pub struct WindowFunnelState {
     pub window_size_us: i64,
     /// Number of funnel steps (conditions).
     pub num_conditions: usize,
+    /// Bitwise OR of all event condition masks stored through `update` / FFI.
+    /// Packs into the trailing 4-byte padding of `WindowFunnelState` (0 extra
+    /// bytes; `FfiState` stays 72 B) and enables O(1) finalize short-circuits
+    /// when condition 1 (or condition 2 for count-only `window_funnel`) never
+    /// fired in the group.
+    pub(crate) seen_conditions: u32,
     /// Funnel mode (combinable bitmask).
     pub mode: FunnelMode,
     /// Whether `window_size_us` came from a row (a zero window is valid, so
@@ -953,7 +964,6 @@ pub struct WindowFunnelState {
     pub mode_set: bool,
     /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
     /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
-    /// Fits in the existing trailing struct padding (0 extra bytes).
     pub timestamp_unit: TimestampUnit,
 }
 
@@ -965,6 +975,7 @@ impl WindowFunnelState {
             events: smallvec::SmallVec::new_const(),
             window_size_us: 0,
             num_conditions: 0,
+            seen_conditions: 0,
             mode: FunnelMode::DEFAULT,
             window_set: false,
             mode_set: false,
@@ -997,6 +1008,7 @@ impl WindowFunnelState {
     pub fn update(&mut self, event: Event, num_conditions: usize) {
         self.num_conditions = num_conditions;
         if event.has_any_condition() || self.keeps_conditionless_events(false) {
+            self.seen_conditions |= event.conditions;
             self.events.push(event);
         }
     }
@@ -1022,6 +1034,7 @@ impl WindowFunnelState {
         if !other.events.is_empty() {
             self.events.extend_from_slice(&other.events);
         }
+        self.seen_conditions |= other.seen_conditions;
         self.num_conditions = self.num_conditions.max(other.num_conditions);
         // Propagate window_size and mode from whichever state has them set.
         // DuckDB's segment tree creates fresh (zero-initialized) target states
@@ -1041,28 +1054,71 @@ impl WindowFunnelState {
     /// Computes the number of funnel steps reached (0..=`num_conditions`).
     #[must_use]
     pub fn finalize(&mut self) -> i64 {
+        self.finalize_inner(false)
+    }
+
+    /// FFI finalize fast path trusting `seen_conditions` (maintained on every
+    /// FFI push and combine) to skip sorting and scanning impossible/1-step
+    /// groups in O(1).
+    #[inline]
+    pub(crate) fn finalize_ffi(&mut self) -> i64 {
+        self.finalize_inner(true)
+    }
+
+    fn finalize_inner(&mut self, trust_seen: bool) -> i64 {
         let steps = self.num_conditions.min(MAX_STEPS);
+        if self.events.is_empty() || steps == 0 {
+            return 0;
+        }
+        let seen = if trust_seen {
+            self.seen_conditions
+        } else {
+            self.events.iter().fold(0u32, |acc, e| acc | e.conditions)
+        };
+        let max_possible = ((!seen).trailing_zeros() as usize).min(steps);
+        // `max_possible == 0`: condition 1 never fired → 0 across all modes.
+        // `max_possible == 1`: condition 1 fired at least once and condition 2
+        // never fired (or `steps == 1`) → scan is guaranteed to reach level 1
+        // and cannot reach level 2 across all 24 mode combinations (no mode
+        // stops before `first_event` becomes true).
+        if max_possible <= 1 {
+            return i64::try_from(max_possible).unwrap_or(0);
+        }
         let reached = match steps {
-            0 => 0,
-            1..=4 => self.evaluate::<NoPath, 4>().0,
-            5..=8 => self.evaluate::<NoPath, 8>().0,
-            9..=16 => self.evaluate::<NoPath, 16>().0,
-            _ => self.evaluate::<NoPath, MAX_STEPS>().0,
+            1..=4 => self.evaluate::<NoPath, 4>(max_possible).0,
+            5..=8 => self.evaluate::<NoPath, 8>(max_possible).0,
+            9..=16 => self.evaluate::<NoPath, 16>(max_possible).0,
+            _ => self.evaluate::<NoPath, MAX_STEPS>(max_possible).0,
         };
         i64::try_from(reached).unwrap_or(0)
     }
 
     /// Writes the winning chain's step timestamps into `out` (reusing its
     /// capacity across groups in the FFI finalize loop).
-    pub(crate) fn finalize_events_into(&mut self, out: &mut Vec<i64>) {
+    pub(crate) fn finalize_events_into(&mut self, out: &mut Vec<i64>, trust_seen: bool) {
         out.clear();
         let steps = self.num_conditions.min(MAX_STEPS);
+        if self.events.is_empty() || steps == 0 {
+            return;
+        }
+        let seen = if trust_seen {
+            self.seen_conditions
+        } else {
+            self.events.iter().fold(0u32, |acc, e| acc | e.conditions)
+        };
+        let max_possible = ((!seen).trailing_zeros() as usize).min(steps);
+        if max_possible == 0 {
+            return;
+        }
+        if max_possible == 1 && self.events.len() == 1 {
+            out.push(self.events[0].timestamp_us);
+            return;
+        }
         match steps {
-            0 => {}
-            1..=4 => self.evaluate_events_into::<4>(out),
-            5..=8 => self.evaluate_events_into::<8>(out),
-            9..=16 => self.evaluate_events_into::<16>(out),
-            _ => self.evaluate_events_into::<MAX_STEPS>(out),
+            1..=4 => self.evaluate_events_into::<4>(out, steps),
+            5..=8 => self.evaluate_events_into::<8>(out, steps),
+            9..=16 => self.evaluate_events_into::<16>(out, steps),
+            _ => self.evaluate_events_into::<MAX_STEPS>(out, steps),
         }
     }
 
@@ -1079,12 +1135,12 @@ impl WindowFunnelState {
     #[must_use]
     pub fn finalize_events(&mut self) -> Vec<i64> {
         let mut out = Vec::new();
-        self.finalize_events_into(&mut out);
+        self.finalize_events_into(&mut out, false);
         out
     }
 
-    fn evaluate_events_into<const N: usize>(&mut self, out: &mut Vec<i64>) {
-        if let (reached, Some(chain)) = self.evaluate::<StepPath<N>, N>() {
+    fn evaluate_events_into<const N: usize>(&mut self, out: &mut Vec<i64>, steps: usize) {
+        if let (reached, Some(chain)) = self.evaluate::<StepPath<N>, N>(steps) {
             chain.path.write_steps(reached, out);
         }
     }
@@ -1101,7 +1157,10 @@ impl WindowFunnelState {
     ///
     /// Time: O(n log n) for the sort, then O(n * k) for the scan, plus a
     /// bounded matching per same-timestamp entry under `strict_once`.
-    fn evaluate<P: PathStore, const N: usize>(&mut self) -> (usize, Option<Chain<P>>) {
+    fn evaluate<P: PathStore, const N: usize>(
+        &mut self,
+        stop_at: usize,
+    ) -> (usize, Option<Chain<P>>) {
         let steps = self.num_conditions.min(MAX_STEPS);
         if self.events.is_empty() || steps == 0 {
             return (0, None);
@@ -1118,6 +1177,7 @@ impl WindowFunnelState {
             first_event: false,
             window: self.timestamp_unit.micros_to_ticks_u64(self.window_size_us),
             steps,
+            stop_at,
             mode,
             strict_increase: mode.has(FunnelMode::STRICT_INCREASE)
                 || mode.has(FunnelMode::TIMESTAMP_DEDUP),
@@ -3365,16 +3425,87 @@ mod matcher_tests {
         partial.update(Event::new(5_000_000, 0b001), 3);
 
         let mut buf = Vec::new();
-        full.finalize_events_into(&mut buf);
+        full.finalize_events_into(&mut buf, true);
         assert_eq!(buf, vec![1_000_000, 2_000_000, 3_000_000]);
         let cap = buf.capacity();
 
-        empty.finalize_events_into(&mut buf);
+        empty.finalize_events_into(&mut buf, true);
         assert_eq!(buf, Vec::<i64>::new());
         assert_eq!(buf.capacity(), cap);
 
-        partial.finalize_events_into(&mut buf);
+        partial.finalize_events_into(&mut buf, true);
         assert_eq!(buf, vec![5_000_000]);
         assert_eq!(buf.capacity(), cap);
+    }
+
+    #[test]
+    fn seen_conditions_short_circuits_and_strict_order_stop_at_invariants() {
+        // 1. max_possible == 0: condition 1 never fired -> 0 / [] across modes.
+        let mut s0 = WindowFunnelState::new();
+        s0.window_size_us = 10_000_000;
+        s0.mode = FunnelMode::STRICT_ORDER;
+        s0.update(Event::new(20, 0b010), 3);
+        s0.update(Event::new(10, 0b100), 3);
+        assert_eq!(s0.finalize_ffi(), 0);
+        let mut buf = Vec::new();
+        s0.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, Vec::<i64>::new());
+
+        // 2. max_possible == 1 with >1 event: count is always 1, while
+        //    window_funnel_events must still preserve latest-entry / mode rules.
+        let mut s1 = WindowFunnelState::new();
+        s1.window_size_us = 10_000_000;
+        s1.update(Event::new(10, 0b001), 3);
+        s1.update(Event::new(50, 0b001), 3);
+        assert_eq!(s1.finalize_ffi(), 1);
+        s1.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![50]);
+
+        // Under strict_order, an unrelated c3 event at t=20 stops the scan
+        // before the later c1 at t=50.
+        let mut s1_strict = WindowFunnelState::new();
+        s1_strict.window_size_us = 10_000_000;
+        s1_strict.mode = FunnelMode::STRICT_ORDER;
+        s1_strict.update(Event::new(10, 0b001), 3);
+        s1_strict.update(Event::new(20, 0b100), 3);
+        s1_strict.update(Event::new(50, 0b001), 3);
+        assert_eq!(s1_strict.finalize_ffi(), 1);
+        s1_strict.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![10]);
+
+        // 3. max_possible == 2 with steps == 4 under strict_order: c4 at t=2
+        //    must still stop the scan before c2 at t=3 (proving `steps` stays 4
+        //    while only `stop_at` is tightened to `max_possible = 2`).
+        let mut s2_strict = WindowFunnelState::new();
+        s2_strict.window_size_us = 10_000_000;
+        s2_strict.mode = FunnelMode::STRICT_ORDER;
+        s2_strict.update(Event::new(1, 0b0001), 4);
+        s2_strict.update(Event::new(2, 0b1000), 4);
+        s2_strict.update(Event::new(3, 0b0010), 4);
+        assert_eq!(s2_strict.finalize_ffi(), 1);
+        assert_eq!(s2_strict.finalize(), 1);
+
+        // 4. max_possible == 2 with steps == 4 on window_funnel_events: must
+        //    NOT stop at the first 2-step chain, so the later entry wins.
+        let mut s2_events = WindowFunnelState::new();
+        s2_events.window_size_us = 10_000_000;
+        s2_events.update(Event::new(1, 0b0001), 4);
+        s2_events.update(Event::new(2, 0b0010), 4);
+        s2_events.update(Event::new(10, 0b0001), 4);
+        s2_events.update(Event::new(11, 0b0010), 4);
+        assert_eq!(s2_events.finalize_ffi(), 2);
+        s2_events.finalize_events_into(&mut buf, true);
+        assert_eq!(buf, vec![10, 11]);
+
+        // 5. Direct mutation of `pub events` bypassing `update()` is still
+        //    handled accurately by public `finalize()` / `finalize_events()`.
+        let mut direct = WindowFunnelState::new();
+        direct.window_size_us = 10_000_000;
+        direct.num_conditions = 2;
+        direct.events.push(Event::new(100, 0b01));
+        direct.events.push(Event::new(200, 0b10));
+        assert_eq!(direct.seen_conditions, 0);
+        assert_eq!(direct.finalize(), 2);
+        assert_eq!(direct.finalize_events(), vec![100, 200]);
     }
 }

@@ -149,11 +149,11 @@ quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, co
         };
         // Short-circuit NULL patterns before `finalize_events_into()` so we never
         // waste an O(n log n) event sort only to return an empty list.
-        if state.pattern_str.is_none() {
+        if !state.has_pattern() {
             out.push(i, &[]);
             continue;
         }
-        match state.finalize_events_into(&mut buf) {
+        match state.finalize_events_into(&mut buf, true) {
             Ok(()) => out.push(i, &buf),
             Err(e) => {
                 if e.position == PatternError::NO_POSITION {

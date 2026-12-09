@@ -267,6 +267,12 @@ pub struct SequenceNextNodeState {
     pub direction: Option<Direction>,
     /// Base position for matching.
     pub base: Option<Base>,
+    /// Whether at least one stored event satisfies both `base_condition` and
+    /// `event1` (bit 0). Packs into the trailing padding of
+    /// `SequenceNextNodeState` (0 extra bytes; `FfiState` stays 104 B) and lets
+    /// `finalize_str` return `None` in O(1) across all `(Direction, Base)`
+    /// modes when no candidate anchor exists.
+    has_anchor: bool,
     /// Number of event condition steps in the sequence.
     pub num_steps: usize,
 }
@@ -280,6 +286,7 @@ impl SequenceNextNodeState {
             values: String::new(),
             direction: None,
             base: None,
+            has_anchor: false,
             num_steps: 0,
         }
     }
@@ -464,6 +471,9 @@ impl SequenceNextNodeState {
             }
         };
         self.events.push(event);
+        if base_condition && (conditions & 1 != 0) {
+            self.has_anchor = true;
+        }
         Ok(())
     }
 
@@ -591,6 +601,7 @@ impl SequenceNextNodeState {
                     .extend(other.events.iter().map(|&ev| ev.with_shifted_start(shift)));
             }
         }
+        self.has_anchor |= other.has_anchor;
         if self.direction.is_none() {
             self.direction = other.direction;
         }
@@ -621,7 +632,7 @@ impl SequenceNextNodeState {
     pub fn finalize_str(&mut self) -> Option<&str> {
         let k = self.num_steps;
         let n = self.events.len();
-        if k == 0 || k > crate::common::event::MAX_EVENT_CONDITIONS || n <= k {
+        if !self.has_anchor || k == 0 || k > crate::common::event::MAX_EVENT_CONDITIONS || n <= k {
             return None;
         }
 
@@ -2512,5 +2523,44 @@ mod proptests {
             prop_assert_eq!(&actual_first, &expected);
             prop_assert_eq!(&actual_second, &expected);
         }
+    }
+
+    #[test]
+    fn has_anchor_short_circuit_and_combine_propagation() {
+        // Events with only base_condition OR only event1 (never both on the
+        // same event) cannot form an anchor in any (Direction, Base) mode.
+        let mut no_anchor = SequenceNextNodeState::new();
+        no_anchor.num_steps = 1;
+        no_anchor.try_push(10, Some("a"), true, 0b00).unwrap();
+        no_anchor.try_push(20, Some("b"), false, 0b01).unwrap();
+        no_anchor.try_push(30, Some("c"), false, 0b10).unwrap();
+        assert!(!no_anchor.has_anchor);
+        for dir in [Direction::Forward, Direction::Backward] {
+            for base in [Base::Head, Base::Tail, Base::FirstMatch, Base::LastMatch] {
+                let mut s = no_anchor.clone();
+                s.direction = Some(dir);
+                s.base = Some(base);
+                assert_eq!(s.finalize_str(), None);
+            }
+        }
+
+        // Combining with an anchor-bearing partial state propagates `has_anchor`
+        // in both merge orders.
+        let mut with_anchor = SequenceNextNodeState::new();
+        with_anchor.direction = Some(Direction::Forward);
+        with_anchor.base = Some(Base::FirstMatch);
+        with_anchor.num_steps = 1;
+        with_anchor.try_push(15, Some("start"), true, 0b01).unwrap();
+        assert!(with_anchor.has_anchor);
+
+        let mut merged_ab = no_anchor.clone();
+        merged_ab.try_combine_in_place(&with_anchor).unwrap();
+        assert!(merged_ab.has_anchor);
+        assert_eq!(merged_ab.finalize_str(), Some("b"));
+
+        let mut merged_ba = with_anchor.clone();
+        merged_ba.try_combine_in_place(&no_anchor).unwrap();
+        assert!(merged_ba.has_anchor);
+        assert_eq!(merged_ba.finalize_str(), Some("b"));
     }
 }
