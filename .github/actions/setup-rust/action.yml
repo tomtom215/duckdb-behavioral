@@ -69,18 +69,19 @@ runs:
     # rust-cache prunes target/ before saving: it treats target/duckdb-download
     # as a build profile and keeps only build/, .fingerprint/ and deps/. A warm
     # cache then restores libduckdb-sys's build-script output without the
-    # library it links (`-lduckdb` not found). When the library is missing,
-    # drop that output so the build script runs again and downloads it. The
-    # output sits one level deeper when cargo builds into a subdirectory of
-    # target/ (cargo-llvm-cov uses target/llvm-cov-target, a --target triple
-    # adds a directory), so the search covers target/<dir>/<dir>/build too.
+    # library it links (`-lduckdb` not found) or the headers `quack-rs-tools`
+    # inspects (`duckdb.hpp`). When the library is missing, drop that output so
+    # the build script runs again and downloads it. Cargo 1.100+ stores build
+    # script outputs and fingerprints under `build/libduckdb-sys/<hash>/`
+    # instead of `build/libduckdb-sys-<hash>/` + `.fingerprint/libduckdb-sys-*`,
+    # so match both layouts. Depth 5 also covers `target/llvm-cov-target/...`.
     - name: Re-fetch prebuilt libduckdb if the cache dropped it
       if: inputs.cache == 'true' && env.DUCKDB_DOWNLOAD_LIB == '1'
       shell: bash
       run: |
         [ -d target ] || exit 0
         if ! find target \( -path '*/duckdb-download/*/*/libduckdb.*' -o -path '*/duckdb-download/*/*/duckdb.dll' \) -print -quit | grep -q .; then
-          find target -maxdepth 4 \
-            \( -path '*/build/libduckdb-sys-*' -o -path '*/.fingerprint/libduckdb-sys-*' \) \
+          find target -maxdepth 5 \
+            \( -path '*/build/libduckdb-sys' -o -path '*/build/libduckdb-sys-*' -o -path '*/.fingerprint/libduckdb-sys-*' \) \
             -prune -exec rm -rf {} +
         fi
