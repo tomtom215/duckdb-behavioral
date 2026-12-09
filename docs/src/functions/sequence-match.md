@@ -15,7 +15,7 @@ sequence_match(pattern VARCHAR, timestamp TIMESTAMP,
 | Parameter | Type | Description |
 |---|---|---|
 | `pattern` | `VARCHAR` | Pattern string using the syntax described below |
-| `timestamp` | `TIMESTAMP` or `TIMESTAMPTZ` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
 **Returns:** `BOOLEAN` -- `true` if the event stream contains a subsequence
@@ -94,7 +94,7 @@ at any event within 10 seconds of `(?1)`. Trailing `(?t<=N)`, `(?t<N)` and
 `(?t>=0)` match the empty remainder. `N` is interpreted in seconds with the
 elapsed time floored to whole seconds, so `(?t==N)` means "within `[N, N+1)`
 seconds" (the faithful generalization of ClickHouse's whole-second `DateTime`
-comparison to microsecond timestamps).
+comparison to microsecond and nanosecond timestamps).
 
 ### Which events count
 
@@ -127,8 +127,8 @@ So do a condition number above the number of conditions passed
 constraint with no `(?N)` or `.` before it (`time constraint must follow an
 event condition`).
 
-A pattern of more than 1024 steps is rejected (`pattern has more than 1024
-steps`); consecutive `.*` count once.
+A pattern of more than 1024 steps or more than 64 KiB of raw pattern text is
+rejected; consecutive `.*` count once. Condition indices must be in `1..=32`.
 
 A `NULL` pattern yields a `NULL` result (lenient), matching SQL aggregate
 conventions, as does a group with no rows or only rows whose timestamp is
@@ -141,17 +141,19 @@ group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP` and `TIMESTAMPTZ` are both accepted and read as microseconds since
-the epoch; for `TIMESTAMPTZ` that is the instant itself, independent of the
-session time zone. Casting `TIMESTAMPTZ` to `TIMESTAMP` instead converts to
-local time, which can reorder events around a daylight-saving change.
-`TIMESTAMP_S`, `TIMESTAMP_MS` and `DATE` are cast to `TIMESTAMP` implicitly.
-`TIMESTAMP_NS` is too, converted to microseconds by DuckDB's cast (truncated
-up to 1.5.6, rounded to the nearest microsecond in 2.0.0): events less than a
-microsecond apart can become ties.
-`TIMESTAMPTZ_NS`, the type DuckDB 2.0.0 added, has no implicit cast to either
-and is a binder error as it stands: write `ts::TIMESTAMPTZ`, which 2.0.0 rounds
-to the nearest microsecond.
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
+(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+
+- `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
+- `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
+  preserving exact sub-microsecond ordering and nanosecond-accurate `(?t)`
+  whole-second boundaries (e.g., 999,999,999 ns floors to 0 s while
+  1,000,000,000 ns floors to 1 s).
+- For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
+  independent of the session time zone (casting to naive `TIMESTAMP` instead
+  converts to local time, which can reorder events around a daylight-saving
+  change).
+- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 
@@ -159,23 +161,24 @@ to the nearest microsecond.
 |---|---|
 | Update | O(1) amortized (event append) |
 | Combine | O(m) where m = events in other state |
-| Finalize | O(n log n) sort; then O(n) for patterns of conditions and `.*` / adjacent conditions only (fast paths), otherwise O(s · n log n) for s pattern steps |
+| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns and bit-parallel Shift-And O(n · ceil(k / 64)) for adjacent conditions (k <= 1024), otherwise O(s · n) worst-case with normalized gaps and monotonic two-pointer gate cursors |
 | Space | O(n) -- all collected events |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 
-Patterns outside the fast paths are matched in two passes: a backward pass
+Patterns outside the fast paths first normalize redundant gap gates and then
+match in two passes: a backward pass using monotonic two-pointer gate cursors
 marks, for each `(?N)` or `.` step, the events from which the rest of the
 pattern can still complete; a forward walk then takes the earliest such event
 at each step. This returns the same match as a lazy backtracking search
-would find first, without the search's quadratic worst case. Through v0.9.1
-the extension used that search, and a group that did not match could take
-seconds (8.3–9.1 s for `(?1).*(?t<5)(?2).*(?3)` at 32,000 events). It now
-takes 0.004 s, and 0.78–0.89 s at 10 million events in one group (DuckDB
-1.5.6, 3 runs each). Finalize uses about 8 bytes per event of working
-memory, plus one bit per event for each `(?N)` or `.` step (an 801-step
-pattern over 1 million events peaked at 148 MB, against 819 MB before the
-bit packing). Patterns are capped at 1024 steps, and an allocation that fails
+would find first, in O(s · n) worst-case time without any quadratic or
+`O(s · n log n)` blowup. Through v0.9.1 the extension used that search, and a
+group that did not match could take seconds (8.3–9.1 s for
+`(?1).*(?t<5)(?2).*(?3)` at 32,000 events). For `sequence_match`, finalize
+keeps only two rolling bitsets (`n / 4` bytes) plus a compact `u32` index table
+(`4 * n` bytes) regardless of pattern length; `sequence_count` and
+`sequence_match_events` keep one bit per event per `(?N)`/`.` step. Patterns
+are capped at 1024 steps (64 KiB raw input), and an allocation that fails
 raises an `out of memory` error instead of crashing.
 
 ## See Also

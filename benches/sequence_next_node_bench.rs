@@ -13,7 +13,11 @@
 //! events on a 21GB system.
 //!
 //! Uses Criterion with 100+ samples and 95% confidence intervals.
-#![allow(missing_docs, clippy::cast_possible_truncation)]
+#![allow(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    reason = "Criterion benchmark harness uses small benchmark sizes"
+)]
 
 use behavioral::sequence_next_node::{Base, Direction, NextNodeEvent, SequenceNextNodeState};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -29,7 +33,7 @@ fn make_next_node_events(num_events: usize, num_steps: usize) -> Vec<Row> {
             let step = i % (num_steps * 2);
             let bitmask = if step < num_steps { 1u32 << step } else { 0u32 };
             (
-                (i as i64) * 1_000_000,
+                i64::try_from(i).unwrap() * 1_000_000,
                 format!("page_{i}"),
                 step == 0,
                 bitmask,
@@ -87,7 +91,7 @@ fn bench_sequence_next_node_combine(c: &mut Criterion) {
                     s.num_steps = 2;
                     let bitmask = 1u32 << (i % 2);
                     s.update(NextNodeEvent::new(
-                        (i as i64) * 1_000_000,
+                        i64::try_from(i).unwrap() * 1_000_000,
                         Some(Arc::from(format!("page_{i}").as_str())),
                         i % 2 == 0,
                         bitmask,
@@ -135,7 +139,12 @@ fn bench_sequence_next_node_realistic(c: &mut Criterion) {
                 .map(|i| {
                     let step = i % 6; // 3 steps * 2
                     let bitmask = if step < 3 { 1u32 << step } else { 0u32 };
-                    ((i as i64) * 1_000_000, i % 100, step == 0, bitmask)
+                    (
+                        i64::try_from(i).unwrap() * 1_000_000,
+                        i % 100,
+                        step == 0,
+                        bitmask,
+                    )
                 })
                 .collect();
             b.iter(|| {

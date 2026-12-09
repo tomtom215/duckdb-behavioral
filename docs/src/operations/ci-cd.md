@@ -9,25 +9,28 @@ composite action, `.github/actions/setup-rust`.
 
 ### CI (`ci.yml`)
 
-Runs on every push to `main` and every pull request. Eleven jobs cover code
+Runs on every push to `main` and every pull request. Fourteen jobs cover code
 quality across several dimensions, and the single **CI Gate** job is the only
 required status check: it fails if any job in its `needs` list did not succeed.
 A new job must be added to that list (the informational `coverage` job is
 deliberately not in it, so the required check does not wait for it). The
-workflow sets `DUCKDB_DOWNLOAD_LIB=1` so the extension-load tests (feature
-`e2e`) link a prebuilt libduckdb instead of compiling DuckDB from source, and
-every `cargo` call uses `--locked`. A push to `main` is never cancelled by a
-later one; a pull request's superseded run is.
+workflow sets `DUCKDB_DOWNLOAD_LIB=1` (so the extension-load tests link a
+prebuilt libduckdb instead of compiling DuckDB from source) and
+`QUACK_RS_REQUIRE_STRICT_ABI=1`, and every `cargo` call uses `--locked`. A push
+to `main` is never cancelled by a later one; a pull request's superseded run is.
 
 | Job | Purpose | Tool |
 |-----|---------|------|
 | **fmt** | Formatting verification | `cargo fmt --all -- --check` |
 | **clippy** | Zero-warning lint enforcement, including the unsafe-code lints; also type-checks every target, benchmarks included | `cargo clippy --all-targets --all-features -- -D warnings` |
-| **test** | 544 unit tests + 35 in-process integration tests, then the doc-test, on Linux and macOS (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
+| **test** | 585 unit tests + 42 in-process integration tests, then the doc-test, on Linux, macOS, and Windows (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
 | **doc** | Documentation builds without warnings | `cargo doc --no-deps --document-private-items` with `-Dwarnings` |
 | **msrv** | Minimum Supported Rust Version (1.88) | the `setup-rust` action with `toolchain: "1.88"`, then `cargo check --all-targets --all-features` |
 | **cross-check** | The library compiles for platforms CI does not execute: DuckDB-WASM (not shipped), Windows x86_64 (served by the community channel), macOS x86_64 and Linux ARM64 (built, not run, by the release workflow) | `cargo check --target <target> --lib` for `wasm32-unknown-emscripten`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` |
-| **deny** | License, advisory, and source auditing | `cargo-deny` |
+| **miri** | Undefined-behavior, uninitialized-byte, and Stacked Borrows verification on pure-Rust core, `MockRegistrar` registration tests, `validity_words` bitmap tests, and FFI string-slot layout tests | `cargo miri test --lib` (nightly) |
+| **asan** | Memory-safety and leak checking on the pure-Rust unit + property test suite | `RUSTFLAGS="-Z sanitizer=address"` `cargo test --lib` (nightly) |
+| **fuzz-smoke** | 10-second per-target libFuzzer smoke on `parse`, `sequence`, and `funnel` on every PR | `cargo fuzz run` (nightly) |
+| **deny** | License, advisory, and source auditing for both the root crate and `fuzz/` | `cargo-deny` |
 | **hygiene** | Unused dependencies, spelling, workflow lint and security audit, shell scripts, license headers, documentation consistency | `cargo machete --with-metadata`, `typos`, `actionlint`, `zizmor`, `shellcheck`, `scripts/add-spdx-headers.sh --check`, `scripts/check-docs.py` |
 | **coverage** | Code coverage reporting (informational, not in the gate) | `cargo llvm-cov nextest --all-features` + Codecov |
 | **e2e** | The reusable `e2e.yml` below | |
@@ -39,7 +42,7 @@ and the exact overload counts are asserted in `tests/extension_load.rs` and
 `scripts/compat-check.sh`.
 
 **One compiler everywhere.** `rust-toolchain.toml` pins the toolchain
-(1.99.1 at the time of writing). The `setup-rust` action installs exactly that
+(1.100.1 at the time of writing). The `setup-rust` action installs exactly that
 and exports `RUSTUP_TOOLCHAIN`, which outranks the toolchain file, so the MSRV
 job really runs 1.88. (Before that, a bare `cargo check` after installing 1.87
 silently ran the pinned toolchain; see `LESSONS.md`, lesson 19.) Only pushes to
@@ -54,12 +57,12 @@ community-extensions CI does, then asserts results.
 | Step | What it checks |
 |------|----------------|
 | `make configure release` | The extension builds and is stamped for the stable C API (`C_STRUCT`, C API v1.2.0) |
-| `make test_release` | The SQL logic tests in `test/sql/` pass in DuckDB 2.0.0 |
-| `scripts/check-stable-api.py` (Linux) | The unstripped library calls only C API functions inside the stable prefix of `duckdb_ext_api_v1` (77 of 548 slots, highest 306, limit 357), so the C API v1.2.0 stamp stays true |
-| `scripts/compat-check.sh` | 21 asserted queries (25 on DuckDB 2.x, where the crash shapes of duckdb/duckdb#26109 also run) covering all 8 functions, `TIMESTAMPTZ`, NULLs, error messages, the exact overload count (540), and one `GROUP BY` run at 1 and 4 threads that must give identical rows |
+| `make test_release` | The SQL logic tests in `test/sql/` pass in DuckDB 2.0.1 |
+| `scripts/check-stable-api.py` (Linux) | The unstripped library calls only C API functions inside the stable prefix of `duckdb_ext_api_v1` (76 of 548 slots, highest 306, limit 357), so the C API v1.2.0 stamp stays true |
+| `scripts/compat-check.sh` | 25 asserted queries (33 on DuckDB 2.x, where the crash shapes of duckdb/duckdb#26109 and `TIMESTAMPTZ_NS` checks also run) covering all 8 functions, `TIMESTAMPTZ`, `TIMESTAMP_NS`, NULLs, error messages, the exact overload count (794 on 1.x / 1,048 on 2.0+), and one `GROUP BY` run at 1 and 4 threads that must give identical rows |
 
 `build` runs these on Linux x86_64 and macOS ARM64. The `compat` job then loads
-the Linux binary into DuckDB v1.3.2, v1.4.4, v1.4.5, v1.5.0, and v1.5.6 (v2.0.0
+the Linux binary into DuckDB v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6, and v2.0.0 (v2.0.1
 runs in the build job) and runs the same script, so one binary is shown to answer identically on every release with
 that C API. `scripts/install-duckdb-cli.sh` downloads the CLIs (DuckDB 2.0.0
 renamed its assets: `.tar.gz` for 2.x, `.zip` before).
@@ -121,8 +124,9 @@ the follow-up pull request to the community repository are in
    a cache written by a pull request cannot influence an attested binary.
 3. **release**: a GitHub release whose notes are the `CHANGELOG.md` section,
    with `SHA256SUMS.txt` and a build-provenance attestation per archive.
-4. **update-description-ref**: commits the tagged commit's SHA into
-   `description.yml`'s `repo.ref` on `main`.
+4. **update-description-ref**: opens a pull request updating
+   `description.yml`'s `repo.ref` on `main` to the tagged commit's SHA,
+   keeping branch protection strictly enforced.
 
 | Platform | Runner | Target |
 |----------|--------|--------|
@@ -144,9 +148,9 @@ before merge, and deploys it to GitHub Pages on pushes to `main`.
 
 Weekly updates for Cargo and GitHub Actions, with a 7-day cooldown and grouped
 pull requests. Every `uses:` is pinned to a commit SHA. `libduckdb-sys`,
-`duckdb` and `quack-rs` are pinned with `=` and move with the DuckDB release the
-bindings come from; review those pull requests against "Updating DuckDB
-version" in `CLAUDE.md`.
+`quack-rs`, and `quack-rs-tools` are locked by `Cargo.lock` and move with the
+DuckDB release the bindings target; review those pull requests against
+"Updating DuckDB version" in `CLAUDE.md`.
 
 ## Reproducing CI Locally
 
@@ -156,8 +160,8 @@ version" in `CLAUDE.md`.
 ./scripts/check.sh
 
 # Or one at a time
-cargo test --lib --locked                                  # 544 unit tests, no libduckdb
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 544 unit + 35 integration + 1 doc-test
+cargo test --lib --locked                                  # 585 unit tests, no libduckdb
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 585 unit + 42 integration + 1 doc-test
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --all -- --check
 RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items --locked

@@ -17,7 +17,7 @@ sequence_next_node(direction VARCHAR, base VARCHAR, timestamp TIMESTAMP,
 |---|---|---|
 | `direction` | `VARCHAR` | `'forward'` or `'backward'` |
 | `base` | `VARCHAR` | `'head'`, `'tail'`, `'first_match'`, or `'last_match'` |
-| `timestamp` | `TIMESTAMP` or `TIMESTAMPTZ` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `event_column` | `VARCHAR` | Value column (returned as result) |
 | `base_condition` | `BOOLEAN` | Condition for the base/anchor event |
 | `event1..eventN` | `BOOLEAN` | Sequential event conditions (1 to 32) |
@@ -143,17 +143,17 @@ for every row of a group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP` and `TIMESTAMPTZ` are both accepted and read as microseconds since
-the epoch; for `TIMESTAMPTZ` that is the instant itself, independent of the
-session time zone. Casting `TIMESTAMPTZ` to `TIMESTAMP` instead converts to
-local time, which can reorder events around a daylight-saving change.
-`TIMESTAMP_S`, `TIMESTAMP_MS` and `DATE` are cast to `TIMESTAMP` implicitly.
-`TIMESTAMP_NS` is too, converted to microseconds by DuckDB's cast (truncated
-up to 1.5.6, rounded to the nearest microsecond in 2.0.0): events less than a
-microsecond apart can become ties.
-`TIMESTAMPTZ_NS`, the type DuckDB 2.0.0 added, has no implicit cast to either
-and is a binder error as it stands: write `ts::TIMESTAMPTZ`, which 2.0.0 rounds
-to the nearest microsecond.
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
+(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+
+- `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
+- `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
+  preserving exact sub-microsecond ordering.
+- For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
+  independent of the session time zone (casting to naive `TIMESTAMP` instead
+  converts to local time, which can reorder events around a daylight-saving
+  change).
+- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 

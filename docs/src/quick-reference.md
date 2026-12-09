@@ -75,7 +75,7 @@ Combine modes: `'strict_increase, strict_once'`
 ### window_funnel_events — When did each funnel step happen?
 
 ```sql
-window_funnel_events(INTERVAL 'window', timestamp_col, cond1, ..., condN) → TIMESTAMP[]  -- TIMESTAMPTZ[] for TIMESTAMPTZ input
+window_funnel_events(INTERVAL 'window', timestamp_col, cond1, ..., condN) → TIMESTAMP[]  -- matches input type (TIMESTAMPTZ[], TIMESTAMP_NS[], TIMESTAMPTZ_NS[])
 window_funnel_events(INTERVAL 'window', 'mode_str', timestamp_col, cond1, ...) → TIMESTAMP[]
 ```
 
@@ -172,7 +172,8 @@ combinations. Takes a base condition plus 1–32 event conditions.
 
 | Input | Behavior |
 |---|---|
-| NULL timestamp | Row is ignored |
+| NULL timestamp | Row is ignored (emits `NULL` in `sessionize`) |
+| NULL `sessionize` gap | Row emits `NULL` without breaking the session chain |
 | NULL boolean condition | Treated as `false` |
 | NULL pattern string | `sequence_match`/`sequence_count` return NULL; `sequence_match_events` returns `[]` |
 | Empty pattern string | Error (malformed pattern) |
@@ -186,7 +187,7 @@ combinations. Takes a base condition plus 1–32 event conditions.
 ### behavioral_version — Which build is loaded?
 
 ```sql
-behavioral_version() → VARCHAR   -- e.g. '0.11.0'
+behavioral_version() → VARCHAR   -- e.g. '0.12.0'
 ```
 
 **Key facts:** Diagnostic scalar; useful when the community channel, a pinned
@@ -198,8 +199,8 @@ install, and a local build could serve different versions.
 |---|---|
 | Boolean conditions | `window_funnel`, `window_funnel_events`: 1 – 32; `retention`, `sequence_match`, `sequence_count`, `sequence_match_events`: 2 – 32; `sequence_next_node`: base condition + 1 – 32 |
 | Interval type | No month-based intervals (days, hours, minutes, seconds only) |
-| Timestamp type | `TIMESTAMP` or `TIMESTAMPTZ` (`*_events` then return `TIMESTAMPTZ[]`); `TIMESTAMP_NS` is converted to microseconds by DuckDB's cast (truncated up to 1.5.6, rounded in 2.0.0); `TIMESTAMPTZ_NS` (2.0.0) needs `::TIMESTAMPTZ` |
-| Pattern length | At most 1024 steps |
+| Timestamp type | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically); `*_events` return the matching list type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`). `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`. |
+| Pattern length | At most 1024 steps (64 KiB raw pattern input) |
 | Configuration arguments | Pattern, window, mode, direction and base must be the same for every row of a group |
 | `sessionize` | Aggregate used with `OVER (... ORDER BY ...)` for per-row session IDs |
 | All other aggregates | Normally used with `GROUP BY` |

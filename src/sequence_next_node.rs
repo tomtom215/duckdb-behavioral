@@ -159,8 +159,8 @@ impl StoredEvent {
 pub struct SequenceNextNodeState {
     /// Collected events. Sorted by `(timestamp, value, ..)` in finalize.
     events: Vec<StoredEvent>,
-    /// The events' values, back to back (see the module docs).
-    values: Vec<u8>,
+    /// The events' values, back to back (valid UTF-8, see the module docs).
+    values: String,
     /// Direction of traversal (forward or backward).
     pub direction: Option<Direction>,
     /// Base position for matching.
@@ -175,7 +175,7 @@ impl SequenceNextNodeState {
     pub const fn new() -> Self {
         Self {
             events: Vec::new(),
-            values: Vec::new(),
+            values: String::new(),
             direction: None,
             base: None,
             num_steps: 0,
@@ -234,8 +234,20 @@ impl SequenceNextNodeState {
         }
     }
 
-    /// The bytes of `event`'s value, or `None` for a `NULL` value.
-    fn value_of(&self, event: StoredEvent) -> Option<&[u8]> {
+    /// Pre-reserves capacity for `additional` events, returning
+    /// [`StoreError::OutOfMemory`] instead of aborting on allocation failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfMemory`] if the event buffer cannot grow.
+    pub fn try_reserve_events(&mut self, additional: usize) -> Result<(), StoreError> {
+        self.events
+            .try_reserve(additional)
+            .map_err(|_| StoreError::OutOfMemory)
+    }
+
+    /// The string of `event`'s value, or `None` for a `NULL` value.
+    fn value_of(&self, event: StoredEvent) -> Option<&str> {
         event
             .has_value()
             .then(|| &self.values[event.start as usize..][..event.len as usize])
@@ -265,7 +277,7 @@ impl SequenceNextNodeState {
             Some(text) => match self.events.last().copied() {
                 // Repeated values are common (a page visited again, a status
                 // that holds): share the previous event's bytes.
-                Some(previous) if self.value_of(previous) == Some(text.as_bytes()) => {
+                Some(previous) if self.value_of(previous) == Some(text) => {
                     (previous.start, previous.len)
                 }
                 _ => {
@@ -278,7 +290,7 @@ impl SequenceNextNodeState {
                     self.values
                         .try_reserve(text.len())
                         .map_err(|_| StoreError::OutOfMemory)?;
-                    self.values.extend_from_slice(text.as_bytes());
+                    self.values.push_str(text);
                     (start, len)
                 }
             },
@@ -299,7 +311,10 @@ impl SequenceNextNodeState {
     ///
     /// If the state cannot grow; the aggregate uses [`try_push`](Self::try_push)
     /// and reports that as a SQL error instead.
-    #[allow(clippy::needless_pass_by_value)] // the owned row is the convenient form for callers
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "taking owned NextNodeEvent is the established public convenience API"
+    )]
     pub fn update(&mut self, event: NextNodeEvent) {
         self.try_push(
             event.timestamp_us,
@@ -358,7 +373,7 @@ impl SequenceNextNodeState {
         self.values
             .try_reserve(other.values.len())
             .map_err(|_| StoreError::OutOfMemory)?;
-        self.values.extend_from_slice(&other.values);
+        self.values.push_str(&other.values);
         self.events
             .extend(other.events.iter().map(|&event| StoredEvent {
                 start: if event.has_value() {
@@ -380,7 +395,8 @@ impl SequenceNextNodeState {
         Ok(())
     }
 
-    /// Executes the sequence matching and returns the next node's value.
+    /// Executes the sequence matching and returns the next node's value as a
+    /// zero-copy borrow into the state's value buffer.
     ///
     /// Mirrors `ClickHouse`'s `sequenceNextNode` exactly: a single base
     /// (anchor) index is selected per [`Base`], the event chain must match at
@@ -390,7 +406,7 @@ impl SequenceNextNodeState {
     /// match, the result is `None` — there is no retry at other anchors.
     ///
     /// Returns `None` if no match is found or no adjacent event exists.
-    pub fn finalize(&mut self) -> Option<String> {
+    pub fn finalize_str(&mut self) -> Option<&str> {
         if self.events.is_empty() || self.num_steps == 0 {
             return None;
         }
@@ -402,7 +418,14 @@ impl SequenceNextNodeState {
         let base = self.base.unwrap_or(Base::FirstMatch);
 
         let base_idx = self.base_index(base)?;
-        self.next_node_value(base_idx, direction)
+        self.next_node_str(base_idx, direction)
+    }
+
+    /// Executes the sequence matching and returns the next node's value as an
+    /// owned `String`. Prefer [`finalize_str`](Self::finalize_str) when a
+    /// borrowed `&str` suffices.
+    pub fn finalize(&mut self) -> Option<String> {
+        self.finalize_str().map(str::to_owned)
     }
 
     /// Sorts events by `(timestamp, value, base_condition, conditions)`
@@ -451,37 +474,39 @@ impl SequenceNextNodeState {
         }
     }
 
-    /// The value of the event at sorted position `index`, as an owned string.
-    fn value_string(&self, index: usize) -> Option<String> {
-        self.value_of(self.events[index])
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-    }
-
     /// Matches the event chain at consecutive positions and returns the
-    /// adjacent node's value, mirroring `ClickHouse`'s `getNextNodeIndex`:
-    /// `eventK` must hold at position `base + k` (forward) or `base - k`
-    /// (backward); on a full match the value at `base ± num_steps` is
-    /// returned, or `None` when the chain runs past either end.
-    fn next_node_value(&self, base_idx: usize, direction: Direction) -> Option<String> {
+    /// adjacent node's value as a zero-copy borrow, mirroring `ClickHouse`'s
+    /// `getNextNodeIndex`: `eventK` must hold at position `base + k` (forward)
+    /// or `base - k` (backward); on a full match the value at
+    /// `base ± num_steps` is returned, or `None` when the chain runs past
+    /// either end.
+    fn next_node_str(&self, base_idx: usize, direction: Direction) -> Option<&str> {
         let n = self.events.len();
+        let max_cond = crate::common::event::MAX_EVENT_CONDITIONS;
+        if self.num_steps > max_cond {
+            return None;
+        }
         match direction {
             Direction::Forward => {
                 for step in 0..self.num_steps {
                     let pos = base_idx + step;
-                    if pos >= n || (self.events[pos].conditions >> step) & 1 == 0 {
+                    if step >= max_cond
+                        || pos >= n
+                        || (self.events[pos].conditions >> step) & 1 == 0
+                    {
                         return None;
                     }
                 }
                 let next = base_idx + self.num_steps;
                 if next < n {
-                    self.value_string(next)
+                    self.value_of(self.events[next])
                 } else {
                     None
                 }
             }
             Direction::Backward => {
                 for step in 0..self.num_steps {
-                    if step > base_idx {
+                    if step >= max_cond || step > base_idx {
                         return None;
                     }
                     let pos = base_idx - step;
@@ -490,7 +515,7 @@ impl SequenceNextNodeState {
                     }
                 }
                 if base_idx >= self.num_steps {
-                    self.value_string(base_idx - self.num_steps)
+                    self.value_of(self.events[base_idx - self.num_steps])
                 } else {
                     None
                 }
@@ -529,6 +554,30 @@ mod tests {
         };
         assert_eq!(run(true), None);
         assert_eq!(run(false), None);
+    }
+
+    #[test]
+    fn num_steps_beyond_32_does_not_shift_overflow() {
+        // CORR-8: direct Rust callers setting `num_steps > 32` must return
+        // `None` instead of overflowing `u32 >> step`.
+        for direction in [Direction::Forward, Direction::Backward] {
+            let mut state = SequenceNextNodeState::new();
+            state.direction = Some(direction);
+            state.base = Some(match direction {
+                Direction::Forward => Base::Head,
+                Direction::Backward => Base::Tail,
+            });
+            state.num_steps = 33;
+            for i in 0..35_i64 {
+                state.update(NextNodeEvent::new(
+                    i * 1_000_000,
+                    Some(Arc::from("v")),
+                    true,
+                    u32::MAX,
+                ));
+            }
+            assert_eq!(state.finalize(), None);
+        }
     }
 
     fn make_event(ts: i64, value: &str, base_cond: bool, conds: &[bool]) -> NextNodeEvent {
@@ -630,11 +679,10 @@ mod tests {
             }
         }
         whole.sort_events();
-        let in_order: Vec<Option<&[u8]>> =
-            whole.events.iter().map(|&e| whole.value_of(e)).collect();
+        let in_order: Vec<Option<&str>> = whole.events.iter().map(|&e| whole.value_of(e)).collect();
         let mut combined_sorted = combined.clone();
         combined_sorted.sort_events();
-        let combined_order: Vec<Option<&[u8]>> = combined_sorted
+        let combined_order: Vec<Option<&str>> = combined_sorted
             .events
             .iter()
             .map(|&e| combined_sorted.value_of(e))
@@ -1775,29 +1823,30 @@ mod proptests {
 
             for i in 0..num_prefix_events {
                 state.update(NextNodeEvent {
-                    timestamp_us: i as i64,
+                    timestamp_us: i64::try_from(i).unwrap(),
                     value: Some(Arc::from(format!("prefix_{i}").as_str())),
                     base_condition: false,
                     conditions: 0,
                 });
             }
 
+            let prefix_ts = i64::try_from(num_prefix_events).unwrap();
             state.update(NextNodeEvent {
-                timestamp_us: num_prefix_events as i64,
+                timestamp_us: prefix_ts,
                 value: Some(Arc::from("start")),
                 base_condition: true,
                 conditions: 1, // event1
             });
 
             state.update(NextNodeEvent {
-                timestamp_us: (num_prefix_events as i64 + 1),
+                timestamp_us: prefix_ts + 1,
                 value: Some(Arc::from("matched")),
                 base_condition: false,
                 conditions: 2, // event2 (consecutive with event1)
             });
 
             state.update(NextNodeEvent {
-                timestamp_us: (num_prefix_events as i64 + 2),
+                timestamp_us: prefix_ts + 2,
                 value: Some(Arc::from("result")),
                 base_condition: false,
                 conditions: 0,
@@ -1818,7 +1867,7 @@ mod proptests {
 
             for i in 0..num_events {
                 state.update(NextNodeEvent {
-                    timestamp_us: i as i64,
+                    timestamp_us: i64::try_from(i).unwrap(),
                     value: Some(Arc::from(format!("evt_{i}").as_str())),
                     base_condition: false, // no base condition satisfied
                     conditions: 1,

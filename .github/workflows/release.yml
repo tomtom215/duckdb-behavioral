@@ -46,6 +46,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 5
   EXTENSION_NAME: behavioral
+  QUACK_RS_REQUIRE_STRICT_ABI: "1"
 
 jobs:
   # Validate that the tag follows SemVer and matches the repository metadata
@@ -349,7 +350,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ needs.validate.outputs.version }}
           name: ${{ env.EXTENSION_NAME }} ${{ needs.validate.outputs.version }}
@@ -357,9 +358,9 @@ jobs:
           files: release/*
           body_path: release-notes.md
 
-  # After a successful release, update description.yml ref on main to point
-  # to the tagged commit. This resolves the chicken-and-egg problem: the ref
-  # cannot be set before the commit exists, so we update it after the release.
+  # After a successful release, open a PR updating description.yml's ref on main
+  # to point to the tagged commit. Opening a PR (rather than pushing directly to
+  # main) allows branch protection rules on main to remain strictly enforced.
   # The updated description.yml is what the DuckDB community-extensions
   # repository pins (RELEASING.md describes the follow-up pull request).
   update-description-ref:
@@ -368,7 +369,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write # push the ref update to main
+      contents: write # push the ref-update branch
+      pull-requests: write # open the PR against main
     # Only run for tag pushes (not workflow_dispatch or pre-releases)
     if: github.event_name == 'push' && !contains(needs.validate.outputs.semver, '-')
     steps:
@@ -376,12 +378,13 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          # This job pushes: it needs the checkout token, and it uploads no
-          # artifact that could carry it.
+          # This job pushes a branch: it needs the checkout token, and it
+          # uploads no artifact that could carry it.
           persist-credentials: true # zizmor: ignore[artipacked]
 
-      - name: Update description.yml ref to tagged commit
+      - name: Open PR updating description.yml ref to tagged commit
         env:
+          GH_TOKEN: ${{ github.token }}
           TAGGED_SHA: ${{ github.sha }}
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
@@ -393,11 +396,18 @@ jobs:
             exit 0
           fi
 
-          echo "Updating description.yml ref: $CURRENT_REF -> $TAGGED_SHA"
+          BRANCH="chore/description-ref-${VERSION}"
+          echo "Updating description.yml ref: $CURRENT_REF -> $TAGGED_SHA on branch $BRANCH"
+          git checkout -b "$BRANCH"
           sed -i "s|^  ref: .*|  ref: $TAGGED_SHA|" description.yml
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add description.yml
           git commit -m "chore: update description.yml ref to $VERSION ($TAGGED_SHA)"
-          git push origin main
+          git push origin "$BRANCH"
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore: update description.yml ref to $VERSION" \
+            --body "Updates \`description.yml\` \`repo.ref\` to the tagged release commit \`$TAGGED_SHA\` for \`$VERSION\`."

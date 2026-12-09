@@ -17,10 +17,10 @@ sequence_match_events(pattern VARCHAR, timestamp TIMESTAMP,
 | Parameter | Type | Description |
 |---|---|---|
 | `pattern` | `VARCHAR` | Pattern string (same syntax as `sequence_match`) |
-| `timestamp` | `TIMESTAMP` or `TIMESTAMPTZ` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
-**Returns:** `LIST(TIMESTAMP)` (`LIST(TIMESTAMPTZ)` for `TIMESTAMPTZ` input) -- a list of timestamps corresponding to each
+**Returns:** `LIST(TIMESTAMP)` (`LIST(TIMESTAMPTZ)`, `LIST(TIMESTAMP_NS)`, or `LIST(TIMESTAMPTZ_NS)` matching the input timestamp type) -- a list of timestamps corresponding to each
 matched `(?N)` step in the pattern. If the full pattern does not match, it returns
 the timestamps of the longest partial chain (see [Behavior](#behavior)); the
 list is empty only when no `(?N)` step is ever reached.
@@ -98,31 +98,37 @@ group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP` and `TIMESTAMPTZ` are both accepted and read as microseconds since
-the epoch; for `TIMESTAMPTZ` that is the instant itself, independent of the
-session time zone. Casting `TIMESTAMPTZ` to `TIMESTAMP` instead converts to
-local time, which can reorder events around a daylight-saving change.
-`TIMESTAMP_S`, `TIMESTAMP_MS` and `DATE` are cast to `TIMESTAMP` implicitly.
-`TIMESTAMP_NS` is too, converted to microseconds by DuckDB's cast (truncated
-up to 1.5.6, rounded to the nearest microsecond in 2.0.0): events less than a
-microsecond apart can become ties.
-`TIMESTAMPTZ_NS`, the type DuckDB 2.0.0 added, has no implicit cast to either
-and is a binder error as it stands: write `ts::TIMESTAMPTZ`, which 2.0.0 rounds
-to the nearest microsecond.
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
+(DuckDB 2.0+, probed dynamically at load time) are all accepted natively, and
+the returned list matches the input timestamp type (`TIMESTAMP[]`,
+`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`):
+
+- `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
+- `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
+  preserving exact sub-microsecond precision and nanosecond-accurate `(?t)`
+  whole-second boundaries.
+- For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
+  independent of the session time zone (casting to naive `TIMESTAMP` instead
+  converts to local time, which can reorder events around a daylight-saving
+  change).
+- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`
+  (returning `TIMESTAMP[]`).
 
 ## Implementation
 
 For wildcard-separated patterns such as `(?1).*(?2).*(?3)`, a single scan
 takes the earliest event for each condition in turn and stops at the first
-full match. Other patterns use the two-pass matcher described under
-[`sequence_match`](./sequence-match.md#implementation); when no full match
-exists, a forward pass first finds the furthest `(?N)` step any chain reaches.
+full match; for adjacent-condition patterns up to 1,024 steps, bit-parallel
+Shift-And finds the first full match (or earliest longest partial prefix) in a
+single pass. Other patterns run the lightweight forward reachability pass first
+and only allocate multi-level feasibility bitsets for the steps actually
+reached, using monotonic two-pointer gate cursors in O(s · n) worst-case time.
 
 | Operation | Complexity |
 |---|---|
 | Update | O(1) amortized (event append) |
 | Combine | O(m) where m = events in other state |
-| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns, otherwise O(s · n log n) for s pattern steps |
+| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns and O(n · ceil(k / 64)) Shift-And for adjacent conditions, otherwise O(s · n) worst-case for s pattern steps |
 | Space | O(n) -- all collected events |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.

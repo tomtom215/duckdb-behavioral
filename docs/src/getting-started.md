@@ -32,7 +32,7 @@ platform where Rust and DuckDB are available.
 - Rust 1.88 or later (`rustup` recommended)
 - A C toolchain/linker (gcc or clang) for linking the `cdylib`
 - Python 3 and `make` (for `make configure release`, which stamps the metadata footer)
-- DuckDB CLI v1.3.2 or later (for running queries; CI checks v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6 and v2.0.0)
+- DuckDB CLI v1.3.2 or later (for running queries; CI checks v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6, v2.0.0 and v2.0.1)
 
 **Build steps:**
 
@@ -62,7 +62,7 @@ cp target/release/libbehavioral.so /tmp/behavioral.duckdb_extension
 # Append extension metadata
 python3 extension-ci-tools/scripts/append_extension_metadata.py \
   -l /tmp/behavioral.duckdb_extension -n behavioral \
-  -p linux_amd64 -dv v1.2.0 -ev v0.11.0 \
+  -p linux_amd64 -dv v1.2.0 -ev v0.12.0 \
   -o /tmp/behavioral.duckdb_extension
 ```
 
@@ -397,8 +397,9 @@ WHERE function_name IN ('sessionize', 'retention', 'window_funnel',
 ORDER BY function_name;
 ```
 
-All eight aggregate functions and `behavioral_version` should appear (540
-overloads in all: `SELECT count(*)` without `DISTINCT` returns that). If some are missing, check that
+All eight aggregate functions and `behavioral_version` should appear (794
+overloads on DuckDB 1.x or 1,048 on DuckDB 2.0+ with `TIMESTAMPTZ_NS`: `SELECT
+count(*)` without `DISTINCT` returns that). If some are missing, check that
 you loaded the current build (`SELECT behavioral_version();`) and that your
 DuckDB is v1.3.2 or newer.
 
@@ -449,7 +450,7 @@ tests (feature `e2e`) load the build into a real DuckDB, so a bare
 
 ## Running Tests
 
-The extension includes 544 unit tests, 35 in-process integration tests
+The extension includes 585 unit tests, 42 in-process integration tests
 (`tests/extension_load.rs`), and 1 doc-test:
 
 ```bash
@@ -493,7 +494,7 @@ src/
     mod.rs
     config.rs             # Error messages for per-group constant arguments and out-of-memory
     event.rs              # Shared Event type (16-byte bitmask)
-    timestamp.rs          # Interval-to-microseconds conversion
+    timestamp.rs          # Interval-to-microseconds conversion + TimestampUnit (Micros / Nanos)
   pattern/
     mod.rs
     parser.rs             # Recursive descent pattern parser

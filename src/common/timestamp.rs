@@ -3,15 +3,90 @@
 
 //! Timestamp normalization and interval handling utilities.
 //!
-//! `DuckDB` stores timestamps internally as `i64` microseconds since Unix epoch.
-//! Intervals are stored as a struct with months, days, and microseconds components.
-//! We normalize everything to microseconds for consistent comparison.
+//! `DuckDB` stores `TIMESTAMP` / `TIMESTAMPTZ` internally as `i64` microseconds
+//! since the Unix epoch, and `TIMESTAMP_NS` / `TIMESTAMPTZ_NS` (`DuckDB` 2.0.0+)
+//! as `i64` nanoseconds since the Unix epoch. Intervals are stored as a struct
+//! with months, days, and microseconds components.
 
 /// Microseconds per second.
 pub const MICROS_PER_SECOND: i64 = 1_000_000;
 
 /// Microseconds per day (`24 * 60 * 60 * 1_000_000`).
 pub const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// Nanoseconds per microsecond.
+pub const NANOS_PER_MICRO: i64 = 1_000;
+
+/// Nanoseconds per second.
+pub const NANOS_PER_SECOND: i64 = 1_000_000_000;
+
+/// Unit of an `i64` timestamp stored in aggregate state.
+///
+/// `TIMESTAMP` and `TIMESTAMPTZ` columns store microseconds since the Unix
+/// epoch ([`Micros`](Self::Micros)); `TIMESTAMP_NS` and `TIMESTAMPTZ_NS`
+/// (`DuckDB` 2.0.0+) columns store nanoseconds since the Unix epoch
+/// ([`Nanos`](Self::Nanos)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimestampUnit {
+    /// Microseconds since Unix epoch (`TIMESTAMP`, `TIMESTAMPTZ`).
+    #[default]
+    Micros,
+    /// Nanoseconds since Unix epoch (`TIMESTAMP_NS`, `TIMESTAMPTZ_NS`).
+    Nanos,
+}
+
+impl TimestampUnit {
+    /// Ticks per second for this unit (`1_000_000` for [`Micros`](Self::Micros),
+    /// `1_000_000_000` for [`Nanos`](Self::Nanos)).
+    #[must_use]
+    #[inline]
+    pub const fn ticks_per_second(self) -> u64 {
+        match self {
+            Self::Micros => MICROS_PER_SECOND.cast_unsigned(),
+            Self::Nanos => NANOS_PER_SECOND.cast_unsigned(),
+        }
+    }
+
+    /// Converts a signed microsecond span (e.g. from [`interval_to_micros`])
+    /// into a `u64` span in this unit's ticks.
+    ///
+    /// Negative spans clamp to `0` (matching direct-caller safety in
+    /// `sessionize` and `window_funnel`; SQL callbacks reject negative
+    /// intervals up front).
+    ///
+    /// For [`Nanos`](Self::Nanos), scaling by `1_000` uses saturating `u64`
+    /// multiplication (`saturating_mul`, saturating at `u64::MAX`). Because
+    /// the maximum gap between any two `i64` nanosecond timestamps is
+    /// `i64::MAX - i64::MIN == u64::MAX` (~584.94 years), any interval
+    /// strictly larger than `u64::MAX` nanoseconds yields the exact same
+    /// result for both `gap <= window` (`true`) and `gap > threshold`
+    /// (`false`) as `u64::MAX`, without overflowing even when
+    /// `[profile.release] overflow-checks = true`.
+    #[must_use]
+    #[inline]
+    pub const fn micros_to_ticks_u64(self, micros: i64) -> u64 {
+        if micros <= 0 {
+            return 0;
+        }
+        let us = micros.cast_unsigned();
+        match self {
+            Self::Micros => us,
+            Self::Nanos => us.saturating_mul(NANOS_PER_MICRO.cast_unsigned()),
+        }
+    }
+
+    /// Combines two units during aggregate `combine`, treating
+    /// [`Micros`](Self::Micros) (the default of a fresh target state) as the
+    /// identity element.
+    #[must_use]
+    #[inline]
+    pub const fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nanos, _) | (_, Self::Nanos) => Self::Nanos,
+            (Self::Micros, Self::Micros) => Self::Micros,
+        }
+    }
+}
 
 /// Converts a `DuckDB` interval to microseconds.
 ///
@@ -137,5 +212,73 @@ mod tests {
         // 365 days should be fine
         let expected = 365 * MICROS_PER_DAY;
         assert_eq!(interval_to_micros(0, 365, 0), Some(expected));
+    }
+
+    #[test]
+    fn test_timestamp_unit_ticks_per_second() {
+        assert_eq!(TimestampUnit::Micros.ticks_per_second(), 1_000_000);
+        assert_eq!(TimestampUnit::Nanos.ticks_per_second(), 1_000_000_000);
+        assert_eq!(TimestampUnit::default(), TimestampUnit::Micros);
+    }
+
+    #[test]
+    fn test_micros_to_ticks_u64_exact_and_saturating() {
+        // Non-positive values clamp to 0 for both units.
+        for v in [i64::MIN, -1_000_000, -1, 0] {
+            assert_eq!(TimestampUnit::Micros.micros_to_ticks_u64(v), 0);
+            assert_eq!(TimestampUnit::Nanos.micros_to_ticks_u64(v), 0);
+        }
+        // Micros passes positive values through unchanged.
+        assert_eq!(TimestampUnit::Micros.micros_to_ticks_u64(1), 1);
+        assert_eq!(
+            TimestampUnit::Micros.micros_to_ticks_u64(i64::MAX),
+            i64::MAX.cast_unsigned()
+        );
+        // Nanos scales exactly by 1_000 up to u64::MAX / 1_000 (~584.94 years).
+        assert_eq!(TimestampUnit::Nanos.micros_to_ticks_u64(1), 1_000);
+        assert_eq!(
+            TimestampUnit::Nanos.micros_to_ticks_u64(MICROS_PER_SECOND),
+            NANOS_PER_SECOND.cast_unsigned()
+        );
+        // 300 years in days (109_500 days): exceeds i64::MAX ns, fits in u64 ns.
+        let days_300y = 109_500 * MICROS_PER_DAY;
+        let expected_300y = 9_460_800_000_000_000_000_u64;
+        assert_eq!(
+            TimestampUnit::Nanos.micros_to_ticks_u64(days_300y),
+            expected_300y
+        );
+        assert!(expected_300y > i64::MAX.cast_unsigned());
+
+        // Exact u64::MAX / 1_000 boundary vs +1 saturation.
+        let max_exact_us = i64::try_from(u64::MAX / 1_000).unwrap();
+        assert_eq!(
+            TimestampUnit::Nanos.micros_to_ticks_u64(max_exact_us),
+            18_446_744_073_709_551_000
+        );
+        assert_eq!(
+            TimestampUnit::Nanos.micros_to_ticks_u64(max_exact_us + 1),
+            u64::MAX
+        );
+        assert_eq!(TimestampUnit::Nanos.micros_to_ticks_u64(i64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn test_timestamp_unit_combine_monoid() {
+        assert_eq!(
+            TimestampUnit::Micros.combine(TimestampUnit::Micros),
+            TimestampUnit::Micros
+        );
+        assert_eq!(
+            TimestampUnit::Micros.combine(TimestampUnit::Nanos),
+            TimestampUnit::Nanos
+        );
+        assert_eq!(
+            TimestampUnit::Nanos.combine(TimestampUnit::Micros),
+            TimestampUnit::Nanos
+        );
+        assert_eq!(
+            TimestampUnit::Nanos.combine(TimestampUnit::Nanos),
+            TimestampUnit::Nanos
+        );
     }
 }

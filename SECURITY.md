@@ -43,17 +43,20 @@ into a SQL error instead of crashing DuckDB (the release profile keeps
 
 ### Dependency Audit
 
-The extension has exactly **three** runtime dependencies: `quack-rs = "=0.20.0"`
-and `libduckdb-sys = "=1.20000.1"` (both pinned exactly) and `smallvec = "1"`
-(a caret requirement, locked by `Cargo.lock`). All dependencies are audited via
-`cargo-deny` in CI, and weekly by `scheduled.yml`, for known advisories and
-license compliance.
+The extension has exactly **three** runtime dependencies: `quack-rs = "0.21.0"`,
+`libduckdb-sys = "1.20001.0"`, and `smallvec = "1.16.6"` (all locked by
+`Cargo.lock`), plus `quack-rs-tools = "0.21.0"` as a dev-only test/tooling
+dependency. All dependencies (both the root crate and the detached `fuzz/`
+crate) are audited via `cargo-deny` in CI, and weekly by `scheduled.yml`, for
+known advisories and license compliance.
 
 ### Build Integrity
 
-Release builds use deterministic settings (LTO, single codegen unit, `Cargo.lock`
-committed). Release artifacts include SHA256 checksums and GitHub artifact
-attestations via `actions/attest-build-provenance`.
+Release builds use deterministic settings (LTO, single codegen unit,
+`overflow-checks = true`, `panic = "unwind"`, `Cargo.lock` committed) and
+enforce `QUACK_RS_REQUIRE_STRICT_ABI=1`. Release artifacts include SHA256
+checksums and GitHub artifact attestations via
+`actions/attest-build-provenance`.
 
 For the full security model, see the
 [Security & Supply Chain](https://tomtom215.github.io/duckdb-behavioral/operations/security.html)
@@ -63,5 +66,5 @@ documentation.
 
 | Version | Supported |
 |---------|-----------|
-| 0.11.x  | Yes       |
-| < 0.11  | No        |
+| 0.12.x  | Yes       |
+| < 0.12  | No        |

@@ -11,9 +11,11 @@
 //! [`quack_rs::vector::complex::ListVector`] + [`quack_rs::vector::VectorWriter`]
 //! for LIST output.
 
-use super::view::{BoolListKind, Combine, Finalize, States, Update};
+use super::view::{BoolListKind, Bools, Combine, FinalizeList, States, Update};
 use crate::retention::RetentionState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::{LogicalType, TypeId};
 
 /// Minimum number of boolean condition parameters for retention.
@@ -32,9 +34,7 @@ impl quack_rs::aggregate::AggregateState for RetentionState {}
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_retention(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
+pub fn register_retention<R: Registrar>(con: &R) -> Result<(), ExtensionError> {
     let builder = AggregateFunctionSetBuilder::new("retention")
         .returns_logical(LogicalType::list(TypeId::Boolean))
         .overloads(MIN_CONDITIONS..=MAX_CONDITIONS, |n, builder| {
@@ -65,16 +65,45 @@ quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     } = unsafe { Update::<RetentionState>::from_raw(info, input, states) };
     // SAFETY: every argument column is registered as BOOLEAN.
     let columns = unsafe { chunk.bool_range(0..chunk.cols()) };
+    let n_conds = columns.len().min(MAX_CONDITIONS);
+    let all_set = if n_conds >= MAX_CONDITIONS {
+        u32::MAX
+    } else {
+        (1u32 << n_conds) - 1
+    };
+    let slices: smallvec::SmallVec<[Option<&[u8]>; MAX_CONDITIONS]> = columns
+        .iter()
+        .take(n_conds)
+        .map(Bools::as_u8_slice_if_all_valid)
+        .collect();
 
-    let mut conditions = Vec::with_capacity(columns.len());
-    for i in 0..chunk.rows() {
-        let Some(state) = states.get_mut(i) else {
+    let mut start = 0;
+    while start < chunk.rows() {
+        let end = states.run_end(start);
+        let run = start..end;
+        start = end;
+        let Some(state) = states.get_mut(run.start) else {
             continue;
         };
-        // A NULL condition counts as false.
-        conditions.clear();
-        conditions.extend(columns.iter().map(|column| column.is_true(i)));
-        state.update(&conditions);
+        if state.num_conditions == n_conds && (state.conditions_met & all_set) == all_set {
+            continue;
+        }
+        let mut run_mask = 0u32;
+        for (bit, (col, slice)) in columns.iter().zip(slices.iter()).enumerate() {
+            if (state.conditions_met >> bit) & 1 != 0 {
+                continue;
+            }
+            // A NULL condition counts as false. On nullable columns,
+            // `any_true_in` scans word-level validity bitmaps (`validity_words`).
+            let hit = slice.map_or_else(
+                || col.any_true_in(run.clone()),
+                |slice| slice[run.clone()].iter().any(|&b| b != 0),
+            );
+            if hit {
+                run_mask |= 1u32 << bit;
+            }
+        }
+        state.update_mask(run_mask, n_conds);
     }
 });
 
@@ -92,23 +121,27 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
 
 quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, count, offset| {
     // SAFETY: see above.
-    let Finalize {
-        states, mut out, ..
+    let FinalizeList {
+        info,
+        states,
+        mut out,
     } = unsafe {
-        Finalize::<RetentionState, BoolListKind>::from_raw(info, source, result, count, offset)
+        FinalizeList::<RetentionState, BoolListKind>::from_raw(info, source, result, count, offset)
     };
+    let mut buf = [false; MAX_CONDITIONS];
     for i in 0..out.count() {
         match states.get(i) {
-            Some(state) => out.push(i, &state.finalize()),
+            Some(state) => out.push(i, state.finalize_into(&mut buf)),
             None => out.set_null(i),
         }
     }
+    out.finish(&info);
 });
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn test_retention_combine_propagates_config() {
@@ -173,5 +206,19 @@ mod tests {
             |s, conditions| s.update(&conditions),
         );
         assert_eq!(state.finalize(), vec![true, true, true]);
+    }
+
+    #[test]
+    fn test_retention_aggregate_with_combine() {
+        let state = AggregateTestHarness::<RetentionState>::aggregate_with_combine(
+            [
+                [true, false, false, true],
+                [false, true, false, false],
+                [false, false, false, true],
+            ],
+            |s, conditions| s.update(&conditions),
+            |src, tgt| *tgt = tgt.combine(src),
+        );
+        assert_eq!(state.finalize(), vec![true, true, false, true]);
     }
 }

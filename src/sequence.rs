@@ -31,7 +31,10 @@
 use std::sync::Arc;
 
 use crate::common::event::{Event, sort_events};
-use crate::pattern::executor::{MatchResult, execute_pattern, execute_pattern_events};
+use crate::common::timestamp::TimestampUnit;
+use crate::pattern::executor::{
+    MatchResult, execute_pattern_events_with_unit, execute_pattern_with_unit,
+};
 use crate::pattern::parser::{CompiledPattern, PatternError, parse_pattern};
 
 /// State for `sequence_match` and `sequence_count` aggregate functions.
@@ -52,6 +55,16 @@ pub struct SequenceState {
     /// [`set_compiled_pattern`](Self::set_compiled_pattern), or compiled on
     /// first use in finalize).
     compiled_pattern: Option<Arc<CompiledPattern>>,
+    /// Whether this state observed at least one row with a non-`NULL`
+    /// timestamp (even if all boolean conditions on that row were false).
+    /// Allows the FFI layer to validate & record patterns on `NULL`-timestamp
+    /// rows while keeping all-`NULL`-timestamp groups returning `NULL` for
+    /// `sequence_match` / `sequence_count`.
+    pub has_valid_row: bool,
+    /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
+    /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
+    /// Fits in the existing trailing struct padding (0 extra bytes).
+    pub timestamp_unit: TimestampUnit,
 }
 
 impl SequenceState {
@@ -62,6 +75,8 @@ impl SequenceState {
             events: smallvec::SmallVec::new_const(),
             pattern_str: None,
             compiled_pattern: None,
+            has_valid_row: false,
+            timestamp_unit: TimestampUnit::Micros,
         }
     }
 
@@ -93,6 +108,7 @@ impl SequenceState {
     /// Only events where at least one condition is true are stored,
     /// as events with all-false conditions cannot match any `(?N)` step.
     pub fn update(&mut self, event: Event) {
+        self.has_valid_row = true;
         if event.has_any_condition() {
             self.events.push(event);
         }
@@ -107,13 +123,17 @@ impl SequenceState {
         let mut events = smallvec::SmallVec::with_capacity(self.events.len() + other.events.len());
         events.extend_from_slice(&self.events);
         events.extend_from_slice(&other.events);
+        let (pattern_str, compiled_pattern) = if self.pattern_str.is_some() {
+            (self.pattern_str.clone(), self.compiled_pattern.clone())
+        } else {
+            (other.pattern_str.clone(), other.compiled_pattern.clone())
+        };
         Self {
             events,
-            pattern_str: self
-                .pattern_str
-                .clone()
-                .or_else(|| other.pattern_str.clone()),
-            compiled_pattern: None, // Will be recompiled in finalize
+            pattern_str,
+            compiled_pattern,
+            has_valid_row: self.has_valid_row || other.has_valid_row,
+            timestamp_unit: self.timestamp_unit.combine(other.timestamp_unit),
         }
     }
 
@@ -129,6 +149,8 @@ impl SequenceState {
     /// layer rejects groups whose rows carry different patterns.)
     pub fn combine_in_place(&mut self, other: &Self) {
         self.events.extend_from_slice(&other.events);
+        self.has_valid_row |= other.has_valid_row;
+        self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
         if self.pattern_str.is_none() {
             self.pattern_str.clone_from(&other.pattern_str);
             self.compiled_pattern.clone_from(&other.compiled_pattern);
@@ -148,7 +170,7 @@ impl SequenceState {
             .compiled_pattern
             .as_ref()
             .expect("compiled_pattern was set on the line above");
-        execute_pattern(pattern, &self.events, count_all)
+        execute_pattern_with_unit(pattern, &self.events, count_all, self.timestamp_unit)
     }
 
     /// Executes `sequence_match` — returns true if the pattern matches.
@@ -166,7 +188,7 @@ impl SequenceState {
     ///
     /// Returns `PatternError` if the pattern string is invalid.
     pub fn finalize_count(&mut self) -> Result<i64, PatternError> {
-        Ok(self.execute(true)?.count as i64)
+        Ok(i64::try_from(self.execute(true)?.count).unwrap_or(i64::MAX))
     }
 
     /// Executes `sequence_match_events` — returns timestamps of matched `(?N)` steps.
@@ -190,7 +212,7 @@ impl SequenceState {
             .compiled_pattern
             .as_ref()
             .expect("compiled_pattern was set on the line above");
-        execute_pattern_events(pattern, &self.events)
+        execute_pattern_events_with_unit(pattern, &self.events, self.timestamp_unit)
     }
 }
 
@@ -465,6 +487,14 @@ mod tests {
         // would still give the right answer, but recompile for no reason).
         assert!(a.compiled_pattern.is_some());
         assert!(a.finalize_match().unwrap());
+
+        // API-1: `combine` preserves `compiled_pattern` just like `combine_in_place`.
+        let combined = a.combine(&b);
+        assert!(combined.compiled_pattern.is_some());
+        let empty = SequenceState::new();
+        let from_other = empty.combine(&a);
+        assert!(from_other.compiled_pattern.is_some());
+        assert!(from_other.has_valid_row);
     }
 
     #[test]
@@ -678,6 +708,36 @@ mod tests {
     }
 
     #[test]
+    fn test_nanos_time_constraint_and_combine_propagation() {
+        let mut s1 = SequenceState::new();
+        s1.timestamp_unit = TimestampUnit::Nanos;
+        s1.set_pattern("(?1)(?t>=1)(?2)");
+        s1.update(make_event(1, &[true, false]));
+
+        let mut s2 = SequenceState::new();
+        s2.timestamp_unit = TimestampUnit::Nanos;
+        s2.update(make_event(1_000_000_000, &[false, true])); // 999_999_999 ns = 0 s
+
+        let mut fresh = SequenceState::new();
+        fresh.combine_in_place(&s1);
+        fresh.combine_in_place(&s2);
+        assert_eq!(fresh.timestamp_unit, TimestampUnit::Nanos);
+        assert!(!fresh.finalize_match().unwrap());
+        assert_eq!(fresh.finalize_count().unwrap(), 0);
+        assert_eq!(fresh.finalize_events().unwrap(), vec![1]);
+
+        // Adding a (?2) at 1_000_000_001 ns (exact 1_000_000_000 ns elapsed = 1 s) matches!
+        let mut s3 = SequenceState::new();
+        s3.timestamp_unit = TimestampUnit::Nanos;
+        s3.update(make_event(1_000_000_001, &[false, true]));
+        let mut combined = fresh.combine(&s3);
+        assert_eq!(combined.timestamp_unit, TimestampUnit::Nanos);
+        assert!(combined.finalize_match().unwrap());
+        assert_eq!(combined.finalize_count().unwrap(), 1);
+        assert_eq!(combined.finalize_events().unwrap(), vec![1, 1_000_000_001]);
+    }
+
+    #[test]
     fn test_combine_in_place_zero_target_count() {
         let mut target = SequenceState::new();
         let mut source = SequenceState::new();
@@ -806,7 +866,7 @@ mod proptests {
 
             for i in 0..num_events {
                 let bitmask = 1u32 << (i % 2);
-                let event = Event::new(i as i64, bitmask);
+                let event = Event::new(i64::try_from(i).unwrap(), bitmask);
                 match_state.update(event);
                 count_state.update(event);
             }
@@ -828,7 +888,7 @@ mod proptests {
             let mut state = SequenceState::new();
             state.set_pattern("(?1)");
             for i in 0..num_events {
-                state.update(Event::new(i as i64, 0u32)); // all conditions false
+                state.update(Event::new(i64::try_from(i).unwrap(), 0u32)); // all conditions false
             }
             // `update` drops events no `(?N)` step can use, so none are kept
             // and nothing can match.
@@ -849,7 +909,7 @@ mod proptests {
             state.set_pattern(&pattern);
             for i in 0..num_events {
                 let bitmask = 1u32 << cond_idx;
-                state.update(Event::new(i as i64, bitmask));
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask));
             }
             // Should match since all events satisfy the condition
             let matched = state.finalize_match().unwrap();
@@ -884,7 +944,7 @@ mod proptests {
             let mut state = SequenceState::new();
             state.set_pattern("(?32)");
             for i in 0..num_events {
-                state.update(Event::new(i as i64, 1u32)); // only bit 0
+                state.update(Event::new(i64::try_from(i).unwrap(), 1u32)); // only bit 0
             }
             let matched = state.finalize_match().unwrap();
             prop_assert!(!matched);

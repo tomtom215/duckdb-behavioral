@@ -6,7 +6,11 @@
 //! Measures update + finalize throughput at multiple input sizes.
 //! Uses `finalize_events()` which returns `Vec<i64>` of matched
 //! condition timestamps (pattern `(?1).*(?2).*(?3)`, the linear fast path).
-#![allow(missing_docs, clippy::cast_possible_truncation)]
+#![allow(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    reason = "Criterion benchmark harness uses small benchmark sizes"
+)]
 
 use behavioral::common::event::Event;
 use behavioral::sequence::SequenceState;
@@ -22,7 +26,7 @@ fn make_sequence_events(num_events: usize, num_conditions: usize) -> Vec<Event> 
             } else {
                 0u32
             };
-            Event::new((i as i64) * 1_000_000, bitmask)
+            Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask)
         })
         .collect()
 }
@@ -71,7 +75,7 @@ fn bench_sequence_match_events_combine(c: &mut Criterion) {
                     let mut s = SequenceState::new();
                     s.set_pattern("(?1).*(?2).*(?3)");
                     let bitmask = 1u32 << (i % 3);
-                    s.update(Event::new((i as i64) * 1_000_000, bitmask));
+                    s.update(Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask));
                     s
                 })
                 .collect();

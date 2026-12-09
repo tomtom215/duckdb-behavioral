@@ -123,7 +123,7 @@ for f in $(find .github -name '*.yml' -o -name '*.yaml' | sort) description.yml;
 done
 
 # TOML files
-for f in Cargo.toml fuzz/Cargo.toml deny.toml rust-toolchain.toml; do
+for f in Cargo.toml fuzz/Cargo.toml deny.toml fuzz/deny.toml rust-toolchain.toml; do
     [ -f "$f" ] && add_header_hash "$f"
 done
 

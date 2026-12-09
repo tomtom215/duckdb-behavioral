@@ -13,7 +13,7 @@ sessionize(timestamp TIMESTAMP, gap INTERVAL) -> BIGINT
 
 | Parameter | Type | Description |
 |---|---|---|
-| `timestamp` | `TIMESTAMP` or `TIMESTAMPTZ` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `gap` | `INTERVAL` | Maximum allowed inactivity gap between events in the same session |
 
 **Returns:** `BIGINT` -- the session ID (1-indexed, monotonically increasing within each partition).
@@ -52,7 +52,11 @@ FROM events;
 - A gap exactly equal to the threshold does **not** start a new session; the gap
   must strictly exceed the threshold.
 - The threshold may differ per row: each row is compared with its own gap.
-- Gaps touching DuckDB's `±infinity` timestamps are computed exactly.
+- Gaps touching DuckDB's `±infinity` timestamp sentinels (`i64::MIN + 1` /
+  `i64::MAX` ticks in microseconds or nanoseconds) are computed in unsigned
+  64-bit arithmetic without signed wrap-around (`infinity - infinity = 0`,
+  finite-to-`±infinity` uses the sentinel tick distance, and huge `INTERVAL`
+  gaps saturate cleanly when scaled to nanoseconds).
 - A row whose timestamp is below the previous row's in the same window raises
   an error; order ascending. Equal timestamps are fine.
 
@@ -78,30 +82,32 @@ silently sessionizing with a zero threshold:
   day/hour/minute/second units (e.g. `INTERVAL '30 minutes'`)
 - **Negative gap** — the gap must be non-negative
 
-With a frame ending at the current row (the default), a `NULL` timestamp
-produces a `NULL` session ID for that row. The rule follows the frame's last
-row, so with a frame that ends elsewhere it applies to that row instead: over
-`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` with the `NULL`
-timestamps sorted last (`NULLS LAST`) every row of the partition is `NULL`, and
-sorted first every row, the `NULL` ones too, gets the last session's ID. Keep
-`NULL` timestamps out of such windows (`WHERE ts IS NOT NULL`). A row whose gap
-is `NULL` is left out of the session chain and receives the current session ID
-(`NULL` if no earlier row counted).
+With a frame ending at the current row (the default), a `NULL` timestamp or a
+`NULL` gap produces a `NULL` session ID for that row (without advancing or
+corrupting the session chain for subsequent non-`NULL` rows). The rule follows
+the frame's last row, so with a frame that ends elsewhere it applies to that
+row instead: over `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`
+with `NULL` rows sorted last (`NULLS LAST`) every row of the partition is
+`NULL`, and sorted first every row gets the last session's ID. Keep `NULL`
+timestamps and gaps out of such windows (`WHERE ts IS NOT NULL`). Non-`NULL`
+gaps on `NULL`-timestamp rows are still validated (month-based or negative gaps
+raise an error).
 
 
 ### Timestamp types
 
-`TIMESTAMP` and `TIMESTAMPTZ` are both accepted and read as microseconds since
-the epoch; for `TIMESTAMPTZ` that is the instant itself, independent of the
-session time zone. Casting `TIMESTAMPTZ` to `TIMESTAMP` instead converts to
-local time, which can reorder events around a daylight-saving change.
-`TIMESTAMP_S`, `TIMESTAMP_MS` and `DATE` are cast to `TIMESTAMP` implicitly.
-`TIMESTAMP_NS` is too, converted to microseconds by DuckDB's cast (truncated
-up to 1.5.6, rounded to the nearest microsecond in 2.0.0): events less than a
-microsecond apart can become ties.
-`TIMESTAMPTZ_NS`, the type DuckDB 2.0.0 added, has no implicit cast to either
-and is a binder error as it stands: write `ts::TIMESTAMPTZ`, which 2.0.0 rounds
-to the nearest microsecond.
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
+(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+
+- `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
+- `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
+  preserving exact sub-microsecond precision (`INTERVAL` gaps are scaled from
+  microseconds to nanoseconds with saturating `u64` arithmetic).
+- For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
+  independent of the session time zone (casting to naive `TIMESTAMP` instead
+  converts to local time, which can reorder events around a daylight-saving
+  change).
+- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 

@@ -40,10 +40,9 @@ updates:
       prefix: "ci"
       include: "scope"
 
-  # Keep Rust (Cargo) dependencies up to date. libduckdb-sys, duckdb and
-  # quack-rs are pinned with `=`: they move together with the DuckDB release
-  # the bindings are generated from, so review those PRs against CLAUDE.md
-  # "Updating DuckDB version".
+  # Keep Rust (Cargo) dependencies up to date. libduckdb-sys and quack-rs move
+  # together with the DuckDB minor release the bindings target, so review those
+  # PRs against CLAUDE.md "Updating DuckDB version".
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
@@ -83,6 +82,13 @@ updates:
       day: "monday"
     cooldown:
       default-days: 7
+    # Root crate dependencies flow through the path dependency and are managed
+    # by the root Cargo.toml / Cargo.lock entry; ignoring them here avoids
+    # duplicate fuzz-only PRs that diverge from the root lockfile.
+    ignore:
+      - dependency-name: "libduckdb-sys"
+      - dependency-name: "quack-rs"
+      - dependency-name: "smallvec"
     groups:
       fuzz:
         patterns: ["*"]

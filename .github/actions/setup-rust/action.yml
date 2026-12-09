@@ -79,7 +79,7 @@ runs:
       shell: bash
       run: |
         [ -d target ] || exit 0
-        if ! find target -path '*/duckdb-download/*/*/libduckdb.*' -print -quit | grep -q .; then
+        if ! find target \( -path '*/duckdb-download/*/*/libduckdb.*' -o -path '*/duckdb-download/*/*/duckdb.dll' \) -print -quit | grep -q .; then
           find target -maxdepth 4 \
             \( -path '*/build/libduckdb-sys-*' -o -path '*/.fingerprint/libduckdb-sys-*' \) \
             -prune -exec rm -rf {} +

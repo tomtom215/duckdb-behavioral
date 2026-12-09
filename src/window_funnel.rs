@@ -47,6 +47,7 @@
 //!   predecessor is skipped instead of stopping the scan.
 
 use crate::common::event::{Event, sort_events};
+use crate::common::timestamp::TimestampUnit;
 
 /// Funnel matching mode as a bitmask, controlling how strictly the event
 /// sequence is enforced.
@@ -249,13 +250,14 @@ impl PathStore for NoPath {
     }
 }
 
-/// The timestamp at which each step was reached.
+/// The timestamp at which each step was reached, sized to the smallest bucket
+/// (`4`, `8`, `16`, or `32`) that fits `steps`.
 #[derive(Debug, Clone, Copy)]
-struct StepPath([i64; MAX_STEPS]);
+struct StepPath<const N: usize>([i64; N]);
 
-impl PathStore for StepPath {
+impl<const N: usize> PathStore for StepPath<N> {
     fn start(ts: i64) -> Self {
-        let mut path = [0; MAX_STEPS];
+        let mut path = [0; N];
         path[0] = ts;
         Self(path)
     }
@@ -345,10 +347,12 @@ impl<P: PathStore> Level<P> {
 struct Stop;
 
 /// Mutable scan state shared by both per-timestamp-group evaluators.
-struct Scan<P> {
-    /// One entry per possible step; only the first `steps` are used (a fixed
-    /// array: finalize runs once per group, so it should not allocate).
-    levels: [Level<P>; MAX_STEPS],
+struct Scan<P, const N: usize> {
+    /// One entry per possible step in this bucket (`N` in `{4, 8, 16, 32}`);
+    /// only the first `steps` are used (a fixed stack array: finalize runs
+    /// once per group, so it avoids heap allocation and shrinks per-group
+    /// stack zeroing for typical 1–4 step funnels).
+    levels: [Level<P>; N],
     /// Bit `i` set when `levels[i].cur` may be set (rolled at the next group).
     dirty: u32,
     /// An entry (condition 1) event has been seen.
@@ -361,13 +365,13 @@ struct Scan<P> {
     strict_increase: bool,
 }
 
-impl<P: PathStore> Scan<P> {
+impl<P: PathStore, const N: usize> Scan<P, N> {
     /// `ts` is within the window opened at `first`. Events are sorted, so
     /// `ts >= first` and the gap, even spanning `DuckDB`'s ±infinity
     /// timestamps, fits in `u64`; `wrapping_sub` reinterpreted as `u64` is
     /// exactly that gap.
     const fn in_window(&self, ts: i64, first: i64) -> bool {
-        ts.wrapping_sub(first) as u64 <= self.window
+        ts.wrapping_sub(first).cast_unsigned() <= self.window
     }
 
     fn offer(&mut self, level: usize, chain: &Chain<P>) {
@@ -388,7 +392,10 @@ impl<P: PathStore> Scan<P> {
     /// Number of levels reached and the latest-entry chain at the highest.
     /// Levels are reached in order, so the set ones form a prefix.
     fn result(&self) -> (usize, Option<Chain<P>>) {
-        let reached = self.levels.iter().take_while(|l| l.is_set()).count();
+        let reached = self.levels[..self.steps]
+            .iter()
+            .take_while(|l| l.is_set())
+            .count();
         let chain = reached
             .checked_sub(1)
             .and_then(|top| self.levels[top].best());
@@ -444,6 +451,9 @@ impl<P: PathStore> Scan<P> {
             if idx == 0 {
                 self.offer(0, &Chain::start(ts));
                 self.first_event = true;
+                if self.steps == 1 {
+                    return Err(Stop);
+                }
                 continue;
             }
             // Identical entries repeat the same effect, except that a second
@@ -484,14 +494,17 @@ impl<P: PathStore> Scan<P> {
     /// at most 32 steps. Same-timestamp events are visited in
     /// `(timestamp, conditions)` order, so the answer does not depend on the
     /// order rows arrive in (`ClickHouse`'s does).
-    fn group_once(&mut self, group: &[Event], ts: i64) -> Result<(), Stop> {
+    fn group_once(&mut self, group: &[Event], ts: i64, matcher: &mut Matcher) -> Result<(), Stop> {
         self.no_condition_rows(group)?;
-        let mut matcher = Matcher::new(group, self.steps);
+        matcher.reset(group, self.steps);
         for idx in 0..self.steps {
             if idx == 0 {
                 if group.iter().any(|e| e.condition(0)) {
                     self.offer(0, &Chain::start(ts));
                     self.first_event = true;
+                    if self.steps == 1 {
+                        return Err(Stop);
+                    }
                 }
                 continue;
             }
@@ -506,9 +519,9 @@ impl<P: PathStore> Scan<P> {
                     continue;
                 }
                 let extended = if matcher.is_candidate(u) {
-                    self.extend_once(&mut matcher, idx, u, ts)
+                    self.extend_once(matcher, idx, u, ts)
                 } else {
-                    *shared.get_or_insert_with(|| self.extend_once(&mut matcher, idx, u, ts))
+                    *shared.get_or_insert_with(|| self.extend_once(matcher, idx, u, ts))
                 };
                 if let Some(chain) = extended {
                     self.offer(idx, &chain);
@@ -572,6 +585,9 @@ impl<P: PathStore> Scan<P> {
 /// number of conditions rather than the group size; keying on the event's
 /// index instead made 31 overlapping conditions over 32 simultaneous events
 /// 60 times slower than the other modes.
+///
+/// Reuses all scratch allocations across timestamp groups within one
+/// `finalize()` call via [`Self::reset`].
 struct Matcher {
     /// Number of events in the group.
     group_len: usize,
@@ -581,42 +597,64 @@ struct Matcher {
     /// Per event, its condition bitmask (the cache key uses it).
     masks: Vec<u32>,
     cache: std::collections::HashMap<u64, bool, BuildPackedKeyHasher>,
+    /// Reusable Kuhn augmenting-path scratch buffers.
+    owner: Vec<(usize, usize)>,
+    seen: Vec<usize>,
 }
 
 impl Matcher {
+    fn empty() -> Self {
+        Self {
+            group_len: 0,
+            candidates: Vec::new(),
+            candidate_steps: Vec::new(),
+            masks: Vec::new(),
+            cache: std::collections::HashMap::default(),
+            owner: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
     fn new(group: &[Event], steps: usize) -> Self {
+        let mut matcher = Self::empty();
+        matcher.reset(group, steps);
+        matcher
+    }
+
+    fn reset(&mut self, group: &[Event], steps: usize) {
+        self.group_len = group.len();
         // A one-event group never needs a matching (see
         // `distinct_events_exist`), so it skips building the candidates.
         if group.len() < 2 {
-            return Self {
-                group_len: group.len(),
-                candidates: Vec::new(),
-                candidate_steps: Vec::new(),
-                masks: Vec::new(),
-                cache: std::collections::HashMap::default(),
-            };
+            self.candidate_steps.clear();
+            return;
         }
-        let candidates: Vec<Vec<usize>> = (0..steps)
-            .map(|step| {
-                (0..group.len())
-                    .filter(|&e| group[e].condition(step))
-                    .take(steps + 1)
-                    .collect()
-            })
-            .collect();
-        let mut candidate_steps = vec![0u64; group.len()];
-        for (step, events) in candidates.iter().enumerate() {
-            for &e in events {
-                candidate_steps[e] |= 1 << step;
+        if self.candidates.len() < steps {
+            self.candidates.resize_with(steps, Vec::new);
+        }
+        let limit = steps + 1;
+        for (step, cand) in self.candidates.iter_mut().take(steps).enumerate() {
+            cand.clear();
+            for (e, event) in group.iter().enumerate() {
+                if event.condition(step) {
+                    cand.push(e);
+                    if cand.len() == limit {
+                        break;
+                    }
+                }
             }
         }
-        Self {
-            group_len: group.len(),
-            candidates,
-            candidate_steps,
-            masks: group.iter().map(|e| e.conditions).collect(),
-            cache: std::collections::HashMap::default(),
+        self.candidate_steps.clear();
+        self.candidate_steps.resize(group.len(), 0u64);
+        for (step, events) in self.candidates.iter().take(steps).enumerate() {
+            for &e in events {
+                self.candidate_steps[e] |= 1 << step;
+            }
         }
+        self.masks.clear();
+        self.masks.extend(group.iter().map(|e| e.conditions));
+        self.cache.clear();
     }
 
     /// Whether event `e` is a kept candidate of some step. Events that are
@@ -646,13 +684,23 @@ impl Matcher {
         if let Some(&known) = self.cache.get(&key) {
             return known;
         }
-        let answer = Self::matching_exists(&self.candidates[lo..hi], exclude);
+        let answer = Self::matching_exists(
+            &self.candidates[lo..hi],
+            exclude,
+            &mut self.owner,
+            &mut self.seen,
+        );
         self.cache.insert(key, answer);
         answer
     }
 
     /// Kuhn's augmenting-path bipartite matching of steps to events.
-    fn matching_exists(candidates: &[Vec<usize>], exclude: usize) -> bool {
+    fn matching_exists(
+        candidates: &[Vec<usize>],
+        exclude: usize,
+        owner: &mut Vec<(usize, usize)>,
+        seen: &mut Vec<usize>,
+    ) -> bool {
         fn augment(
             step: usize,
             candidates: &[Vec<usize>],
@@ -683,11 +731,10 @@ impl Matcher {
             false
         }
 
-        let mut owner: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
-        let mut seen = Vec::new();
+        owner.clear();
         (0..candidates.len()).all(|step| {
             seen.clear();
-            augment(step, candidates, exclude, &mut owner, &mut seen)
+            augment(step, candidates, exclude, owner, seen)
         })
     }
 }
@@ -739,6 +786,10 @@ pub struct WindowFunnelState {
     pub window_set: bool,
     /// Whether `mode` came from a row's non-`NULL` mode argument.
     pub mode_set: bool,
+    /// Unit of timestamps stored in [`events`](Self::events) (`Micros` for
+    /// `TIMESTAMP`/`TIMESTAMPTZ`, `Nanos` for `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`).
+    /// Fits in the existing trailing struct padding (0 extra bytes).
+    pub timestamp_unit: TimestampUnit,
 }
 
 impl WindowFunnelState {
@@ -752,6 +803,7 @@ impl WindowFunnelState {
             mode: FunnelMode::DEFAULT,
             window_set: false,
             mode_set: false,
+            timestamp_unit: TimestampUnit::Micros,
         }
     }
 
@@ -816,12 +868,21 @@ impl WindowFunnelState {
             self.mode = other.mode;
             self.mode_set = other.mode_set;
         }
+        self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
     }
 
     /// Computes the number of funnel steps reached (0..=`num_conditions`).
     #[must_use]
     pub fn finalize(&mut self) -> i64 {
-        self.evaluate::<NoPath>().0 as i64
+        let steps = self.num_conditions.min(MAX_STEPS);
+        let reached = match steps {
+            0 => 0,
+            1..=4 => self.evaluate::<NoPath, 4>().0,
+            5..=8 => self.evaluate::<NoPath, 8>().0,
+            9..=16 => self.evaluate::<NoPath, 16>().0,
+            _ => self.evaluate::<NoPath, MAX_STEPS>().0,
+        };
+        i64::try_from(reached).unwrap_or(0)
     }
 
     /// Computes the step timestamps of the chain that reached the most steps.
@@ -836,7 +897,18 @@ impl WindowFunnelState {
     /// entry condition matches.
     #[must_use]
     pub fn finalize_events(&mut self) -> Vec<i64> {
-        match self.evaluate::<StepPath>() {
+        let steps = self.num_conditions.min(MAX_STEPS);
+        match steps {
+            0 => Vec::new(),
+            1..=4 => self.evaluate_events::<4>(),
+            5..=8 => self.evaluate_events::<8>(),
+            9..=16 => self.evaluate_events::<16>(),
+            _ => self.evaluate_events::<MAX_STEPS>(),
+        }
+    }
+
+    fn evaluate_events<const N: usize>(&mut self) -> Vec<i64> {
+        match self.evaluate::<StepPath<N>, N>() {
             (reached, Some(chain)) => chain.path.steps(reached),
             (_, None) => Vec::new(),
         }
@@ -854,7 +926,7 @@ impl WindowFunnelState {
     ///
     /// Time: O(n log n) for the sort, then O(n * k) for the scan, plus a
     /// bounded matching per same-timestamp entry under `strict_once`.
-    fn evaluate<P: PathStore>(&mut self) -> (usize, Option<Chain<P>>) {
+    fn evaluate<P: PathStore, const N: usize>(&mut self) -> (usize, Option<Chain<P>>) {
         let steps = self.num_conditions.min(MAX_STEPS);
         if self.events.is_empty() || steps == 0 {
             return (0, None);
@@ -862,19 +934,20 @@ impl WindowFunnelState {
         sort_events(&mut self.events);
 
         let mode = self.mode;
-        // The SQL layer rejects a negative window; a negative field here would
-        // become a huge unsigned window below.
-        debug_assert!(self.window_size_us >= 0, "negative window");
-        let mut scan = Scan {
-            levels: [Level::EMPTY; MAX_STEPS],
+        // The SQL layer rejects negative windows; direct Rust callers setting a
+        // negative `window_size_us` clamp safely to 0 instead of wrapping to
+        // `u64::MAX` (CORR-4).
+        let mut scan = Scan::<P, N> {
+            levels: [Level::EMPTY; N],
             dirty: 0,
             first_event: false,
-            window: self.window_size_us as u64,
+            window: self.timestamp_unit.micros_to_ticks_u64(self.window_size_us),
             steps,
             mode,
             strict_increase: mode.has(FunnelMode::STRICT_INCREASE)
                 || mode.has(FunnelMode::TIMESTAMP_DEDUP),
         };
+        let mut matcher = Matcher::empty();
 
         for group in self
             .events
@@ -883,7 +956,7 @@ impl WindowFunnelState {
             let ts = group[0].timestamp_us;
             scan.roll();
             let outcome = if mode.has(FunnelMode::STRICT_ONCE) {
-                scan.group_once(group, ts)
+                scan.group_once(group, ts, &mut matcher)
             } else {
                 scan.group_any(group, ts)
             };
@@ -985,6 +1058,73 @@ mod tests {
     }
 
     #[test]
+    fn test_nanos_submicrosecond_strict_increase_and_window_boundary() {
+        // 1 ns vs 400 ns under strict_increase must reach step 2 (not collapse to 1).
+        let mut state = WindowFunnelState::new();
+        state.timestamp_unit = TimestampUnit::Nanos;
+        state.window_size_us = 1; // 1_000 ns
+        state.window_set = true;
+        state.mode = FunnelMode::STRICT_INCREASE;
+        state.mode_set = true;
+        state.update(make_event(1, &[true, false]), 2);
+        state.update(make_event(400, &[false, true]), 2);
+        assert_eq!(state.finalize(), 2);
+        assert_eq!(state.finalize_events(), vec![1, 400]);
+
+        // Exact same nanosecond fails strict_increase.
+        let mut tie = WindowFunnelState::new();
+        tie.timestamp_unit = TimestampUnit::Nanos;
+        tie.window_size_us = 1;
+        tie.mode = FunnelMode::STRICT_INCREASE;
+        tie.update(make_event(400, &[true, false]), 2);
+        tie.update(make_event(400, &[false, true]), 2);
+        assert_eq!(tie.finalize(), 1);
+        assert_eq!(tie.finalize_events(), vec![400]);
+
+        // Exact window boundary: 1_000 ns inclusive, 1_001 ns expired.
+        let mut boundary = WindowFunnelState::new();
+        boundary.timestamp_unit = TimestampUnit::Nanos;
+        boundary.window_size_us = 1; // 1_000 ns
+        boundary.update(make_event(1, &[true, false]), 2);
+        boundary.update(make_event(1_001, &[false, true]), 2);
+        assert_eq!(boundary.finalize(), 2);
+
+        let mut expired = WindowFunnelState::new();
+        expired.timestamp_unit = TimestampUnit::Nanos;
+        expired.window_size_us = 1; // 1_000 ns
+        expired.update(make_event(1, &[true, false]), 2);
+        expired.update(make_event(1_002, &[false, true]), 2);
+        assert_eq!(expired.finalize(), 1);
+    }
+
+    #[test]
+    fn test_nanos_large_window_and_combine_into_fresh_target() {
+        use crate::common::timestamp::MICROS_PER_DAY;
+
+        // 300-year window (> i64::MAX ns, fits in u64 ns) across signed epoch
+        // boundary propagated into a fresh target.
+        let mut source = WindowFunnelState::new();
+        source.timestamp_unit = TimestampUnit::Nanos;
+        source.window_size_us = 109_500 * MICROS_PER_DAY;
+        source.window_set = true;
+        source.update(make_event(-4_000_000_000_000_000_000, &[true, false]), 2);
+        source.update(make_event(4_000_000_000_000_000_000, &[false, true]), 2);
+
+        let mut fresh = WindowFunnelState::new();
+        fresh.combine_in_place(&source);
+        assert_eq!(fresh.timestamp_unit, TimestampUnit::Nanos);
+        assert_eq!(fresh.finalize(), 2);
+
+        // 1_000_000-day window (> u64::MAX ns): saturates cleanly across full i64 span.
+        let mut huge = WindowFunnelState::new();
+        huge.timestamp_unit = TimestampUnit::Nanos;
+        huge.window_size_us = 1_000_000 * MICROS_PER_DAY;
+        huge.update(make_event(i64::MIN, &[true, false]), 2);
+        huge.update(make_event(i64::MAX, &[false, true]), 2);
+        assert_eq!(huge.finalize(), 2);
+    }
+
+    #[test]
     fn test_all_conditions_same_row() {
         let mut state = WindowFunnelState::new();
         state.window_size_us = 3_600_000_000;
@@ -1042,9 +1182,9 @@ mod tests {
         for i in 0..n {
             let mut conds = vec![false; n];
             conds[i] = true;
-            state.update(make_event((i as i64) * 1_000_000, &conds), n);
+            state.update(make_event(i64::try_from(i).unwrap() * 1_000_000, &conds), n);
         }
-        assert_eq!(state.finalize(), n as i64);
+        assert_eq!(state.finalize(), i64::try_from(n).unwrap());
     }
 
     // --- StrictOrder mode tests ---
@@ -1974,11 +2114,11 @@ mod proptests {
             state.window_size_us = i64::MAX;
             for i in 0..num_events {
                 let bitmask = 1u32 << (i % num_conditions);
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
             prop_assert!(result >= 0);
-            prop_assert!(result <= num_conditions as i64);
+            prop_assert!(result <= i64::try_from(num_conditions).unwrap());
         }
 
         #[test]
@@ -2000,10 +2140,10 @@ mod proptests {
             state.window_size_us = window_us;
             for i in 0..num_conditions {
                 let bitmask = 1u32 << i;
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
-            prop_assert_eq!(result, num_conditions as i64);
+            prop_assert_eq!(result, i64::try_from(num_conditions).unwrap());
         }
 
         // --- 32-condition property tests ---
@@ -2017,11 +2157,11 @@ mod proptests {
             state.window_size_us = i64::MAX;
             for i in 0..num_events {
                 let bitmask = 1u32 << (i % num_conditions);
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
             prop_assert!(result >= 0);
-            prop_assert!(result <= num_conditions as i64);
+            prop_assert!(result <= i64::try_from(num_conditions).unwrap());
         }
 
         #[test]
@@ -2033,10 +2173,10 @@ mod proptests {
             state.window_size_us = i64::MAX;
             for i in 0..num_conditions {
                 let bitmask = 1u32 << i;
-                state.update(Event::new(i as i64, bitmask), num_conditions);
+                state.update(Event::new(i64::try_from(i).unwrap(), bitmask), num_conditions);
             }
             let result = state.finalize();
-            prop_assert_eq!(result, num_conditions as i64);
+            prop_assert_eq!(result, i64::try_from(num_conditions).unwrap());
         }
 
     }
@@ -2255,11 +2395,52 @@ mod finalize_events_tests {
             let steps = a.finalize();
             let timestamps = b.finalize_events();
             assert_eq!(
-                timestamps.len() as i64,
+                i64::try_from(timestamps.len()).unwrap(),
                 steps,
                 "scenario {idx}: length must equal finalize() step count"
             );
         }
+    }
+
+    #[test]
+    fn single_step_funnel_stops_at_first_match_in_every_mode() {
+        // CORR-2 regression: a 1-step funnel completes on the first matching
+        // event, so `finalize_events` must return the FIRST matching timestamp
+        // (not the last) across all modes.
+        let modes = [
+            FunnelMode::DEFAULT,
+            FunnelMode::STRICT_DEDUPLICATION,
+            FunnelMode::STRICT_ORDER,
+            FunnelMode::STRICT_INCREASE,
+            FunnelMode::TIMESTAMP_DEDUP,
+            FunnelMode::STRICT_ONCE,
+            FunnelMode::STRICT_ORDER.with(FunnelMode::ALLOW_REENTRY),
+        ];
+        for mode in modes {
+            let mut state = state_with(
+                3_600_000_000,
+                mode,
+                &[
+                    (0, &[false]),
+                    (1_000_000, &[true]),
+                    (2_000_000, &[true]),
+                    (3_000_000, &[true]),
+                ],
+            );
+            assert_eq!(state.finalize(), 1, "mode {mode}");
+            assert_eq!(state.finalize_events(), vec![1_000_000], "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn negative_window_does_not_wrap_to_u64_max() {
+        // CORR-4: direct Rust callers setting a negative `window_size_us` must
+        // get a 0-length window rather than wrapping to `u64::MAX`.
+        let mut state = WindowFunnelState::new();
+        state.window_size_us = -1;
+        state.update(make_event(0, &[true, false]), 2);
+        state.update(make_event(10_000_000, &[false, true]), 2);
+        assert_eq!(state.finalize(), 1);
     }
 }
 

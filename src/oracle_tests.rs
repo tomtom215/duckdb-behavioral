@@ -52,7 +52,7 @@ impl Rng {
         if n == 0 {
             0
         } else {
-            (self.next() % n as u64) as usize
+            usize::try_from(self.next() % n as u64).unwrap()
         }
     }
 
@@ -95,7 +95,10 @@ struct RefChain {
 /// `FunnelMode::STRICT_DEDUPLICATION` (SQL `'strict_deduplication'`); `increase` is either
 /// of the two increasing-timestamp flags, which behave alike.
 #[derive(Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)] // one bool per mode switch, by design
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one boolean field per independent FunnelMode switch in the reference oracle"
+)]
 struct Flags {
     dedup: bool,
     order: bool,
@@ -159,6 +162,9 @@ fn funnel_reference(
                         path: vec![ts],
                     });
                     entered = true;
+                    if steps == 1 {
+                        return (1, levels[0].clone());
+                    }
                     continue;
                 }
                 if flags.dedup && !levels[c].is_empty() {
@@ -265,7 +271,7 @@ proptest! {
         let path = state.finalize_events();
 
         let (want, top) = funnel_reference(&events, steps, window, Flags::from_bits(mode));
-        prop_assert_eq!(reached, want as i64);
+        prop_assert_eq!(reached, i64::try_from(want).unwrap());
         prop_assert_eq!(path.len(), want);
         if want > 0 {
             let latest_entry = top.iter().map(|c| c.first).max().unwrap();
@@ -482,33 +488,40 @@ fn next_node_reference(
         .map(|&(ts, v, base_condition, conditions)| (ts, values[v], base_condition, conditions))
         .collect();
     sorted.sort();
-    let len = sorted.len() as i64;
+    let len = sorted.len();
     let anchor = match base {
         Base::Head => (len > 0 && sorted[0].2).then_some(0),
-        Base::Tail => (len > 0 && sorted[len as usize - 1].2).then(|| len - 1),
-        Base::FirstMatch => {
-            (0..len).find(|&i| sorted[i as usize].2 && sorted[i as usize].3 & 1 == 1)
-        }
+        Base::Tail => (len > 0 && sorted[len - 1].2).then(|| len - 1),
+        Base::FirstMatch => (0..len).find(|&i| sorted[i].2 && sorted[i].3 & 1 == 1),
         Base::LastMatch => (0..len)
             .rev()
-            .find(|&i| sorted[i as usize].2 && sorted[i as usize].3 & 1 == 1),
+            .find(|&i| sorted[i].2 && sorted[i].3 & 1 == 1),
     }?;
-    let step = if direction == Direction::Forward {
-        1
-    } else {
-        -1
-    };
-    for k in 0..i64::from(steps) {
-        let pos = anchor + step * k;
-        if pos < 0 || pos >= len || sorted[pos as usize].3 >> k & 1 == 0 {
-            return None;
+    let steps_usize = steps as usize;
+    match direction {
+        Direction::Forward => {
+            for k in 0..steps_usize {
+                let pos = anchor + k;
+                if pos >= len || (sorted[pos].3 >> k) & 1 == 0 {
+                    return None;
+                }
+            }
+            let next = anchor + steps_usize;
+            (next < len)
+                .then(|| sorted[next].1.map(str::to_owned))
+                .flatten()
+        }
+        Direction::Backward => {
+            for k in 0..steps_usize {
+                let pos = anchor.checked_sub(k)?;
+                if (sorted[pos].3 >> k) & 1 == 0 {
+                    return None;
+                }
+            }
+            let next = anchor.checked_sub(steps_usize)?;
+            sorted[next].1.map(str::to_owned)
         }
     }
-    let next = anchor + step * i64::from(steps);
-    if next < 0 || next >= len {
-        return None;
-    }
-    sorted[next as usize].1.map(str::to_owned)
 }
 
 proptest! {
@@ -600,7 +613,13 @@ proptest! {
         let mut rng = Rng(seed);
         let mut rows: Vec<(i64, i64)> = rows.into_iter().map(|(t, gap)| (t * 500_000, gap)).collect();
         rows.sort_by_key(|row| row.0);
-        let want = 1 + (1..rows.len()).filter(|&i| rows[i].0 - rows[i - 1].0 > rows[i].1).count() as i64;
+        let want = 1
+            + i64::try_from(
+                (1..rows.len())
+                    .filter(|&i| rows[i].0 - rows[i - 1].0 > rows[i].1)
+                    .count(),
+            )
+            .unwrap();
 
         let feed = |range: std::ops::Range<usize>| {
             let mut state = SessionizeBoundaryState::new();
@@ -627,5 +646,66 @@ proptest! {
             tree = SessionizeBoundaryState::new().combine(&tree);
         }
         prop_assert_eq!(tree.finalize(), want);
+    }
+}
+
+// ── nanosecond unit combine & reference invariance ───────────────────────
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    /// `window_funnel` in `TimestampUnit::Nanos` preserves sub-microsecond
+    /// ordering, exact `window_us * 1_000` nanosecond window bounds, and
+    /// propagates `TimestampUnit::Nanos` across arbitrary combine trees and
+    /// fresh default targets.
+    #[test]
+    fn nanos_funnel_matches_reference_and_combines(
+        steps in 1usize..=4,
+        raw in vec((0i64..4, 0i64..1000, 0u32..16), 0..10),
+        window_us in prop::sample::select(vec![0i64, 1, 2, 1_000_000, 2_000_000]),
+        mode in mode_bits(),
+        seed in any::<u64>(),
+    ) {
+        use crate::common::timestamp::TimestampUnit;
+        let mut rng = Rng(seed);
+        let mask = (1u32 << steps) - 1;
+        let events: Vec<Event> = raw
+            .into_iter()
+            .map(|(us, ns, c)| Event::new(us * 1_000 + ns, c & mask))
+            .collect();
+        let make = || {
+            let mut s = WindowFunnelState::new();
+            s.timestamp_unit = TimestampUnit::Nanos;
+            s.window_size_us = window_us;
+            s.window_set = true;
+            s.mode = FunnelMode::from_bits(mode);
+            s.mode_set = true;
+            s
+        };
+        let mut whole = make();
+        for &e in &events {
+            whole.update(e, steps);
+        }
+        let got_steps = whole.clone().finalize();
+        let got_path = whole.finalize_events();
+        let (want, _) = funnel_reference(&events, steps, window_us * 1_000, Flags::from_bits(mode));
+        prop_assert_eq!(got_steps, i64::try_from(want).unwrap());
+        prop_assert_eq!(got_path.len(), want);
+
+        let mut shuffled = events;
+        rng.shuffle(&mut shuffled);
+        let k = 1 + rng.below(3);
+        let mut parts: Vec<WindowFunnelState> = (0..k).map(|_| make()).collect();
+        for &e in &shuffled {
+            let p = rng.below(k);
+            parts[p].update(e, steps);
+        }
+        let mut tree = random_tree(&mut rng, parts, WindowFunnelState::combine_in_place);
+        let mut fresh = WindowFunnelState::new();
+        fresh.combine_in_place(&tree);
+        tree = fresh;
+        prop_assert_eq!(tree.timestamp_unit, TimestampUnit::Nanos);
+        prop_assert_eq!(tree.clone().finalize(), got_steps);
+        prop_assert_eq!(tree.finalize_events(), got_path);
     }
 }

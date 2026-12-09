@@ -10,7 +10,11 @@
 //! 1.6GB at 100M, requires ~3.2GB with Criterion clone per iteration).
 //!
 //! Uses Criterion with 100+ samples and 95% confidence intervals.
-#![allow(missing_docs, clippy::cast_possible_truncation)]
+#![allow(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    reason = "Criterion benchmark harness uses small benchmark sizes"
+)]
 
 use behavioral::common::event::Event;
 use behavioral::window_funnel::WindowFunnelState;
@@ -27,7 +31,7 @@ fn make_funnel_events(num_events: usize, num_conditions: usize) -> Vec<Event> {
             } else {
                 0u32
             };
-            Event::new((i as i64) * 1_000_000, bitmask)
+            Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask)
         })
         .collect()
 }
@@ -82,7 +86,10 @@ fn bench_window_funnel_combine(c: &mut Criterion) {
                     let mut s = WindowFunnelState::new();
                     s.window_size_us = 3_600_000_000;
                     let bitmask = 1u32 << (i % 5);
-                    s.update(Event::new((i as i64) * 1_000_000, bitmask), 5);
+                    s.update(
+                        Event::new(i64::try_from(i).unwrap() * 1_000_000, bitmask),
+                        5,
+                    );
                     s
                 })
                 .collect();

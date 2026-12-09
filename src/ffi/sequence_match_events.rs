@@ -12,9 +12,12 @@
 //! for LIST output.
 
 use super::sequence::{combine_impl, update_impl};
-use super::view::{Combine, Finalize, TimestampListKind, Update};
+use super::view::{Combine, FinalizeList, TimestampListKind, Update};
+use crate::common::timestamp::TimestampUnit;
 use crate::sequence::SequenceState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::{LogicalType, TypeId};
 
 /// Minimum number of boolean condition parameters for sequence functions.
@@ -27,7 +30,8 @@ const MAX_CONDITIONS: usize = crate::common::event::MAX_EVENT_CONDITIONS;
 
 /// Registers the `sequence_match_events` function with `DuckDB`.
 ///
-/// Signature: `sequence_match_events(VARCHAR, TIMESTAMP, BOOLEAN, BOOLEAN [, ...]) -> LIST(TIMESTAMP)`
+/// Signature: `sequence_match_events(VARCHAR, ts, BOOLEAN, BOOLEAN [, ...]) -> LIST(ts)`
+/// (where `ts` is `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS`).
 ///
 /// Returns an array of timestamps corresponding to each matched `(?N)` step in
 /// the pattern. When the full pattern never matches, the timestamps of the
@@ -37,14 +41,19 @@ const MAX_CONDITIONS: usize = crate::common::event::MAX_EVENT_CONDITIONS;
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_sequence_match_events(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
-    let mut builder = AggregateFunctionSetBuilder::new("sequence_match_events")
-        .returns_logical(LogicalType::list(TypeId::Timestamp));
-    // The same overloads for TIMESTAMP and TIMESTAMPTZ (both int64
-    // microseconds since the epoch, read identically).
-    for ts in super::TIMESTAMP_TYPES {
+pub fn register_sequence_match_events<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
+    let mut builder = AggregateFunctionSetBuilder::new("sequence_match_events");
+    // Register overloads for every supported timestamp type (TIMESTAMP,
+    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+); each
+    // overload returns LIST(ts).
+    for &ts in ts_types {
+        let update_fn = match super::timestamp_unit_for(ts) {
+            TimestampUnit::Micros => state_update as quack_rs::aggregate::UpdateFn,
+            TimestampUnit::Nanos => state_update_ns as quack_rs::aggregate::UpdateFn,
+        };
         builder = builder.overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
             let mut b = builder.param(TypeId::Varchar).param(ts);
             for _ in 0..n {
@@ -52,7 +61,7 @@ pub fn register_sequence_match_events(
             }
             b.returns_logical(LogicalType::list(ts))
                 .ffi_state::<SequenceState>()
-                .update(state_update)
+                .update(update_fn)
                 .combine(state_combine)
                 .finalize(state_finalize)
         });
@@ -68,12 +77,18 @@ pub fn register_sequence_match_events(
 // `Update::from_raw`, `Combine::from_raw` and `Finalize::from_raw` require, for
 // the aggregate registered in `register_sequence_match_events`:
 // `FfiState<SequenceState>` states, arguments (VARCHAR pattern,
-// TIMESTAMP | TIMESTAMPTZ, BOOLEAN...), and a `LIST(TIMESTAMP | TIMESTAMPTZ)`
-// result.
+// TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS, BOOLEAN...), and a
+// `LIST(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS)` result.
 quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, "sequence_match_events");
+    update_impl(call, TimestampUnit::Micros, "sequence_match_events");
+});
+
+quack_rs::aggregate_update_callback!(state_update_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampUnit::Nanos, "sequence_match_events");
 });
 
 quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, count| {
@@ -88,35 +103,39 @@ quack_rs::aggregate_combine_callback!(state_combine, |info, source, target, coun
 // pattern) aborts the query.
 quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, count, offset| {
     // SAFETY: see above.
-    let Finalize {
+    let FinalizeList {
         info,
         mut states,
         mut out,
     } = unsafe {
-        Finalize::<SequenceState, TimestampListKind>::from_raw(info, source, result, count, offset)
+        FinalizeList::<SequenceState, TimestampListKind>::from_raw(
+            info, source, result, count, offset,
+        )
     };
     for i in 0..out.count() {
-        let timestamps = match states.get_mut(i) {
-            None => Vec::new(),
-            Some(state) => match state.finalize_events() {
-                Ok(ts) => ts,
-                // A NULL pattern finalizes as an empty list.
-                Err(_) if state.pattern_str.is_none() => Vec::new(),
-                Err(e) => {
-                    info.set_error(&format!("sequence_match_events: {e}"));
-                    Vec::new()
-                }
-            },
+        let Some(state) = states.get_mut(i) else {
+            out.set_null(i);
+            continue;
         };
-        out.push(i, &timestamps);
+        match state.finalize_events() {
+            Ok(ts) => out.push(i, &ts),
+            // A NULL pattern finalizes as an empty list.
+            Err(_) if state.pattern_str.is_none() => out.push(i, &[]),
+            Err(e) => {
+                info.set_error(&format!("sequence_match_events: {e}"));
+                out.set_null(i);
+                return;
+            }
+        }
     }
+    out.finish(&info);
 });
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::common::event::Event;
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn test_sequence_events_empty_pattern() {
@@ -173,5 +192,20 @@ mod tests {
         assert!(state.pattern_str.is_some());
         let events = state.finalize_events().unwrap();
         assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn test_sequence_events_aggregate_with_combine_nanos() {
+        let mut state = AggregateTestHarness::<SequenceState>::aggregate_with_combine(
+            [Event::new(1, 0b01), Event::new(1_000_000_001, 0b10)],
+            |s, event| {
+                s.timestamp_unit = TimestampUnit::Nanos;
+                s.set_pattern("(?1)(?t>=1)(?2)");
+                s.update(event);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert_eq!(state.timestamp_unit, TimestampUnit::Nanos);
+        assert_eq!(state.finalize_events().unwrap(), vec![1, 1_000_000_001]);
     }
 }

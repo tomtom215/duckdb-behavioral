@@ -6,12 +6,15 @@
 //! `window_funnel_events` shares [`WindowFunnelState`] and the update/combine
 //! callbacks with `window_funnel` (see [`super::window_funnel`]) — it differs
 //! only in finalize, which returns the winning chain's step timestamps as
-//! `LIST(TIMESTAMP)` through [`super::view::Output`] instead of the step count.
+//! `LIST(TIMESTAMP)` through [`super::view::ListOutput`] instead of the step count.
 
-use super::view::{Combine, Finalize, TimestampListKind, Update};
+use super::view::{Combine, FinalizeList, TimestampListKind, Update};
 use super::window_funnel::{combine_impl, update_impl};
+use crate::common::timestamp::TimestampUnit;
 use crate::window_funnel::WindowFunnelState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
+use quack_rs::connection::Registrar;
+use quack_rs::error::ExtensionError;
 use quack_rs::types::{LogicalType, TypeId};
 
 /// Minimum number of boolean condition parameters for `window_funnel_events`.
@@ -23,10 +26,12 @@ const MAX_CONDITIONS: usize = crate::common::event::MAX_EVENT_CONDITIONS;
 // Note: AggregateState for WindowFunnelState is implemented in ffi/window_funnel.rs.
 
 /// Registers the `window_funnel_events` function with `DuckDB` as a function
-/// set with overloads for two signatures:
+/// set with overloads for two signatures per supported timestamp type `ts`
+/// (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and `TIMESTAMPTZ_NS` on
+/// `DuckDB` 2.0+):
 ///
-/// 1. Without mode: `window_funnel_events(INTERVAL, TIMESTAMP, BOOLEAN, BOOLEAN [, ...]) -> LIST(TIMESTAMP)`
-/// 2. With mode: `window_funnel_events(INTERVAL, VARCHAR, TIMESTAMP, BOOLEAN, BOOLEAN [, ...]) -> LIST(TIMESTAMP)`
+/// 1. Without mode: `window_funnel_events(INTERVAL, ts, BOOLEAN [, ...]) -> LIST(ts)`
+/// 2. With mode: `window_funnel_events(INTERVAL, VARCHAR, ts, BOOLEAN [, ...]) -> LIST(ts)`
 ///
 /// Returns the timestamps of each matched step of the best funnel chain — one
 /// timestamp per step reached by `window_funnel` with the same arguments.
@@ -35,16 +40,27 @@ const MAX_CONDITIONS: usize = crate::common::event::MAX_EVENT_CONDITIONS;
 /// # Errors
 ///
 /// Returns an error if function registration fails.
-pub fn register_window_funnel_events(
-    con: &impl quack_rs::connection::Registrar,
-) -> Result<(), quack_rs::error::ExtensionError> {
-    let mut builder = AggregateFunctionSetBuilder::new("window_funnel_events")
-        .returns_logical(LogicalType::list(TypeId::Timestamp));
-    // The same overloads for TIMESTAMP and TIMESTAMPTZ (both int64
-    // microseconds since the epoch, read identically).
-    for ts in super::TIMESTAMP_TYPES {
+pub fn register_window_funnel_events<R: Registrar>(
+    con: &R,
+    ts_types: &[TypeId],
+) -> Result<(), ExtensionError> {
+    let mut builder = AggregateFunctionSetBuilder::new("window_funnel_events");
+    // Register overloads for every supported timestamp type (TIMESTAMP,
+    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+); each
+    // overload returns LIST(ts).
+    for &ts in ts_types {
+        let (update_fn, update_with_mode_fn) = match super::timestamp_unit_for(ts) {
+            TimestampUnit::Micros => (
+                state_update as quack_rs::aggregate::UpdateFn,
+                state_update_with_mode as quack_rs::aggregate::UpdateFn,
+            ),
+            TimestampUnit::Nanos => (
+                state_update_ns as quack_rs::aggregate::UpdateFn,
+                state_update_with_mode_ns as quack_rs::aggregate::UpdateFn,
+            ),
+        };
         builder = builder
-            // Group 1: WITHOUT mode parameter: (INTERVAL, TIMESTAMP, BOOL×N)
+            // Group 1: WITHOUT mode parameter: (INTERVAL, ts, BOOL×N)
             .overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
                 let mut b = builder.param(TypeId::Interval).param(ts);
                 for _ in 0..n {
@@ -52,11 +68,11 @@ pub fn register_window_funnel_events(
                 }
                 b.returns_logical(LogicalType::list(ts))
                     .ffi_state::<WindowFunnelState>()
-                    .update(state_update)
+                    .update(update_fn)
                     .combine(events_combine)
                     .finalize(state_finalize)
             })
-            // Group 2: WITH mode parameter: (INTERVAL, VARCHAR, TIMESTAMP, BOOL×N)
+            // Group 2: WITH mode parameter: (INTERVAL, VARCHAR, ts, BOOL×N)
             .overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
                 let mut b = builder
                     .param(TypeId::Interval)
@@ -67,7 +83,7 @@ pub fn register_window_funnel_events(
                 }
                 b.returns_logical(LogicalType::list(ts))
                     .ffi_state::<WindowFunnelState>()
-                    .update(state_update_with_mode)
+                    .update(update_with_mode_fn)
                     .combine(events_combine)
                     .finalize(state_finalize)
             });
@@ -83,19 +99,33 @@ pub fn register_window_funnel_events(
 // `Update::from_raw`, `Combine::from_raw` and `Finalize::from_raw` require, for
 // the aggregate registered in `register_window_funnel_events`:
 // `FfiState<WindowFunnelState>` states, the columns each overload declares, and
-// a `LIST(TIMESTAMP | TIMESTAMPTZ)` result.
+// a `LIST(TIMESTAMP | TIMESTAMPTZ | TIMESTAMP_NS | TIMESTAMPTZ_NS)` result.
 quack_rs::aggregate_update_callback!(state_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
-    // No mode parameter: INTERVAL(0), TIMESTAMP(1), BOOLEAN(2..N)
-    update_impl(call, false, "window_funnel_events");
+    // No mode parameter: INTERVAL(0), TIMESTAMP|TIMESTAMPTZ(1), BOOLEAN(2..N)
+    update_impl(call, false, TimestampUnit::Micros, "window_funnel_events");
 });
 
 quack_rs::aggregate_update_callback!(state_update_with_mode, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
-    // With mode parameter: INTERVAL(0), VARCHAR(1), TIMESTAMP(2), BOOLEAN(3..N)
-    update_impl(call, true, "window_funnel_events");
+    // With mode parameter: INTERVAL(0), VARCHAR(1), TIMESTAMP|TIMESTAMPTZ(2), BOOLEAN(3..N)
+    update_impl(call, true, TimestampUnit::Micros, "window_funnel_events");
+});
+
+quack_rs::aggregate_update_callback!(state_update_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
+    // No mode parameter: INTERVAL(0), TIMESTAMP_NS|TIMESTAMPTZ_NS(1), BOOLEAN(2..N)
+    update_impl(call, false, TimestampUnit::Nanos, "window_funnel_events");
+});
+
+quack_rs::aggregate_update_callback!(state_update_with_mode_ns, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<WindowFunnelState>::from_raw(info, input, states) };
+    // With mode parameter: INTERVAL(0), VARCHAR(1), TIMESTAMP_NS|TIMESTAMPTZ_NS(2), BOOLEAN(3..N)
+    update_impl(call, true, TimestampUnit::Nanos, "window_funnel_events");
 });
 
 quack_rs::aggregate_combine_callback!(events_combine, |info, source, target, count| {
@@ -105,32 +135,33 @@ quack_rs::aggregate_combine_callback!(events_combine, |info, source, target, cou
 });
 
 // Each list entry is the winning chain's step timestamps; an empty list when
-// no entry condition matches (or the state pointer is null).
+// no entry condition matches, or NULL if state initialization failed.
 quack_rs::aggregate_finalize_callback!(state_finalize, |info, source, result, count, offset| {
     // SAFETY: see above.
-    let Finalize {
+    let FinalizeList {
+        info,
         mut states,
         mut out,
-        ..
     } = unsafe {
-        Finalize::<WindowFunnelState, TimestampListKind>::from_raw(
+        FinalizeList::<WindowFunnelState, TimestampListKind>::from_raw(
             info, source, result, count, offset,
         )
     };
     for i in 0..out.count() {
-        let timestamps = states
-            .get_mut(i)
-            .map(WindowFunnelState::finalize_events)
-            .unwrap_or_default();
-        out.push(i, &timestamps);
+        match states.get_mut(i) {
+            Some(state) => out.push(i, &state.finalize_events()),
+            None => out.set_null(i),
+        }
     }
+    out.finish(&info);
 });
 
 #[cfg(test)]
 mod tests {
     use crate::common::event::Event;
+    use crate::common::timestamp::TimestampUnit;
     use crate::window_funnel::{FunnelMode, WindowFunnelState};
-    use quack_rs::testing::AggregateTestHarness;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn test_funnel_events_combine_config_propagation() {
@@ -177,5 +208,22 @@ mod tests {
             state.finalize_events(),
             vec![1_000_000, 2_000_000, 3_000_000]
         );
+    }
+
+    #[test]
+    fn test_funnel_events_aggregate_with_combine_nanos() {
+        let mut state = AggregateTestHarness::<WindowFunnelState>::aggregate_with_combine(
+            [Event::new(1, 0b01), Event::new(400, 0b10)],
+            |s, e| {
+                s.timestamp_unit = TimestampUnit::Nanos;
+                s.window_size_us = 1; // 1_000 ns
+                s.window_set = true;
+                s.mode = FunnelMode::STRICT_INCREASE;
+                s.mode_set = true;
+                s.update(e, 2);
+            },
+            |src, tgt| tgt.combine_in_place(src),
+        );
+        assert_eq!(state.finalize_events(), vec![1, 400]);
     }
 }

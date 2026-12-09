@@ -6,7 +6,11 @@
 //! This benchmark measures only the sort phase of finalize, enabling attribution
 //! of improvements to sort vs algorithm components. Combined with the sequence
 //! and `window_funnel` benchmarks, enables Amdahl's Law analysis.
-#![allow(missing_docs, clippy::cast_possible_truncation)]
+#![allow(
+    missing_docs,
+    clippy::cast_possible_truncation,
+    reason = "Criterion benchmark harness uses small benchmark sizes"
+)]
 
 use behavioral::common::event::{Event, sort_events};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -17,8 +21,8 @@ fn make_random_events(num_events: usize) -> Vec<Event> {
     // to exercise the sort (not already-sorted fast path)
     (0..num_events)
         .map(|i| {
-            let base = (num_events - i) as i64;
-            let jitter = (i % 7) as i64;
+            let base = i64::try_from(num_events - i).unwrap();
+            let jitter = i64::try_from(i % 7).unwrap();
             let ts = base * 1_000_000 + jitter * 100;
             let bitmask = 1u32 << (i % 3);
             Event::new(ts, bitmask)
@@ -77,7 +81,7 @@ fn bench_sort_events_presorted(c: &mut Criterion) {
             // Already-sorted input — tests pdqsort's adaptive O(n) fast path
             let events: Vec<Event> = (0..n)
                 .map(|i| {
-                    let ts = (i as i64) * 1_000_000;
+                    let ts = i64::try_from(i).unwrap() * 1_000_000;
                     Event::new(ts, 1u32 << (i % 3))
                 })
                 .collect();

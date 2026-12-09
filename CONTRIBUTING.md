@@ -15,8 +15,8 @@ cargo build
 ./scripts/check.sh
 
 # Or run checks individually
-cargo test --lib                                     # 544 unit tests, no libduckdb needed
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features      # 544 unit + 35 integration + 1 doc-test
+cargo test --lib                                     # 585 unit tests, no libduckdb needed
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features      # 585 unit + 42 integration + 1 doc-test
 cargo clippy --all-targets --all-features            # Zero warnings required
 cargo fmt -- --check                                 # Format check
 ```
@@ -34,7 +34,7 @@ variable for you.
 - Rust 1.88+ (the project's MSRV)
 - A C toolchain/linker (gcc or clang)
 - Python 3 and `make` (for `make configure release`)
-- DuckDB CLI v1.3.2 or later for E2E testing (CI checks v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6, v2.0.0)
+- DuckDB CLI v1.3.2 or later for E2E testing (CI checks v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6, v2.0.0, v2.0.1)
 
 ## Key Principles
 
@@ -98,7 +98,7 @@ All checks must pass before submitting a PR:
 
 | Check | Command | What it validates |
 |---|---|---|
-| Tests | `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features` | 544 unit tests + 35 in-process integration tests + 1 doc-test |
+| Tests | `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features` | 585 unit tests + 42 in-process integration tests + 1 doc-test |
 | Lints | `cargo clippy --all-targets --all-features` | Zero warnings (pedantic + nursery + cargo) |
 | Format | `cargo fmt -- --check` | Code formatting |
 | Docs | `cargo doc --no-deps` | Documentation builds without warnings |

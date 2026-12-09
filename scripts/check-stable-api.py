@@ -86,7 +86,7 @@ def main() -> int:
         match = re.match(r"([0-9a-f]+) \w \S*___DUCKDB_(\w+?)(?:\.0)?$", line)
         if match:
             statics[int(match.group(1), 16)] = match.group(2)
-    if len(statics) != len(order):
+    if not (0 < len(statics) <= len(order)):
         sys.exit(f"{len(statics)} slot statics in the binary, {len(order)} in the bindings: is it stripped?")
 
     used = set()

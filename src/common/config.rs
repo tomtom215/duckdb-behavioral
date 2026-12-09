@@ -43,6 +43,29 @@ pub fn invalid_interval_message(function: &str, argument: &str, months: i32) -> 
     }
 }
 
+/// Static non-allocating out-of-memory error messages for FFI callbacks.
+///
+/// Using a static `&'static str` avoids calling `format!(...)` on the heap
+/// immediately after `try_reserve` failed due to memory exhaustion.
+#[must_use]
+pub const fn out_of_memory_static(function: &str) -> &'static str {
+    match function.as_bytes() {
+        b"window_funnel" => "window_funnel: out of memory while collecting events for one group",
+        b"window_funnel_events" => {
+            "window_funnel_events: out of memory while collecting events for one group"
+        }
+        b"sequence_match" => "sequence_match: out of memory while collecting events for one group",
+        b"sequence_count" => "sequence_count: out of memory while collecting events for one group",
+        b"sequence_match_events" => {
+            "sequence_match_events: out of memory while collecting events for one group"
+        }
+        b"sequence_next_node" => {
+            "sequence_next_node: out of memory while collecting events for one group"
+        }
+        _ => "behavioral: out of memory while collecting events for one group",
+    }
+}
+
 /// The error for an event buffer that could not grow.
 #[must_use]
 pub fn out_of_memory_message(function: &str, events: usize) -> String {
