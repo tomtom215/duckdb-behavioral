@@ -177,13 +177,13 @@ fn duckdb_major_version(db: &InMemoryDb) -> u32 {
 ///
 /// The counts are exact: each timestamp-taking function registers one overload
 /// per condition count and per supported timestamp type (`TIMESTAMP`,
-/// `TIMESTAMPTZ`, `TIMESTAMP_NS` on `DuckDB` 1.x; plus `TIMESTAMPTZ_NS` on
-/// `DuckDB` 2.0+), so a changed `overloads(range, ..)` bound or a dropped
-/// timestamp type moves a number.
+/// `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` on
+/// `DuckDB` 1.x; plus `TIMESTAMPTZ_NS` on `DuckDB` 2.0+), so a changed
+/// `overloads(range, ..)` bound or a dropped timestamp type moves a number.
 #[test]
 fn loads_and_registers_all_functions() {
     let db = load_extension();
-    let ts_types: i64 = if duckdb_major_version(&db) >= 2 { 4 } else { 3 };
+    let ts_types: i64 = if duckdb_major_version(&db) >= 2 { 7 } else { 6 };
     let expected: [(&str, i64); 9] = [
         ("sessionize", ts_types),                // 1 signature x ts_types
         ("retention", 31),                       // 2..=32 conditions
@@ -195,7 +195,7 @@ fn loads_and_registers_all_functions() {
         ("sequence_next_node", 32 * ts_types), // 1..=32 event conditions x ts_types
         ("behavioral_version", 1),
     ];
-    let expected_total = 32 + 254 * ts_types; // 794 on 1.x, 1048 on 2.0+
+    let expected_total = 32 + 254 * ts_types; // 1556 on 1.x, 1810 on 2.0+
     let mut total = 0;
     for (func, overloads) in expected {
         let count: i64 = db
@@ -829,7 +829,7 @@ fn window_funnel_as_windowed_aggregate() {
 /// `GROUP BY` result. `sessionize` is only required not to crash: its value
 /// depends on the row's place in the order, so it has no `GROUP BY` equivalent.
 ///
-/// The in-process `DuckDB` is the release `libduckdb-sys` links (2.0.0). The
+/// The in-process `DuckDB` is the release `libduckdb-sys` links (2.0.1). The
 /// shapes still crash 1.x releases, so the test runs only when the linked
 /// library is 2.x or later; `scripts/crash-shapes.sh` maps the older releases.
 #[test]
@@ -2082,8 +2082,9 @@ fn assert_timestamptz_ns_parity_and_parallel(db: &InMemoryDb) {
     assert_eq!(hash_for(1), hash_for(4));
 }
 
-/// Adding `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` overloads must not cause binder
-/// ambiguity for `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`, or typed `NULL`s.
+/// Native `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` overloads resolve
+/// unambiguously without casting to `TIMESTAMP_NS`, returning `TIMESTAMP[]`
+/// on `*_events` functions (100% `v0.11.0` compatibility).
 #[test]
 fn implicit_casts_from_date_and_coarser_timestamps_remain_unambiguous() {
     let db = load_extension();
@@ -2099,9 +2100,11 @@ fn implicit_casts_from_date_and_coarser_timestamps_remain_unambiguous() {
             .query_one(&format!(
                 "SELECT window_funnel(INTERVAL '2 days', {col}, ev = 'a', ev = 'b') = 2
                     AND len(window_funnel_events(INTERVAL '2 days', {col}, ev = 'a', ev = 'b')) = 2
+                    AND typeof(window_funnel_events(INTERVAL '2 days', {col}, ev = 'a', ev = 'b')) = 'TIMESTAMP[]'
                     AND sequence_match('(?1)(?2)', {col}, ev = 'a', ev = 'b')
                     AND sequence_count('(?1)(?2)', {col}, ev = 'a', ev = 'b') = 1
                     AND len(sequence_match_events('(?1)(?2)', {col}, ev = 'a', ev = 'b')) = 2
+                    AND typeof(sequence_match_events('(?1)(?2)', {col}, ev = 'a', ev = 'b')) = 'TIMESTAMP[]'
                     AND sequence_next_node('forward', 'head', {col}, ev, ev = 'a', ev = 'a') = 'b'
                  FROM coarse"
             ))
@@ -2114,6 +2117,274 @@ fn implicit_casts_from_date_and_coarser_timestamps_remain_unambiguous() {
             .unwrap_or_else(|e| panic!("sessionize({col}) failed binding: {e}"));
         assert_eq!(sess, 1, "sessionize({col})");
     }
+}
+
+/// P0-1 regression: `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` values outside
+/// `TIMESTAMP_NS`'s `[1677, 2262]` range (`1600`, `2300`, `9999`), plus
+/// `±infinity` sentinels, work natively across all 7 timestamp-taking functions
+/// and return `TIMESTAMP[]` on `*_events`, while finite out-of-`TIMESTAMP`
+/// dates raise a clear SQL error instead of overflowing.
+#[test]
+fn native_date_timestamp_s_and_ms_full_range_and_infinities() {
+    let db = load_extension();
+    db.execute_batch(
+        "CREATE TABLE wide_dates(d DATE, ev VARCHAR);
+         INSERT INTO wide_dates VALUES
+           (DATE '1600-01-01', 'a'),
+           (DATE '1600-01-02', 'b'),
+           (DATE '2300-01-01', 'a'),
+           (DATE '2300-01-02', 'b'),
+           (DATE '9999-12-30', 'a'),
+           (DATE '9999-12-31', 'b');",
+    )
+    .unwrap();
+    let date_ok: bool = db
+        .query_one(
+            "SELECT window_funnel(INTERVAL '2 days', d, ev = 'a', ev = 'b') = 2
+                AND window_funnel_events(INTERVAL '2 days', d, ev = 'a', ev = 'b')
+                      = [TIMESTAMP '1600-01-01 00:00:00', TIMESTAMP '1600-01-02 00:00:00']
+                AND typeof(window_funnel_events(INTERVAL '2 days', d, ev = 'a', ev = 'b')) = 'TIMESTAMP[]'
+                AND sequence_match('(?1)(?2)', d, ev = 'a', ev = 'b')
+                AND sequence_count('(?1)(?2)', d, ev = 'a', ev = 'b') = 3
+                AND sequence_match_events('(?1)(?2)', d, ev = 'a', ev = 'b')
+                      = [TIMESTAMP '1600-01-01 00:00:00', TIMESTAMP '1600-01-02 00:00:00']
+                AND typeof(sequence_match_events('(?1)(?2)', d, ev = 'a', ev = 'b')) = 'TIMESTAMP[]'
+                AND sequence_next_node('forward', 'head', d, ev, ev = 'a', ev = 'a') = 'b'
+             FROM wide_dates",
+        )
+        .unwrap();
+    assert!(date_ok, "wide DATE values (1600, 2300, 9999) must succeed");
+
+    let year_9999_ok: bool = db
+        .query_one(
+            "SELECT window_funnel_events(INTERVAL '2 days', d, ev = 'a', ev = 'b')
+                      = [TIMESTAMP '9999-12-30 00:00:00', TIMESTAMP '9999-12-31 00:00:00']
+             FROM wide_dates WHERE d >= DATE '9999-01-01'",
+        )
+        .unwrap();
+    assert!(year_9999_ok, "year-9999 DATE chain must succeed");
+
+    let date_sessions: Vec<i64> = db
+        .conn()
+        .prepare(
+            "SELECT sessionize(d, INTERVAL '2 days') OVER (ORDER BY d) FROM wide_dates ORDER BY d",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(date_sessions, vec![1, 1, 2, 2, 3, 3]);
+
+    // DATE ±infinity sentinels preserve infinite gaps and return TIMESTAMP[] infinities.
+    db.execute_batch(
+        "CREATE TABLE inf_dates(d DATE, ev VARCHAR);
+         INSERT INTO inf_dates VALUES
+           (DATE '-infinity', 'a'),
+           (DATE '2024-01-01', 'b'),
+           (DATE 'infinity', 'c');",
+    )
+    .unwrap();
+    let inf_sessions: Vec<i64> = db
+        .conn()
+        .prepare(
+            "SELECT sessionize(d, INTERVAL '365 days') OVER (ORDER BY d) FROM inf_dates ORDER BY d",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(inf_sessions, vec![1, 2, 3]);
+    let inf_funnel: bool = db
+        .query_one(
+            "SELECT window_funnel(INTERVAL '1 day', d, ev = 'a', ev = 'b') = 1
+                AND window_funnel_events(INTERVAL '1 day', d, ev = 'a', ev = 'b') = [TIMESTAMP '-infinity']
+                AND sequence_match('(?1)(?t>=1)(?2)', d, ev = 'a', ev = 'b')
+                AND sequence_match_events('(?1).*(?2)', d, ev = 'a', ev = 'c')
+                      = [TIMESTAMP '-infinity', TIMESTAMP 'infinity']
+             FROM inf_dates",
+        )
+        .unwrap();
+    assert!(inf_funnel);
+
+    // Finite DATE past TIMESTAMP's ±290,000-year range raises a clear SQL error.
+    let err = db
+        .query_one::<i32>(
+            "SELECT window_funnel(INTERVAL '1 day', d, true)
+             FROM (VALUES (DATE '1970-01-01' + 150000000)) t(d)",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("DATE value is out of TIMESTAMP microsecond range"),
+        "actual: {err}"
+    );
+    assert_wide_timestamp_s_and_ms(&db);
+}
+
+/// Helper for [`native_date_timestamp_s_and_ms_full_range_and_infinities`]:
+/// verifies year-2300 and `±infinity` handling for `TIMESTAMP_S` and
+/// `TIMESTAMP_MS`.
+fn assert_wide_timestamp_s_and_ms(db: &InMemoryDb) {
+    db.execute_batch(
+        "CREATE TABLE wide_coarse(ts_s TIMESTAMP_S, ts_ms TIMESTAMP_MS, ev VARCHAR);
+         INSERT INTO wide_coarse VALUES
+           ('2300-01-01 00:00:00'::TIMESTAMP_S, '2300-01-01 00:00:00.123'::TIMESTAMP_MS, 'a'),
+           ('2300-01-01 00:05:00'::TIMESTAMP_S, '2300-01-01 00:05:00.456'::TIMESTAMP_MS, 'b');",
+    )
+    .unwrap();
+    for col in ["ts_s", "ts_ms"] {
+        let ok: bool = db
+            .query_one(&format!(
+                "SELECT window_funnel(INTERVAL '10 minutes', {col}, ev = 'a', ev = 'b') = 2
+                    AND typeof(window_funnel_events(INTERVAL '10 minutes', {col}, ev = 'a', ev = 'b')) = 'TIMESTAMP[]'
+                    AND sequence_match('(?1)(?t>=300)(?2)', {col}, ev = 'a', ev = 'b')
+                    AND sequence_count('(?1)(?t>=300)(?2)', {col}, ev = 'a', ev = 'b') = 1
+                    AND typeof(sequence_match_events('(?1)(?2)', {col}, ev = 'a', ev = 'b')) = 'TIMESTAMP[]'
+                    AND sequence_next_node('forward', 'head', {col}, ev, ev = 'a', ev = 'a') = 'b'
+                 FROM wide_coarse"
+            ))
+            .unwrap_or_else(|e| panic!("year-2300 `{col}` failed: {e}"));
+        assert!(ok, "year-2300 `{col}`");
+    }
+    let inf_s_ms: bool = db
+        .query_one(
+            "SELECT window_funnel_events(INTERVAL '1 hour', ts_s, true) = [TIMESTAMP '-infinity']
+                AND window_funnel_events(INTERVAL '1 hour', ts_ms, true) = [TIMESTAMP '-infinity']
+                AND sequence_match_events('(?1)(?2)', ts_s, is_lo, NOT is_lo)
+                      = [TIMESTAMP '-infinity', TIMESTAMP 'infinity']
+                AND sequence_match_events('(?1)(?2)', ts_ms, is_lo, NOT is_lo)
+                      = [TIMESTAMP '-infinity', TIMESTAMP 'infinity']
+             FROM (VALUES ('-infinity'::TIMESTAMP_S, '-infinity'::TIMESTAMP_MS, true),
+                          ('infinity'::TIMESTAMP_S, 'infinity'::TIMESTAMP_MS, false)) t(ts_s, ts_ms, is_lo)",
+        )
+        .unwrap();
+    assert!(inf_s_ms);
+
+    // NULLs mixed with DATE / TIMESTAMP_S / TIMESTAMP_MS rows skip cleanly.
+    let nullable_coarse: bool = db
+        .query_one(
+            "SELECT window_funnel(INTERVAL '2 days', d, ev = 'a', ev = 'b') = 2
+                AND window_funnel(INTERVAL '2 days', ts_s, ev = 'a', ev = 'b') = 2
+                AND window_funnel(INTERVAL '2 days', ts_ms, ev = 'a', ev = 'b') = 2
+                AND sequence_match('(?1)(?2)', d, ev = 'a', ev = 'b')
+                AND sequence_match('(?1)(?2)', ts_s, ev = 'a', ev = 'b')
+                AND sequence_match('(?1)(?2)', ts_ms, ev = 'a', ev = 'b')
+             FROM (VALUES
+               (DATE '1600-01-01', '1600-01-01 00:00:00'::TIMESTAMP_S, '1600-01-01 00:00:00.000'::TIMESTAMP_MS, 'a'),
+               (NULL::DATE, NULL::TIMESTAMP_S, NULL::TIMESTAMP_MS, 'b'),
+               (DATE '1600-01-02', '1600-01-02 00:00:00'::TIMESTAMP_S, '1600-01-02 00:00:00.500'::TIMESTAMP_MS, 'b'))
+               t(d, ts_s, ts_ms, ev)",
+        )
+        .unwrap();
+    assert!(nullable_coarse);
+}
+
+/// Phase 4 error-message polish, NULL-pattern short-circuit in
+/// `sequence_match_events`, and large `strict_once` tie burst.
+#[test]
+fn error_message_polish_null_pattern_and_strict_once_burst() {
+    let db = load_extension();
+    db.execute_batch(
+        "CREATE TABLE ep(ts TIMESTAMP, ev VARCHAR);
+         INSERT INTO ep VALUES
+           ('2024-01-01 00:00:00', 'a'),
+           ('2024-01-01 00:01:00', 'b');",
+    )
+    .unwrap();
+
+    // Long invalid mode / direction / base (>60 chars) are truncated cleanly.
+    for (sql, needle) in [
+        (
+            "SELECT window_funnel(INTERVAL '1 hour', repeat('é', 100), ts, ev = 'a') FROM ep",
+            "(200 bytes)",
+        ),
+        (
+            "SELECT sequence_next_node(repeat('é', 100), 'head', ts, ev, true, true) FROM ep",
+            "(200 bytes)",
+        ),
+        (
+            "SELECT sequence_next_node('forward', repeat('é', 100), ts, ev, true, true) FROM ep",
+            "(200 bytes)",
+        ),
+        // Negative interval errors include the offending value.
+        (
+            "SELECT window_funnel(INTERVAL '-1 hour', ts, ev = 'a') FROM ep",
+            "INTERVAL -3600 seconds",
+        ),
+        (
+            "SELECT sessionize(ts, to_microseconds(-500)) OVER (ORDER BY ts) FROM ep",
+            "INTERVAL -500 microseconds",
+        ),
+        // allow_reentry hint shows the required combo.
+        (
+            "SELECT window_funnel(INTERVAL '1 hour', 'allow_reentry', ts, ev = 'a') FROM ep",
+            "e.g. 'strict_order, allow_reentry'",
+        ),
+        // sessionize update ordering error includes ASC hint.
+        (
+            "SELECT sessionize(ts, INTERVAL '1 minute') OVER (ORDER BY ts DESC) FROM ep",
+            "ORDER BY <timestamp_col> ASC",
+        ),
+        // sequence_* pattern errors include `{func}: ` prefix and valid range.
+        (
+            "SELECT sequence_match('(?1)(?', ts, ev = 'a', ev = 'b') FROM ep",
+            "sequence_match: invalid sequence pattern",
+        ),
+        (
+            "SELECT sequence_count('(?1)(?3)', ts, ev = 'a', ev = 'b') FROM ep",
+            "valid range: (?1)..=(?2)",
+        ),
+        (
+            "SELECT sequence_match_events('(?1)(?3)', ts, ev = 'a', ev = 'b') FROM ep",
+            "sequence_match_events: invalid sequence pattern",
+        ),
+        // Explicit forbidden direction/base pairs fail fast even on NULL-ts rows.
+        (
+            "SELECT sequence_next_node('forward', 'tail', NULL::TIMESTAMP, 'a', true, true)",
+            "cannot be combined",
+        ),
+        (
+            "SELECT sequence_next_node('backward', 'head', NULL::TIMESTAMP, 'a', true, true)",
+            "cannot be combined",
+        ),
+    ] {
+        let err = db.execute_batch(sql).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "{sql}\n  want: {needle}\n  got:  {err}"
+        );
+    }
+
+    // NULL pattern short-circuits to an empty list in sequence_match_events.
+    let null_pat: String = db
+        .query_one(
+            "SELECT sequence_match_events(NULL::VARCHAR, ts, ev = 'a', ev = 'b')::VARCHAR FROM ep",
+        )
+        .unwrap();
+    assert_eq!(null_pat, "[]");
+
+    // Large same-timestamp tie burst under strict_once stays fast and consistent.
+    let (steps, ev_len): (i32, i64) = db
+        .conn()
+        .query_row(
+            "WITH burst AS (
+               SELECT TIMESTAMP '2024-01-01 00:00:00' AS ts,
+                      (i % 2 = 0) AS c1,
+                      (i % 3 = 0) AS c2,
+                      (i % 5 = 0) AS c3,
+                      (i = 4999)  AS c4
+               FROM range(5000) r(i)
+             )
+             SELECT window_funnel(INTERVAL '1 hour', 'strict_once', ts, c1, c2, c3, c4),
+                    len(window_funnel_events(INTERVAL '1 hour', 'strict_once', ts, c1, c2, c3, c4))
+             FROM burst",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((steps, ev_len), (4, 4));
 }
 
 /// Nullable boolean condition columns spanning multiple 64-row validity words

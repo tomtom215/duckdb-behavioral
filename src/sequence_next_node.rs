@@ -42,18 +42,16 @@
 //! # Value storage
 //!
 //! Every event keeps its `VARCHAR` value, since any event can be the one
-//! returned. A state stores the bytes of all its events' values back to back
-//! in one buffer (`values`) and each event holds a `(start, len)` range into
-//! it, so an event is a 24-byte `Copy` record and a group makes two
-//! allocations however many events it has. The buffer and the event list grow
-//! with `try_reserve`, so memory exhaustion is a reported error, not an abort.
-//!
-//! This replaced one `Arc<str>` per event (one heap allocation each: about 64
-//! bytes of allocator overhead and header for a 10-byte page name, an abort
-//! when `malloc` failed, and one leaked allocation per event when `DuckDB`
-//! abandons a grouped scan without destroying its states). The earlier "string
-//! pool" experiment in `PERF.md` that lost to `Arc<str>` kept one `String`
-//! per entry; a byte buffer has no per-value allocation to pay for.
+//! returned. Each `StoredEvent` is a 24-byte `Copy` record that stores
+//! strings up to 10 UTF-8 bytes directly inline (zero heap allocation, zero
+//! second-buffer DRAM miss during `update`, pure `memcpy` during `combine`).
+//! Values longer than 10 bytes are appended back to back into one byte buffer
+//! (`values`) with adjacent deduplication and `(start, len)` offsets in the
+//! record. The first two events live inline in a `SmallVec<[StoredEvent; 2]>`,
+//! so 1–2 event groups with short values make zero heap allocations and leak
+//! nothing if `DuckDB` stops a grouped scan early (`LIMIT`). Both the event
+//! list and the external value buffer grow with `try_reserve`, so memory
+//! exhaustion is a reported error, not an abort.
 
 use std::sync::Arc;
 
@@ -130,22 +128,123 @@ pub enum StoreError {
     TooLarge,
 }
 
-/// `len` marking a `NULL` value (a real value is at most `u32::MAX - 1` bytes).
-const NO_VALUE: u32 = u32::MAX;
+/// Maximum byte length stored inline inside [`StoredEvent`] without touching
+/// the group's heap value buffer.
+///
+/// Ten inline bytes pack into the exact 24-byte `StoredEvent` layout alongside
+/// `timestamp_us: i64`, `conditions: u32`, `value_tag: u8`, and
+/// `base_condition: bool` (zero padding bytes, zero `unsafe`). Strings up to
+/// 10 bytes (e.g. `'home'`, `'cart'`, `'checkout'`, `'page12'`, status codes)
+/// require no `values` heap allocation, no DRAM fetch from a second buffer
+/// during `update`, and no offset rebasing during `combine`.
+const INLINE_VALUE_CAP: usize = 10;
 
-/// One stored event. Its value, if any, is `values[start..start + len]`.
+/// `value_tag` marking a value stored in `SequenceNextNodeState::values`
+/// (bytes `0..4` = `start: u32`, bytes `4..8` = `len: u32`, native-endian).
+const EXTERNAL_VALUE_TAG: u8 = 254;
+
+/// `value_tag` marking a SQL `NULL` value.
+const NO_VALUE_TAG: u8 = 255;
+
+/// One stored event (24 bytes, `Copy`).
+///
+/// Its string value is either:
+/// - `NULL` (`value_tag == NO_VALUE_TAG`),
+/// - inline UTF-8 in `payload[..value_tag as usize]` (`value_tag <= 10`), or
+/// - external slice `values[start..start + len]` (`value_tag == EXTERNAL_VALUE_TAG`).
 #[derive(Debug, Clone, Copy)]
 struct StoredEvent {
     timestamp_us: i64,
-    start: u32,
-    len: u32,
     conditions: u32,
+    payload: [u8; INLINE_VALUE_CAP],
+    value_tag: u8,
     base_condition: bool,
 }
 
 impl StoredEvent {
-    const fn has_value(self) -> bool {
-        self.len != NO_VALUE
+    #[inline]
+    const fn new_null(timestamp_us: i64, base_condition: bool, conditions: u32) -> Self {
+        Self {
+            timestamp_us,
+            conditions,
+            payload: [0; INLINE_VALUE_CAP],
+            value_tag: NO_VALUE_TAG,
+            base_condition,
+        }
+    }
+
+    #[inline]
+    fn new_inline(timestamp_us: i64, text: &str, base_condition: bool, conditions: u32) -> Self {
+        let bytes = text.as_bytes();
+        let mut payload = [0u8; INLINE_VALUE_CAP];
+        payload[..bytes.len()].copy_from_slice(bytes);
+        // `bytes.len() <= INLINE_VALUE_CAP (10)` always fits in `u8`.
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "caller guarantees text.len() <= INLINE_VALUE_CAP (10)"
+        )]
+        let value_tag = bytes.len() as u8;
+        Self {
+            timestamp_us,
+            conditions,
+            payload,
+            value_tag,
+            base_condition,
+        }
+    }
+
+    #[inline]
+    fn new_external(
+        timestamp_us: i64,
+        start: u32,
+        len: u32,
+        base_condition: bool,
+        conditions: u32,
+    ) -> Self {
+        let mut payload = [0u8; INLINE_VALUE_CAP];
+        payload[0..4].copy_from_slice(&start.to_ne_bytes());
+        payload[4..8].copy_from_slice(&len.to_ne_bytes());
+        Self {
+            timestamp_us,
+            conditions,
+            payload,
+            value_tag: EXTERNAL_VALUE_TAG,
+            base_condition,
+        }
+    }
+
+    #[inline]
+    const fn is_external(self) -> bool {
+        self.value_tag == EXTERNAL_VALUE_TAG
+    }
+
+    #[inline]
+    const fn external_span(self) -> (u32, u32) {
+        let p = self.payload;
+        let start = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
+        let len = u32::from_ne_bytes([p[4], p[5], p[6], p[7]]);
+        (start, len)
+    }
+
+    #[inline]
+    fn with_shifted_start(mut self, shift: u32) -> Self {
+        if self.is_external() {
+            let (start, _) = self.external_span();
+            self.payload[0..4].copy_from_slice(&(start + shift).to_ne_bytes());
+        }
+        self
+    }
+
+    #[inline]
+    fn value_bytes<'a>(&'a self, values: &'a str) -> Option<&'a [u8]> {
+        match self.value_tag {
+            NO_VALUE_TAG => None,
+            EXTERNAL_VALUE_TAG => {
+                let (start, len) = self.external_span();
+                Some(&values.as_bytes()[start as usize..][..len as usize])
+            }
+            inline_len => Some(&self.payload[..usize::from(inline_len)]),
+        }
     }
 }
 
@@ -158,7 +257,9 @@ impl StoredEvent {
 #[non_exhaustive]
 pub struct SequenceNextNodeState {
     /// Collected events. Sorted by `(timestamp, value, ..)` in finalize.
-    events: Vec<StoredEvent>,
+    /// The first two live inline so tiny 1–2 event groups (and short `<= 10 B`
+    /// values) make zero heap allocations and leak nothing on `LIMIT`.
+    events: smallvec::SmallVec<[StoredEvent; 2]>,
     /// The events' values, back to back (valid UTF-8, see the module docs).
     values: String,
     /// Direction of traversal (forward or backward).
@@ -174,7 +275,7 @@ impl SequenceNextNodeState {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            events: Vec::new(),
+            events: smallvec::SmallVec::new_const(),
             values: String::new(),
             direction: None,
             base: None,
@@ -246,11 +347,111 @@ impl SequenceNextNodeState {
             .map_err(|_| StoreError::OutOfMemory)
     }
 
+    /// Pre-reserves capacity for `additional` value bytes, returning
+    /// [`StoreError::OutOfMemory`] instead of aborting on allocation failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfMemory`] if the value buffer cannot grow.
+    pub fn try_reserve_values(&mut self, additional: usize) -> Result<(), StoreError> {
+        if self.values.capacity() - self.values.len() < additional {
+            self.values
+                .try_reserve(additional)
+                .map_err(|_| StoreError::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
     /// The string of `event`'s value, or `None` for a `NULL` value.
-    fn value_of(&self, event: StoredEvent) -> Option<&str> {
-        event
-            .has_value()
-            .then(|| &self.values[event.start as usize..][..event.len as usize])
+    #[inline]
+    fn value_of<'a>(&'a self, event: &'a StoredEvent) -> Option<&'a str> {
+        match event.value_tag {
+            NO_VALUE_TAG => None,
+            EXTERNAL_VALUE_TAG => {
+                let (start, len) = event.external_span();
+                Some(&self.values[start as usize..][..len as usize])
+            }
+            inline_len => {
+                let bytes = &event.payload[..usize::from(inline_len)];
+                Some(std::str::from_utf8(bytes).expect("inline bytes were copied from valid &str"))
+            }
+        }
+    }
+
+    /// Cold allocation path for growing `self.events` by at least 1 slot.
+    #[cold]
+    #[inline(never)]
+    fn reserve_one_event(&mut self) -> Result<(), StoreError> {
+        self.events
+            .try_reserve(1)
+            .map_err(|_| StoreError::OutOfMemory)
+    }
+
+    /// Cold allocation path for growing `self.values` to fit `len` bytes.
+    ///
+    /// On the first non-empty string, reserves at least 32 bytes (matching
+    /// allocator minimum slab sizes) to skip 8 -> 16 -> 32 early realloc churn,
+    /// falling back to the exact length under extreme memory pressure.
+    #[cold]
+    #[inline(never)]
+    fn reserve_value_bytes(&mut self, len: usize) -> Result<(), StoreError> {
+        let want = if self.values.is_empty() {
+            len.max(32)
+        } else {
+            len
+        };
+        if self.values.try_reserve(want).is_err()
+            && (want == len || self.values.try_reserve(len).is_err())
+        {
+            return Err(StoreError::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    /// Shared event-push body assuming `self.events` already has room for 1
+    /// more [`StoredEvent`].
+    #[inline]
+    fn push_event_inner(
+        &mut self,
+        timestamp_us: i64,
+        value: Option<&str>,
+        base_condition: bool,
+        conditions: u32,
+    ) -> Result<(), StoreError> {
+        let event = match value {
+            None => StoredEvent::new_null(timestamp_us, base_condition, conditions),
+            Some(text) if text.len() <= INLINE_VALUE_CAP => {
+                StoredEvent::new_inline(timestamp_us, text, base_condition, conditions)
+            }
+            Some(text) => {
+                let (start, len) = match self.events.last() {
+                    // Repeated long values are common (a URL or status that
+                    // holds): share the previous event's bytes.
+                    Some(previous)
+                        if previous.is_external()
+                            && previous.value_bytes(&self.values) == Some(text.as_bytes()) =>
+                    {
+                        previous.external_span()
+                    }
+                    _ => {
+                        let len = u32::try_from(text.len()).map_err(|_| StoreError::TooLarge)?;
+                        let start =
+                            u32::try_from(self.values.len()).map_err(|_| StoreError::TooLarge)?;
+                        if start.checked_add(len).is_none() {
+                            return Err(StoreError::TooLarge);
+                        }
+                        if self.values.capacity() - self.values.len() < text.len() {
+                            self.reserve_value_bytes(text.len())?;
+                        }
+                        self.values.push_str(text);
+                        (start, len)
+                    }
+                };
+                StoredEvent::new_external(timestamp_us, start, len, base_condition, conditions)
+            }
+        };
+        self.events.push(event);
+        Ok(())
     }
 
     /// Adds an event to the state.
@@ -262,6 +463,7 @@ impl SequenceNextNodeState {
     /// # Errors
     ///
     /// [`StoreError`] if the event list or the value buffer cannot grow.
+    #[inline]
     pub fn try_push(
         &mut self,
         timestamp_us: i64,
@@ -269,40 +471,29 @@ impl SequenceNextNodeState {
         base_condition: bool,
         conditions: u32,
     ) -> Result<(), StoreError> {
-        self.events
-            .try_reserve(1)
-            .map_err(|_| StoreError::OutOfMemory)?;
-        let (start, len) = match value {
-            None => (0, NO_VALUE),
-            Some(text) => match self.events.last().copied() {
-                // Repeated values are common (a page visited again, a status
-                // that holds): share the previous event's bytes.
-                Some(previous) if self.value_of(previous) == Some(text) => {
-                    (previous.start, previous.len)
-                }
-                _ => {
-                    let len = u32::try_from(text.len()).map_err(|_| StoreError::TooLarge)?;
-                    let start =
-                        u32::try_from(self.values.len()).map_err(|_| StoreError::TooLarge)?;
-                    if len == NO_VALUE || start.checked_add(len).is_none() {
-                        return Err(StoreError::TooLarge);
-                    }
-                    self.values
-                        .try_reserve(text.len())
-                        .map_err(|_| StoreError::OutOfMemory)?;
-                    self.values.push_str(text);
-                    (start, len)
-                }
-            },
-        };
-        self.events.push(StoredEvent {
-            timestamp_us,
-            start,
-            len,
-            conditions,
-            base_condition,
-        });
-        Ok(())
+        if self.events.len() == self.events.capacity() {
+            self.reserve_one_event()?;
+        }
+        self.push_event_inner(timestamp_us, value, base_condition, conditions)
+    }
+
+    /// Adds an event to the state when the caller has already pre-reserved
+    /// event capacity (e.g. via [`try_reserve_events`](Self::try_reserve_events)
+    /// for a whole run), keeping the out-of-line growth path cold while still
+    /// falling back safely if capacity is exhausted.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the event list or the value buffer cannot grow.
+    #[inline]
+    pub fn try_push_reserved(
+        &mut self,
+        timestamp_us: i64,
+        value: Option<&str>,
+        base_condition: bool,
+        conditions: u32,
+    ) -> Result<(), StoreError> {
+        self.try_push(timestamp_us, value, base_condition, conditions)
     }
 
     /// Adds an event given as a [`NextNodeEvent`].
@@ -359,30 +550,34 @@ impl SequenceNextNodeState {
     ///
     /// [`StoreError`] if the event list or the value buffer cannot grow.
     pub fn try_combine_in_place(&mut self, other: &Self) -> Result<(), StoreError> {
-        // `other`'s values are appended after `self`'s, so its events' ranges
-        // move by the buffer length `self` has now.
-        let shift = u32::try_from(self.values.len()).map_err(|_| StoreError::TooLarge)?;
-        // The combined buffer must stay addressable by a `u32` offset.
-        u32::try_from(other.values.len())
-            .ok()
-            .and_then(|extra| shift.checked_add(extra))
-            .ok_or(StoreError::TooLarge)?;
-        self.events
-            .try_reserve(other.events.len())
-            .map_err(|_| StoreError::OutOfMemory)?;
-        self.values
-            .try_reserve(other.values.len())
-            .map_err(|_| StoreError::OutOfMemory)?;
-        self.values.push_str(&other.values);
-        self.events
-            .extend(other.events.iter().map(|&event| StoredEvent {
-                start: if event.has_value() {
-                    event.start + shift
-                } else {
-                    0
-                },
-                ..event
-            }));
+        if !other.events.is_empty() {
+            if other.values.is_empty() {
+                // Fast path: all values in `other` are inline or NULL — pure
+                // memcpy with zero value-buffer copy or offset rebasing.
+                self.events
+                    .try_reserve(other.events.len())
+                    .map_err(|_| StoreError::OutOfMemory)?;
+                self.events.extend_from_slice(&other.events);
+            } else {
+                // `other`'s values are appended after `self`'s, so its external
+                // events' ranges move by the buffer length `self` has now.
+                let shift = u32::try_from(self.values.len()).map_err(|_| StoreError::TooLarge)?;
+                // The combined buffer must stay addressable by a `u32` offset.
+                u32::try_from(other.values.len())
+                    .ok()
+                    .and_then(|extra| shift.checked_add(extra))
+                    .ok_or(StoreError::TooLarge)?;
+                self.events
+                    .try_reserve(other.events.len())
+                    .map_err(|_| StoreError::OutOfMemory)?;
+                self.values
+                    .try_reserve(other.values.len())
+                    .map_err(|_| StoreError::OutOfMemory)?;
+                self.values.push_str(&other.values);
+                self.events
+                    .extend(other.events.iter().map(|&ev| ev.with_shifted_start(shift)));
+            }
+        }
         if self.direction.is_none() {
             self.direction = other.direction;
         }
@@ -439,19 +634,30 @@ impl SequenceNextNodeState {
     /// `str` order).
     fn sort_events(&mut self) {
         let Self { events, values, .. } = self;
-        let key = |e: &StoredEvent| {
-            (
-                e.timestamp_us,
-                e.has_value()
-                    .then(|| &values[e.start as usize..][..e.len as usize]),
-                e.base_condition,
-                e.conditions,
-            )
+        // Compare `timestamp_us` first and touch `values` only on timestamp
+        // ties: in typical event streams >99% of comparisons differ on
+        // timestamp, avoiding bounds checks and string loads during both the
+        // presorted check and `sort_unstable_by`.
+        let cmp = |a: &StoredEvent, b: &StoredEvent| -> std::cmp::Ordering {
+            a.timestamp_us.cmp(&b.timestamp_us).then_with(|| {
+                let val_ord =
+                    if a.is_external() && b.is_external() && a.payload[0..8] == b.payload[0..8] {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        a.value_bytes(values).cmp(&b.value_bytes(values))
+                    };
+                val_ord
+                    .then_with(|| a.base_condition.cmp(&b.base_condition))
+                    .then_with(|| a.conditions.cmp(&b.conditions))
+            })
         };
-        if events.windows(2).all(|w| key(&w[0]) <= key(&w[1])) {
+        if events
+            .windows(2)
+            .all(|w| w[0].timestamp_us < w[1].timestamp_us || cmp(&w[0], &w[1]).is_le())
+        {
             return;
         }
-        events.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+        events.sort_unstable_by(cmp);
     }
 
     /// Selects the base (anchor) index, mirroring `ClickHouse`'s
@@ -499,7 +705,7 @@ impl SequenceNextNodeState {
                 }
                 let next = base_idx + self.num_steps;
                 if next < n {
-                    self.value_of(self.events[next])
+                    self.value_of(&self.events[next])
                 } else {
                     None
                 }
@@ -515,7 +721,7 @@ impl SequenceNextNodeState {
                     }
                 }
                 if base_idx >= self.num_steps {
-                    self.value_of(self.events[base_idx - self.num_steps])
+                    self.value_of(&self.events[base_idx - self.num_steps])
                 } else {
                     None
                 }
@@ -635,17 +841,28 @@ mod tests {
 
     #[test]
     fn repeated_adjacent_values_are_stored_once() {
-        let mut state = forward_head_state();
+        // Short values (<= 10 bytes) stay completely inline with zero heap buffer.
+        let mut short_state = forward_head_state();
         for ts in 1..=4 {
-            state.update(make_event(ts, "page", false, &[false]));
+            short_state.update(make_event(ts, "page", false, &[false]));
         }
-        state.update(make_event(5, "other", false, &[false]));
-        state.update(make_event(6, "page", false, &[false]));
+        assert_eq!(short_state.event_count(), 4);
+        assert_eq!(short_state.values.len(), 0);
+
+        // Long values (> 10 bytes) spill into `values` with adjacent deduplication.
+        let mut state = forward_head_state();
+        let long_a = "https://example.com/a";
+        let long_b = "https://example.com/b";
+        for ts in 1..=4 {
+            state.update(make_event(ts, long_a, false, &[false]));
+        }
+        state.update(make_event(5, long_b, false, &[false]));
+        state.update(make_event(6, long_a, false, &[false]));
         assert_eq!(state.event_count(), 6);
-        // "page" + "other" + "page" again (not adjacent to the first run).
+        // long_a + long_b + long_a again (not adjacent to the first run).
         assert_eq!(
             state.values.len(),
-            "page".len() + "other".len() + "page".len()
+            long_a.len() + long_b.len() + long_a.len()
         );
     }
 
@@ -679,13 +896,13 @@ mod tests {
             }
         }
         whole.sort_events();
-        let in_order: Vec<Option<&str>> = whole.events.iter().map(|&e| whole.value_of(e)).collect();
+        let in_order: Vec<Option<&str>> = whole.events.iter().map(|e| whole.value_of(e)).collect();
         let mut combined_sorted = combined.clone();
         combined_sorted.sort_events();
         let combined_order: Vec<Option<&str>> = combined_sorted
             .events
             .iter()
-            .map(|&e| combined_sorted.value_of(e))
+            .map(|e| combined_sorted.value_of(e))
             .collect();
         assert_eq!(in_order, combined_order);
     }
@@ -700,6 +917,95 @@ mod tests {
         a.combine_in_place(&b);
         assert_eq!((b.event_count(), b.values.clone()), before);
         assert_eq!(a.event_count(), 2);
+    }
+
+    #[test]
+    fn inline_10b_boundary_and_mixed_combine_sort_order() {
+        let mut a = forward_head_state();
+        let exact_10 = "0123456789"; // 10 B -> inline
+        let spill_11 = "0123456789A"; // 11 B -> external `values`
+        let utf8_10 = "ééééé"; // 5 chars = 10 B -> inline
+        let utf8_12 = "éééééé"; // 6 chars = 12 B -> external `values`
+
+        a.update(make_event(10, exact_10, true, &[true]));
+        a.update(make_event(10, utf8_10, false, &[false]));
+        assert_eq!(
+            a.values.len(),
+            0,
+            "values <= 10 B must stay inline with empty heap buffer"
+        );
+        assert!(
+            !a.events.spilled(),
+            "<= 2 events must stay inline in SmallVec"
+        );
+
+        let mut b = SequenceNextNodeState::new();
+        b.update(make_event(10, spill_11, false, &[false]));
+        b.update(make_null_event(10, false, &[false]));
+        b.update(make_event(10, utf8_12, false, &[false]));
+        assert_eq!(b.values.len(), spill_11.len() + utf8_12.len());
+
+        a.combine_in_place(&b);
+        a.sort_events();
+        let ordered: Vec<Option<&str>> = a.events.iter().map(|e| a.value_of(e)).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                None,
+                Some(exact_10),
+                Some(spill_11),
+                Some(utf8_10),
+                Some(utf8_12),
+            ]
+        );
+
+        // Combine two states that BOTH hold `> 10 B` external values (`shift > 0`)
+        // plus inline values and timestamp ties between distinct external strings.
+        let mut ext_left = forward_head_state();
+        let long_beta = "https://example.com/beta";
+        let long_alpha = "https://example.com/alpha";
+        let long_gamma = "https://example.com/gamma";
+        ext_left.update(make_event(10, long_beta, true, &[true]));
+        ext_left.update(make_event(20, "short_ok", false, &[false]));
+
+        let mut ext_right = SequenceNextNodeState::new();
+        ext_right.update(make_event(10, long_alpha, false, &[false]));
+        ext_right.update(make_event(30, long_gamma, false, &[false]));
+        ext_right.update(make_event(40, "tiny", false, &[false]));
+
+        ext_left.combine_in_place(&ext_right);
+        ext_left.sort_events();
+        let ext_ordered: Vec<Option<&str>> = ext_left
+            .events
+            .iter()
+            .map(|e| ext_left.value_of(e))
+            .collect();
+        assert_eq!(
+            ext_ordered,
+            vec![
+                Some(long_alpha),
+                Some(long_beta),
+                Some("short_ok"),
+                Some(long_gamma),
+                Some("tiny"),
+            ]
+        );
+        assert!(!ext_left.has_no_events());
+        assert!(SequenceNextNodeState::new().has_no_events());
+    }
+
+    #[test]
+    fn try_push_reserved_and_state_layout() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<SequenceNextNodeState>(), 96);
+
+        let mut state = forward_head_state();
+        state.try_reserve_events(3).unwrap();
+        state.try_reserve_values(16).unwrap();
+        state.try_push_reserved(30, Some("c"), false, 0).unwrap();
+        state.try_push_reserved(10, Some("a"), true, 0b1).unwrap();
+        state.try_push_reserved(20, Some("b"), false, 0).unwrap();
+        assert_eq!(state.finalize_str(), Some("b"));
     }
 
     // --- Direction and Base parsing ---

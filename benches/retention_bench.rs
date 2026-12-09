@@ -43,9 +43,10 @@ fn bench_retention_update(c: &mut Criterion) {
 fn bench_retention_combine(c: &mut Criterion) {
     let mut group = c.benchmark_group("retention_combine");
 
-    // RetentionState is O(1) per state (~8 bytes), but combine benchmarks
-    // pre-allocate all states in a Vec. At 1B states this requires ~8GB
-    // plus Criterion iteration overhead. Capped at 100M for stability.
+    // RetentionState is O(1) per state (16 bytes on 64-bit), but combine
+    // benchmarks pre-allocate all states in a Vec. At 1B states this requires
+    // ~16 GB plus Criterion iteration overhead. Capped at 100M (~1.6 GB) for
+    // stability.
     for &n in &[
         100_usize,
         1_000,

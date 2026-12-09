@@ -43,12 +43,12 @@ src/
 ├── retention.rs            # Retention state (bitmask-based)
 ├── window_funnel.rs        # Window funnel state (port of ClickHouse windowFunnel, bitflag modes)
 ├── sequence.rs             # Sequence match/count/events state (wraps pattern engine)
-├── sequence_next_node.rs   # Sequence next node state (sequential matching, one byte buffer of values per state)
+├── sequence_next_node.rs   # Sequence next node state (sequential matching, 10 B inline StoredEvent + byte buffer for >10 B)
 ├── oracle_tests.rs         # Test-only: window_funnel vs an exhaustive reference; order/combine invariance for every state
 └── ffi/
     ├── mod.rs              # register_all<R: Registrar>() — dispatches to all FFI modules + dynamic TIMESTAMPTZ_NS probing
     ├── view.rs             # Safe views over DuckDB's raw handles (DataChunk, validity_words, States<T>, Output<K>): the only unsafe constructors
-    ├── sessionize.rs       # FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 3/4 overloads)
+    ├── sessionize.rs       # FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 6/7 overloads)
     ├── version.rs          # behavioral_version() scalar via quack-rs ScalarFunctionBuilder
     ├── retention.rs        # FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListBuilder
     ├── window_funnel.rs    # FFI via quack-rs builder + FfiState + VectorReader/VectorWriter
@@ -76,8 +76,11 @@ src/
 2. **Aggregate functions via quack-rs SDK**: DuckDB's Rust crate does not yet
    provide high-level aggregate function registration. We use `quack-rs` v0.21.0
    ([crates.io](https://crates.io/crates/quack-rs)) which wraps the raw C API with safe builders
-   (`AggregateFunctionSetBuilder`), state management (`FfiState<T>`, installed
-   with `ffi_state::<T>()`), panic-guarded callbacks
+   (`AggregateFunctionSetBuilder`), inline state management (`FfiState<T>`,
+   installed with `ffi_state::<T>()`; all five states sit inline inside
+   DuckDB's aggregate state arena under `quack-rs`'s 256-byte `INLINE_LIMIT` —
+   24 / 56 / 72 / 80 / 104 B on 64-bit, zero per-group `Box` allocation),
+   panic-guarded callbacks
    (`aggregate_{update,combine,finalize}_callback!`), chunk/vector I/O
    (`DataChunk::from_raw`, `VectorReader`/`VectorWriter` including
    `validity_words()` for word-level validity bitmaps, `write_varchar` with
@@ -103,18 +106,23 @@ src/
    doesn't exist, we register function sets via
    `AggregateFunctionSetBuilder::overloads(range, ...)`, which automatically calls
    `duckdb_aggregate_function_set_name` on each overload. Every timestamp
-   argument is registered for `TIMESTAMP`, `TIMESTAMPTZ`, and `TIMESTAMP_NS` on
-   all DuckDB versions (`ffi::BASE_TIMESTAMP_TYPES`), plus `TIMESTAMPTZ_NS` on
-   DuckDB 2.0+ (`ffi::ALL_TIMESTAMP_TYPES`, dynamically selected at load time via
+   argument is registered natively for 6 types on all DuckDB 1.x releases
+   (`ffi::BASE_TIMESTAMP_TYPES`: `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`,
+   `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`), plus `TIMESTAMPTZ_NS` on DuckDB 2.0+
+   (`ffi::ALL_TIMESTAMP_TYPES`, dynamically selected at load time via
    `ffi::supported_timestamp_types()`, which probes
    `LogicalType::try_new(TypeId::TimestampTzNs)` using only stable C API slots).
-   The `*_events` functions return `LIST(<ts>)` matching the input timestamp
-   type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
+   `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` convert losslessly to `i64`
+   microseconds internally and return `TIMESTAMP[]` on `*_events` functions
+   (preserving v0.11.0 compatibility), while `TIMESTAMP`, `TIMESTAMPTZ`,
+   `TIMESTAMP_NS`, and `TIMESTAMPTZ_NS` return their exact matching list type
+   (`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
    Overload counts (`DuckDB 1.x` / `DuckDB 2.0+`): `retention` 31 (2..=32
-   conditions, no timestamp), `sequence_*` 93 / 124 each, `window_funnel` /
-   `window_funnel_events` 192 / 256 each (1..=32 conditions, with and without a
-   mode), `sequence_next_node` 96 / 128, `sessionize` 3 / 4, plus
-   `behavioral_version` 1 — **794** overloads on DuckDB 1.x and **1,048** on
+   conditions, no timestamp), `sequence_match` / `sequence_count` /
+   `sequence_match_events` 186 / 217 each, `window_funnel` /
+   `window_funnel_events` 384 / 448 each (1..=32 conditions, with and without a
+   mode), `sequence_next_node` 192 / 224, `sessionize` 6 / 7, plus
+   `behavioral_version` 1 — **1,556** overloads on DuckDB 1.x and **1,810** on
    DuckDB 2.0+ (checked with `duckdb_functions()`).
 
 4. **Combinable `FunnelMode` bitflags**: `window_funnel` modes are represented as a
@@ -133,7 +141,8 @@ src/
    [ClickHouse Parity Status](#clickhouse-parity-status)); `strict_once` uses
    bipartite matching instead of chain enumeration.
 
-5. **O(1) combine for sessionize**: The `SessionizeBoundaryState` tracks `first_ts`,
+5. **O(1) combine for sessionize**: `SessionizeBoundaryState` (48 B `Copy`,
+   56 B `FfiState` — fits in a single 64-byte cache line) tracks `first_ts`,
    `last_ts`, and `boundaries` count, enabling O(1) combine for DuckDB's segment
    tree windowing machinery.
 
@@ -198,10 +207,10 @@ cargo build --release
 # installed are skipped): ./scripts/check.sh   (--quick skips docs and the
 # stable-API check)
 
-# Unit tests (585): nothing to install, no libduckdb.
+# Unit tests (603): nothing to install, no libduckdb.
 cargo test --lib
 
-# All tests (585 unit + 42 integration + 1 doc-test). The integration tests
+# All tests (603 unit + 44 integration + 1 doc-test). The integration tests
 # (`tests/extension_load.rs`, feature `e2e`) LOAD the release library into a
 # real DuckDB, which needs a libduckdb to link. DUCKDB_DOWNLOAD_LIB=1 makes
 # libduckdb-sys download a prebuilt one (cached in target/duckdb-download/)
@@ -260,16 +269,21 @@ make configure release test_release
 | `behavioral_version` | `()` | `VARCHAR` | Loaded extension version (diagnostic scalar) |
 
 Every `TIMESTAMP` argument natively accepts `TIMESTAMP`, `TIMESTAMPTZ`,
-`TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, registered
-dynamically when `LogicalType::try_new(TypeId::TimestampTzNs)` succeeds). The
-`*_events` functions return the matching list type (`TIMESTAMP[]`,
-`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`). Coarser types
-(`TIMESTAMP_S`, `TIMESTAMP_MS`, `DATE`) continue to convert implicitly to
-`TIMESTAMP` without binder ambiguity. Nanosecond inputs preserve exact
-sub-microsecond precision in `Event::timestamp_us` (storing nanoseconds when
-`TimestampUnit::Nanos` is set) with saturating `u64` scaling of `INTERVAL`
-microseconds (`× 1_000`) and `1_000_000_000` ticks/sec for sequence `(?t)`
-constraints — zero overhead on the microsecond hot path.
+`TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` (all DuckDB 1.3.2+
+releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, registered dynamically when
+`LogicalType::try_new(TypeId::TimestampTzNs)` succeeds). Registering `DATE`,
+`TIMESTAMP_S`, and `TIMESTAMP_MS` natively avoids DuckDB's implicit-cast
+preference for `TIMESTAMP_NS` (`TargetTypeCost(TIMESTAMP_NS) = 119 < 120`):
+they convert losslessly to `i64` microseconds internally (preserving DuckDB's
+`±infinity` sentinels and the full `±290,000`-year range, erroring cleanly on
+finite overflow) and return `TIMESTAMP[]` on `*_events` functions for v0.11.0
+backward compatibility. `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and
+`TIMESTAMPTZ_NS` return their exact matching list type (`TIMESTAMP[]`,
+`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`). Nanosecond inputs
+preserve exact sub-microsecond precision in `Event::timestamp_us` (storing
+nanoseconds when `TimestampUnit::Nanos` is set) with saturating `u64` scaling
+of `INTERVAL` microseconds (`× 1_000`) and `1_000_000_000` ticks/sec for
+sequence `(?t)` constraints — zero overhead on the microsecond hot path.
 
 ## Dependencies
 
@@ -284,10 +298,13 @@ constraints — zero overhead on the microsecond hot path.
   `ListBuilder`/`ListVector` for LIST output, and `LogicalType::list()` /
   `LogicalType::try_new()` for parameterized and runtime-probed types. Re-exports
   `libduckdb-sys` with `loadable-extension` feature.
-- `smallvec = "1.16.6"` (`const_new`) — Inline storage for the first two events
-  of a group (`SmallVec<[Event; 2]>` in `window_funnel` and `sequence`) and
+- `smallvec = "1.16.6"` (`const_new`, `union`) — Inline storage for the first
+  two events of a group (`SmallVec<[Event; 2]>` in `window_funnel` and
+  `sequence`, `SmallVec<[StoredEvent; 2]>` in `sequence_next_node`) and
   chunk-level condition columns (`SmallVec<[Bools; 32]>`), so millions of tiny
-  groups and per-chunk updates avoid heap allocation. Locked by `Cargo.lock`.
+  groups and per-chunk updates avoid heap allocation while keeping every
+  `FfiState<T>` compact (24 / 56 / 72 / 80 / 104 B on 64-bit). Locked by
+  `Cargo.lock`.
 - `libduckdb-sys = "1.20001.0"` with `loadable-extension` feature — Re-exported
   by quack-rs and declared directly because the FFI modules use its raw types
   (`duckdb_function_info`, `duckdb_data_chunk`, `duckdb_aggregate_state`, …)
@@ -362,32 +379,36 @@ Every change MUST meet these requirements:
 ### Current Metrics
 
 - **Zero clippy warnings** with pedantic, nursery, and cargo lint groups enabled
-- **585 unit tests** covering all functions, edge cases, combine associativity,
+- **603 unit tests** covering all functions, edge cases, combine associativity,
   property-based testing (proptest), mutation-testing-guided coverage,
   ClickHouse mode combinations, pure-Rust `MockRegistrar` registration
-  verification, `validity_words` bitmap tests, and `AggregateTestHarness`
-  (`combine` + `aggregate_with_combine`) tests for all 8 aggregate functions
-  (across 7 FFI test modules -- `sequence_match` and `sequence_count` share one
-  state type; `window_funnel_events` shares `WindowFunnelState`). `src/oracle_tests.rs`
+  verification, `FfiState<T>` 64-bit inline layout assertions, `validity_words`
+  bitmap tests, and `AggregateTestHarness` (`combine` +
+  `aggregate_with_combine`) tests for all 8 aggregate functions (across 7 FFI
+  test modules -- `sequence_match` and `sequence_count` share one state type;
+  `window_funnel_events` shares `WindowFunnelState`). `src/oracle_tests.rs`
   checks `window_funnel` against an exhaustive reference and every state for
   order/split/combine-tree invariance (below).
 - **1 doc-test** for the pattern parser
-- **42 in-process integration tests** (`tests/extension_load.rs`): build the real
+- **44 in-process integration tests** (`tests/extension_load.rs`): build the real
   release `cdylib`, append the DuckDB metadata footer via `quack-rs-tools`, `LOAD` it into an
   in-memory DuckDB via `quack_rs_tools::testing::InMemoryDb::open_unsigned()`, and
   exercise all 8 aggregate functions plus the `behavioral_version()` scalar
-  through live SQL — including native `TIMESTAMP_NS` / `TIMESTAMPTZ_NS`
-  sub-microsecond precision, implicit cast unambiguity, and multi-word nullable
-  boolean condition columns
-- **E2E tests** against real DuckDB CLIs: 8 SQL logic test files with 78
-  directives (44 result-checked queries) covering all 8 functions with multiple
-  scenarios (basic, timeout, modes, GROUP BY, no-match, NULL inputs, empty
-  tables, all funnel modes, 5+ conditions, all 8 direction/base combinations),
+  through live SQL — including native `DATE` / `TIMESTAMP_S` / `TIMESTAMP_MS` /
+  `TIMESTAMP_NS` / `TIMESTAMPTZ_NS` overloads, sub-microsecond precision,
+  `±infinity` / overflow handling, and multi-word nullable boolean condition
+  columns
+- **E2E tests** against real DuckDB CLIs: 8 SQL logic test files with 102
+  directives (68 result-checked queries + 34 statements) covering all 8
+  functions with multiple scenarios (basic, timeout, modes, GROUP BY, no-match,
+  NULL inputs, empty tables, all funnel modes, 5+ conditions, all 8
+  direction/base combinations, native `DATE`/`TIMESTAMP_S`/`TIMESTAMP_MS`),
   and `scripts/compat-check.sh`: 25 asserted queries (all functions,
-  `TIMESTAMPTZ`, `TIMESTAMP_NS`, NULLs, error messages, the 794 / 1,048 overload
-  count, a 1- vs 4-thread determinism check; 33 on 2.x, where the crash shapes of
-  duckdb/duckdb#26109 and `TIMESTAMPTZ_NS` checks also run), run on Linux and macOS
-  in DuckDB 2.0.1 and on Linux in 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0
+  `TIMESTAMPTZ`, `TIMESTAMP_NS`, NULLs, error messages, the 1,556 / 1,810
+  overload count, a 1- vs 4-thread determinism check; 33 on 2.x, where the
+  crash shapes of duckdb/duckdb#26109 and `TIMESTAMPTZ_NS` checks also run),
+  run on Linux and macOS in DuckDB 2.0.1 and on Linux in 1.3.2, 1.4.4, 1.4.5,
+  1.5.0, 1.5.6 and 2.0.0
 - **7 Criterion benchmark files** (sessionize, retention, window_funnel, sequence, sort,
   sequence_next_node, sequence_match_events) with combine benchmarks, realistic
   cardinality benchmarks, and throughput reporting up to 1B elements
@@ -422,34 +443,33 @@ optimization history with before/after measurements, algorithmic complexity
 analysis, and the benchmark improvement protocol.
 
 **Last recorded baseline (Criterion 0.8.2, 95% CI of the mean, PERF.md
-Session 21: shared 4-vCPU Xeon @ 2.80 GHz, rustc 1.97.0, `bench` profile).
-These are the Rust state functions without DuckDB; the Session 15 numbers they
-replace came from another machine and, for `window_funnel`, an engine replaced
-in 0.10.0:**
+Session 24: Intel Core Ultra 7 155H, 22 logical CPUs, Linux x86_64, rustc
+1.100.1, `bench` profile). These are the Rust state functions without DuckDB:**
 
-| Function | Scale | Time | Throughput |
+| Function | Scale | Time [95% CI] | Throughput |
 |---|---|---|---|
-| `sessionize_update` | **1 billion** | **1.68 s** | **595 Melem/s** |
-| `retention_combine` | 100 million | 251 ms | 398 Melem/s |
-| `window_funnel_finalize` (8 conditions) | 100 million | 2.12 s | 47 Melem/s |
-| `window_funnel_events_finalize` | 100 million | 1.49 s | 67 Melem/s |
-| `sequence_match` | 100 million | 1.49 s | 67 Melem/s |
-| `sequence_count` | 100 million | 1.50 s | 67 Melem/s |
-| `sequence_match_events` | 100 million | 1.30 s | 77 Melem/s |
-| `sequence_next_node` | 10 million | 587 ms | 17 Melem/s |
+| `sessionize_update` | **1 billion** | **1.18 s [1.11, 1.26]** | **845 Melem/s** |
+| `retention_combine` | 100 million | 104 ms [98.4, 109] | 959 Melem/s |
+| `window_funnel_finalize` (8 conditions) | 100 million | 468 ms [445, 492] | 214 Melem/s |
+| `window_funnel_events_finalize` (8 conditions) | 100 million | 468 ms [419, 511] | 214 Melem/s |
+| `sequence_match` | 100 million | 432 ms [430, 435] | 232 Melem/s |
+| `sequence_count` | 100 million | 472 ms [471, 473] | 212 Melem/s |
+| `sequence_match_events` | 100 million | 430 ms [429, 432] | 232 Melem/s |
+| `sequence_next_node` | 10 million | 265 ms [242, 280] | 37.8 Melem/s |
+| `sequence_next_node_realistic` (100 distinct values) | 10 million | 178 ms [162, 196] | 56.1 Melem/s |
 
-The 100M rows have 10 samples and wide intervals; PERF.md lists them. SQL
-timings come from `scripts/bench-sql.sh` (10M rows, 100,000 groups, 4 threads).
-Session 21 (the machine above) measured 1.5 to 1.9 s per aggregate query,
-`sequence_next_node` 3.3 s, `retention` 0.46 s, and found no change beyond the
-run-to-run spread except `sequence_next_node`, about twice as fast. Session 22
-measured on another machine (Xeon @ 2.10 GHz) 1.0 to 1.4 s per aggregate query,
-`sequence_next_node` 2.6 s, `retention` 0.26 s, and again found no change
-beyond the spread between the build before this branch's changes and this
-branch (ratios 0.93 to 1.07, alternating runs); it also found and fixed the
-`strict_once` cliff (see PERF.md). Compare against numbers measured on the
-same machine in the same session, never against the table above from a
-different machine.
+The 100M rows have 10 samples; PERF.md lists all intervals. SQL timings come
+from `scripts/bench-sql.sh` (10M rows, 100,000 groups, 7 alternating reps in
+DuckDB v2.0.1 LTS on the same machine, release profile with
+`overflow-checks = true`). At `threads=4`, Session 24 measured 0.53–0.59 s for
+`window_funnel`, `window_funnel_events`, `sequence_count`, and
+`sequence_match_events` (`1.01x–1.08x` vs v0.11.0), `0.875 s` for
+`sequence_next_node` (`1.64x` vs v0.11.0 / `1.83x` vs `v0.12-pre`, and `3.42x`
+on 1M tiny 2-row groups), `0.839 s` for `sessionize` (`0.99x` vs v0.11.0 /
+`1.09x` vs `v0.12-pre`), and `0.208 s` for `retention` (`+12–41 ms` vs
+`v0.12-pre`/`v0.11.0` from fresh-process `LOAD` registering 1,810 vs
+1,048/540 overloads). Compare against numbers measured on the same machine in
+the same session, never against the table above from a different machine.
 
 **Real data, end to end:** `scripts/bench-hits.py` runs the eight functions as SQL over the
 public ClickBench `hits` table (1M, 10M or 99,997,497 rows) with pinned file checksums, a scan
@@ -459,13 +479,15 @@ runs, threads and baselines. Results are in `benches/hits/results/`, the method 
 not comparable with ClickBench or ClickHouse numbers (that page says why). Run nothing else on
 the machine while it runs.
 
-Key optimizations: u32 bitmask conditions (eliminates per-event heap alloc),
-in-place O(N) combine (replaces O(N^2) merge-allocate), a
-feasibility-then-greedy sequence matcher (replaced a backtracking search that
-was quadratic per group for patterns with skipping time constraints),
-fast-path linear scans for common pattern shapes, presorted detection, and, for
-`sequence_next_node`, one byte buffer of values per state with 24-byte records
-(replaced an `Arc<str>` per event).
+Key optimizations: inline `FfiState<T>` storage in DuckDB's aggregate arena
+(24–104 B, zero per-group `Box` allocation), `u32` bitmask conditions
+(eliminates per-event heap alloc), `SmallVec` (`union`) inline storage for the
+first 2 events per group, in-place O(N) combine (replaces O(N^2)
+merge-allocate), a feasibility-then-greedy sequence matcher with monotonic
+two-pointer gate cursors and `i32` `DeltaBuf`, fast-path Shift-And and linear
+scans for common pattern shapes, presorted detection, and, for
+`sequence_next_node`, 24-byte `Copy` `StoredEvent` records storing `<= 10 B`
+strings directly inline plus a single byte buffer for `> 10 B` values.
 
 ## ClickHouse Parity Status
 
@@ -558,9 +580,11 @@ Other:
    conditions as false, skip NULL timestamps, keep NULL `sequence_next_node`
    values.
 7. **Units**: `INTERVAL` windows (months rejected); microsecond
-   (`TIMESTAMP`/`TIMESTAMPTZ`) or nanosecond (`TIMESTAMP_NS`/`TIMESTAMPTZ_NS`)
-   timestamps, `(?t)` thresholds in seconds with elapsed time floored (`(?t==N)`
-   means `[N, N+1)`); gaps touching `±infinity` computed exactly in `u64`.
+   (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`,
+   `TIMESTAMP_MS` converted to microseconds) or nanosecond
+   (`TIMESTAMP_NS`/`TIMESTAMPTZ_NS`) timestamps, `(?t)` thresholds in seconds
+   with elapsed time floored (`(?t==N)` means `[N, N+1)`); gaps touching
+   `±infinity` computed exactly in `u64`.
 8. **Accepted input**: we accept pattern whitespace, `'strict'`, and two
    consecutive time constraints after an event; ClickHouse accepts an empty
    pattern and `u64` thresholds.
@@ -580,7 +604,7 @@ Tests are organized as `#[cfg(test)] mod tests` within each module.
 - **Edge cases**: Threshold boundaries, NULL handling, empty inputs
 - **Combine correctness**: Empty combine, boundary detection, associativity,
   config propagation via `AggregateTestHarness`
-- **Property-based tests**: 42 proptest tests verifying algebraic properties
+- **Property-based tests**: 44 proptest tests verifying algebraic properties
   (associativity, commutativity, identity, idempotency, monotonicity),
   including tests at the 32-condition limit, a brute-force check of the
   `strict_once` matching, nanosecond-unit funnel oracle parity, and 3
@@ -615,8 +639,8 @@ Tests are organized as `#[cfg(test)] mod tests` within each module.
   and range rebasing in the byte arena
 
 Run with `cargo test --lib` (unit tests) or `DUCKDB_DOWNLOAD_LIB=1 cargo test
---all-features` (everything). The 585 unit tests take a few
-seconds (the doc-test about 1 s). The 42 in-process integration tests add
+--all-features` (everything). The 603 unit tests take a few
+seconds (the doc-test about 1 s). The 44 in-process integration tests add
 20–35 s when the release `cdylib` must be rebuilt (they build and `LOAD` it)
 and about 5 s once it is cached. CI runs the same tests with
 `cargo nextest run --lib --tests --all-features` plus `cargo test --doc`
@@ -636,7 +660,7 @@ full scale).
 - `e2e.yml` (reusable; `ci.yml` calls it): per platform (Linux + macOS) the
   community Makefile build, the SQL logic tests, and `scripts/compat-check.sh`;
   a `compat` job then loads the Linux binary into older DuckDB CLIs
-- 8 SQL logic test files with 78 directives (44 result-checked queries) in `test/sql/`
+- 8 SQL logic test files with 102 directives (68 result-checked queries + 34 statements) in `test/sql/`
 - `scripts/crash-shapes.sh` runs the three query shapes of duckdb/duckdb#26109
   against a CLI and reports which crash (not part of CI: the outcome is a
   property of the DuckDB release, see the matrix under DuckDB FFI Gotchas)
@@ -654,7 +678,8 @@ the composite action `.github/actions/setup-rust`.
 - **ci.yml**: fmt, clippy, test (Linux, macOS, Windows; nextest `--lib --tests` +
   doc-test), doc, msrv, cross-check (`cargo check --lib` for
   `wasm32-unknown-emscripten`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`
-  and `aarch64-unknown-linux-gnu`), miri, asan, fuzz-smoke (10s per target),
+  and `aarch64-unknown-linux-gnu`), miri, asan, fuzz-smoke (10s per target:
+  `parse`, `sequence`, `funnel`, `next_node`),
   deny (root + `fuzz/`), hygiene (machete, typos, actionlint, zizmor,
   shellcheck, SPDX headers, check-docs), coverage (informational, not a
   `ci-gate` need), e2e (calls `e2e.yml`), and `ci-gate`, the only required
@@ -664,7 +689,8 @@ the composite action `.github/actions/setup-rust`.
   binary into DuckDB v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6 and v2.0.0 (v2.0.1
   runs in the build job) and asserts the results
 - **scheduled.yml**: weekly canaries (RustSec advisories, stable and beta
-  toolchains, `cargo update`, DuckDB nightly); red means look, not blocked
+  toolchains, `cargo update`, DuckDB nightly, and 2-minute `fuzz` runs on
+  `parse`, `sequence`, `funnel`, `next_node`); red means look, not blocked
 - **codeql.yml**: CodeQL static analysis for Rust (push, PR, weekly schedule)
 - **release.yml**: validates the tag against `Cargo.toml`, `description.yml` and
   `CHANGELOG.md`, builds four platforms without a cache, attaches
@@ -681,10 +707,10 @@ the composite action `.github/actions/setup-rust`.
 3. Create `src/ffi/new_function.rs` using quack-rs builders:
    - Use `AggregateFunctionSetBuilder::new("name").overloads(...)` for registration
    - Use `FfiState::<NewFunctionState>::size_callback`/`init_callback`/`destroy_callback`
-   - Use `VectorReader` for input (read_bool, read_str, read_i64, read_interval)
+   - Use `VectorReader` for input (read_bool, try_read_str, read_i64, read_interval)
    - Use `VectorWriter` for output (write_i32, write_bool, write_varchar, set_null)
    - For `LIST(T)` output, use `.returns_logical(LogicalType::list(TypeId::...))` on the
-     builder, and `ListVector` + `VectorWriter` for child data in finalize
+     builder, and `ListBuilder` (`ListVector`) for child data in finalize
    - **CRITICAL**: `combine_in_place` must propagate ALL configuration fields (not just events)
 4. Register in `src/ffi/mod.rs` `register_all()` via `Registrar` trait
 5. Add `pub mod new_function;` to `src/lib.rs`
@@ -839,23 +865,25 @@ Hard-won knowledge from developing this extension. Consult before making changes
   now flattens the state vector, `aggregate_function-c.cpp` in DuckDB 2.0.0),
   which landed on the 2.0 line only: the heads of the `v1.4-andium` and
   `v1.5-variegata` branches still lack it as of 2026-10-29, and the community
-  channel builds v1.4.5, v1.5.6 and 2.0.0. VALIDATED per release with
-  `scripts/crash-shapes.sh` (`window_funnel`, 10 rows); on 2.0.0 the shapes are
-  also asserted by `issue_26109_query_shapes_work_on_duckdb_2`
+  channel builds v1.4.5, v1.5.6 and 2.0.x. VALIDATED per release with
+  `scripts/crash-shapes.sh` (`window_funnel`, 5,000 rows); on 2.0.1 the shapes
+  are also asserted by `issue_26109_query_shapes_work_on_duckdb_2`
   (`tests/extension_load.rs`, all 8 functions, equal to `GROUP BY`),
   `scripts/compat-check.sh` and `scripts/nightly-smoke.py`:
 
-  | Query shape | 1.3.2 | 1.4.4 | 1.4.5 | 1.5.0 | 1.5.6 | 2.0.0 |
-  |---|---|---|---|---|---|---|
-  | `f(.. ORDER BY ts)`, `OVER ()`, `UNBOUNDED..UNBOUNDED FOLLOWING` | crash | crash | crash | crash | crash | ok |
-  | `OVER (PARTITION BY g)`, `OVER (PARTITION BY 1)` (no `ORDER BY`) | crash | crash | crash | ok | ok | ok |
-  | `PARTITION BY g ORDER BY ts` with a bounded or running frame | ok | ok | ok | ok | ok | ok |
+  | Query shape | 1.3.2 | 1.4.4 | 1.4.5 | 1.5.0 | 1.5.6 | 2.0.0 | 2.0.1 |
+  |---|---|---|---|---|---|---|---|
+  | `f(.. ORDER BY ts)`, `OVER ()`, `UNBOUNDED..UNBOUNDED FOLLOWING` | crash | crash | crash | crash | crash | ok | ok |
+  | `OVER (PARTITION BY g)`, `OVER (PARTITION BY 1)` (no `ORDER BY`) | crash | crash | crash | ok | ok | ok | ok |
+  | `PARTITION BY g ORDER BY ts` with a bounded or running frame | ok | ok | ok | ok | ok | ok | ok |
 
-  On 2.0.0 none crashes for any of the 8 functions, and the 7 event functions
-  match the plain aggregate. Documented in README "Known limitations" and the
-  FAQ. A related upstream defect: states of groups never reached (a
-  `GROUP BY .. LIMIT`, an interrupt) are never destroyed, so `sequence_next_node`
-  leaks the bytes it held; the README records the measured sizes.
+  On 2.0.0 and 2.0.1 none crashes for any of the 8 functions, and the 7 event
+  functions match the plain aggregate. Documented in README "Known limitations"
+  and the FAQ. A related upstream defect (still present on 2.0.1 LTS): states of
+  groups never reached (a `GROUP BY .. LIMIT`, an interrupt) are never
+  destroyed, so spilled groups leak their heap buffers (`retention` and 1–2
+  event inline `SmallVec` groups leak nothing); the README records the measured
+  sizes.
 
 - **DuckDB 2.0's C API v2 is not used**: it adds an aggregate bind callback,
   function docs/examples, variadic and named parameters, and order/distinct
@@ -877,8 +905,8 @@ Hard-won knowledge from developing this extension. Consult before making changes
   setter exists.
 
 - **Window usage needs no special registration**: `sessionize` is registered as
-  a plain aggregate (`AggregateFunctionSetBuilder`, 3 overloads on DuckDB 1.x /
-  4 on 2.0+); DuckDB drives any aggregate through update/combine/finalize when
+  a plain aggregate (`AggregateFunctionSetBuilder`, 6 overloads on DuckDB 1.x /
+  7 on 2.0+); DuckDB drives any aggregate through update/combine/finalize when
   it appears in an `OVER` clause. The window-specific care lives in the state,
   not the registration: O(1) combine for segment trees, `timestamp_unit`
   propagation, and `current_row_null` propagating from the right-hand segment so
@@ -887,8 +915,9 @@ Hard-won knowledge from developing this extension. Consult before making changes
 ### Performance Gotchas
 
 - **Combine is the dominant cost**: DuckDB's segment tree calls combine O(n log n)
-  times. Use `combine_in_place` with `Vec::extend_from_slice` (O(N) amortized) rather
-  than `combine` returning a new Vec (O(N^2) total copies for left-fold chains).
+  times. Use `combine_in_place` with `SmallVec::extend_from_slice` / `try_reserve`
+  (O(N) amortized) rather than `combine` returning a new Vec (O(N^2) total copies
+  for left-fold chains).
 
 - **Backtracking sequence search is quadratic; don't reintroduce it**: the old
   lazy depth-first search re-scanned the rest of the group from every start
@@ -904,10 +933,11 @@ Hard-won knowledge from developing this extension. Consult before making changes
   positions from an earlier position — except the end-of-events position `n`
   for vacuous `<`/`<=` gates, which `tail_end` tracks separately. Any change
   must keep the differential proptests against `reference_nfa.rs` green.
-  Its working memory is one bit per event per consuming step plus 8 bytes
-  per event, outside DuckDB's `memory_limit`; the parser caps patterns at
-  1024 steps and every large allocation goes through `try_reserve`, so
-  exhaustion is a SQL error, not an abort.
+  Its working memory is one bit per event per consuming step (or two rolling
+  bitsets for `sequence_match`) plus 4 bytes per event (`u32` `NextTrue` and
+  `i32` `DeltaBuf` below `i32::MAX` events), outside DuckDB's `memory_limit`;
+  the parser caps patterns at 1024 steps and every large allocation goes through
+  `try_reserve`, so exhaustion is a SQL error, not an abort.
 
 - **`strict_once` matching must stay off SipHash**: the bipartite-matching
   cache in `window_funnel.rs` is hit once per (step, event); with
@@ -918,22 +948,29 @@ Hard-won knowledge from developing this extension. Consult before making changes
 - **Running window frames are quadratic for event-collecting states**:
   DuckDB's segment tree combines a full copy of the frame's events into each
   row's state and finalizes ~2,048 such states at once (40,000-row running
-  frame: 11.1 s, 1.25 GB). The C API has no window callback, so this cannot
-  be fixed in the extension; it is documented in the README and FAQ.
+  frame on DuckDB 2.0.1: 3.35 s, 712 MB; bounded `ROWS 1000 PRECEDING`: 0.23 s,
+  80 MB; both `sessionize` and `retention` are constant-size exceptions at ~48 MB
+  flat). The C API has no window callback, so this cannot be fixed in the
+  extension; it is documented in the README and FAQ.
 
 - **Presorted detection before sort**: DuckDB often provides timestamp-ordered data.
   An O(n) `windows(2).all()` check before `sort_unstable_by_key` avoids O(n log n)
   for the common case.
 
-- **`sequence_next_node` keeps values in one byte buffer per state**: each event
-  is a 24-byte `Copy` record with a `(start, len)` range into the buffer, and a
-  value equal to the previous event's is stored once. This replaced an
-  `Arc<str>` per event (0.10.1), whose allocation was infallible (an abort
-  under memory pressure instead of a SQL error) and was lost wholesale when
-  DuckDB abandons a grouped scan. Measured on DuckDB 2.0.0, 10M rows in 100k
-  groups, 4 threads: CPU time median 5.08 s to 2.66 s. Growth goes through
-  `try_push` / `try_combine_in_place`, which return `StoreError` that the FFI
-  reports as a SQL error; do not reintroduce a per-event allocation.
+- **`sequence_next_node` stores `<= 10 B` values inline and spills longer values
+  into one byte buffer per state**: each `StoredEvent` is a 24-byte `Copy`
+  record storing up to 10 UTF-8 bytes directly inline (zero heap allocation,
+  zero second-buffer DRAM miss during `update`, pure `memcpy` during `combine`),
+  falling back to a `(start, len)` span into one per-state `String` buffer (with
+  adjacent deduplication) only for `> 10 B` values. The first 2 events live
+  inline in `SmallVec<[StoredEvent; 2]>` (`SequenceNextNodeState` = 96 B,
+  `FfiState` = 104 B), so 1–2 event short-value groups make zero heap
+  allocations and leak nothing on early `LIMIT`. Measured on DuckDB 2.0.1 LTS,
+  10M rows in 100k groups, 4 threads: `1.434 s` (v0.11.0) / `1.605 s`
+  (`v0.12-pre`) → `0.875 s` (`1.64x` / `1.83x`), and `3.42x` on 1M tiny 2-row
+  groups. Growth goes through `try_push` / `try_combine_in_place`, which return
+  `StoreError` that the FFI reports as a SQL error; do not reintroduce a
+  per-event allocation.
 
 - **Radix sort is wrong for embedded-key structs**: LSD radix sort (8-bit, 8 passes)
   on 16-byte `Event` structs was 4.3x slower than pdqsort at 100M elements due to

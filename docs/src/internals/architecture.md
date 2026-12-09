@@ -23,12 +23,12 @@ src/
   retention.rs                 Bitmask-based cohort retention (O(1) combine)
   window_funnel.rs             Port of ClickHouse windowFunnel, combinable mode bitflags
   sequence.rs                  Sequence match/count/events state management
-  sequence_next_node.rs        Next event value after pattern match (one byte buffer per state)
+  sequence_next_node.rs        Next event value after pattern match (10 B inline StoredEvent + byte buffer for >10 B)
   oracle_tests.rs              Test-only: window_funnel vs an exhaustive reference; order/combine invariance
   ffi/
     mod.rs                     register_all<R: Registrar>() dispatcher + dynamic TIMESTAMPTZ_NS probing
     view.rs                    Safe views over DuckDB's raw handles (DataChunk, validity_words): the only unsafe constructors
-    sessionize.rs              FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 3/4 overloads)
+    sessionize.rs              FFI via quack-rs AggregateFunctionSetBuilder (fixed arguments, 6/7 overloads)
     retention.rs               FFI via quack-rs builder + returns_logical(LIST(BOOLEAN)) + ListBuilder
     window_funnel.rs           FFI via quack-rs builder + FfiState + VectorReader/VectorWriter
     window_funnel_events.rs    FFI sharing window_funnel update/combine + LIST(<ts>) finalize
@@ -66,38 +66,53 @@ the Rust state):
 
 | Callback | Purpose |
 |---|---|
-| `state_size` | Returns the byte size of the aggregate state |
-| `state_init` | Initializes a new state (heap-allocates the Rust struct) |
+| `state_size` | Returns the byte size of the inline `FfiState<T>` |
+| `state_init` | Initializes a new `T` inline in DuckDB's aggregate state arena (zero per-group `Box` allocation) |
 | `state_update` | Processes input rows, updating the state |
 | `state_combine` | Merges two states (used by DuckDB's segment tree) |
 | `state_finalize` | Produces the output value from a state |
 
 Each FFI module uses `quack_rs::aggregate::FfiState<T>` for safe state
-management. `FfiState<T>` handles heap allocation, null-checked access via
-`with_state_mut()`, and memory reclamation — replacing hand-rolled
-`Box::from_raw` patterns.
+management. In `quack-rs` 0.21.0, every type within `INLINE_LIMIT = 256` bytes
+is stored **inline** directly inside DuckDB's aggregate state arena — zero
+per-group `Box` allocation — with null-checked `with_state_mut()` accessors and
+in-place `drop` on `destroy` (freeing any spilled heap buffers). With
+`smallvec/union` enabled, all five aggregate states sit well below the 256-byte
+limit (64-bit sizes asserted in `src/ffi/mod.rs`):
+
+| State struct | Rust size | `FfiState<T>` size | Inline storage |
+|---|---|---|---|
+| `RetentionState` | 16 B | 24 B | 100% inline (`u32` bitmask, zero heap allocations) |
+| `SessionizeBoundaryState` | 48 B | 56 B | 100% inline (`Copy`, fits in a single 64-byte cache line) |
+| `WindowFunnelState` | 64 B | 72 B | First 2 `Event`s inline in `SmallVec<[Event; 2]>` |
+| `SequenceState` | 72 B | 80 B | First 2 `Event`s inline in `SmallVec<[Event; 2]>` |
+| `SequenceNextNodeState` | 96 B | 104 B | First 2 `StoredEvent`s inline in `SmallVec<[StoredEvent; 2]>` + `<= 10 B` values inline |
 
 ### Function Sets for Variadic Signatures
 
 DuckDB does not provide a `duckdb_aggregate_function_set_varargs` API. To support
 variable numbers of boolean condition parameters, each variadic function is
 registered as a **function set** with one overload per arity, and for each
-function with a timestamp argument one per supported timestamp type (`TIMESTAMP`,
-`TIMESTAMPTZ`, `TIMESTAMP_NS` on all releases, plus `TIMESTAMPTZ_NS` on DuckDB
-2.0+, probed dynamically at load time via
-`LogicalType::try_new(TypeId::TimestampTzNs)`):
+function with a timestamp argument one per supported timestamp type: six native
+types on all DuckDB 1.x releases (`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`,
+`DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`), plus `TIMESTAMPTZ_NS` on DuckDB 2.0+,
+probed dynamically at load time via `LogicalType::try_new(TypeId::TimestampTzNs)`.
+Registering `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` natively avoids DuckDB's
+implicit-cast preference for `TIMESTAMP_NS` (`TargetTypeCost(TIMESTAMP_NS) =
+119 < 120`): they convert losslessly to `i64` microseconds internally and return
+`TIMESTAMP[]` on `*_events` functions for backward compatibility.
 
 | Function | Conditions | Overloads (DuckDB 1.x / 2.0+) |
 |---|---|---|
 | `retention` (no timestamp) | 2 to 32 | 31 |
-| `sequence_match`, `sequence_count`, `sequence_match_events` | 2 to 32 | 93 / 124 each |
-| `window_funnel`, `window_funnel_events` | 1 to 32, with and without a mode `VARCHAR` | 192 / 256 each |
-| `sequence_next_node` | base condition + 1 to 32 event conditions | 96 / 128 |
+| `sequence_match`, `sequence_count`, `sequence_match_events` | 2 to 32 | 186 / 217 each |
+| `window_funnel`, `window_funnel_events` | 1 to 32, with and without a mode `VARCHAR` | 384 / 448 each |
+| `sequence_next_node` | base condition + 1 to 32 event conditions | 192 / 224 |
 
-The `sessionize` function has a fixed two-parameter signature (3 overloads on
-DuckDB 1.x, 4 on DuckDB 2.0+, one per supported timestamp type) and does not
-require a variadic arity loop; neither does the `behavioral_version()` scalar.
-In all, 794 overloads on DuckDB 1.x and 1,048 on DuckDB 2.0+.
+The `sessionize` function has a fixed two-parameter signature (6 overloads on
+DuckDB 1.x, 7 on DuckDB 2.0+, one per supported timestamp type) and does not
+require a variadic arity loop; neither does the `behavioral_version()` scalar
+(1 overload). In all, 1,556 overloads on DuckDB 1.x and 1,810 on DuckDB 2.0+.
 
 ### Entry Point via quack-rs
 
@@ -117,8 +132,9 @@ a Rust SDK for DuckDB loadable extensions. It provides:
 - **`AggregateFunctionSetBuilder`**: Safe registration of function sets with
   automatic per-overload naming. Supports both `.returns(TypeId)` for simple types
   and `.returns_logical(LogicalType)` for parameterized types like `LIST(T)`.
-- **`FfiState<T>`**: Null-checked state management with `with_state_mut()`
-  returning `Option<&mut T>`, safe init/destroy lifecycle.
+- **`FfiState<T>`**: Inline arena state management (up to 256 B; all five
+  states 24–104 B, zero per-group `Box` allocation) with null-checked
+  `with_state_mut()` returning `Option<&mut T>` and safe init/destroy lifecycle.
 - **`DataChunk` / `VectorReader`**: Safe chunk and input reading
   (`DataChunk::from_raw`, `read_bool()`, `try_read_str()`, `read_i64()`,
   `read_interval()`, `is_valid()`, `all_valid()`, `validity_words()`,
@@ -155,7 +171,8 @@ The in-process extension-load tests sit behind the `e2e` feature, which makes
 with no DuckDB library at all.
 
 The extension uses only the stable C API (`AbiPolicy::Strict`, enforced with
-`QUACK_RS_REQUIRE_STRICT_ABI=1`). The `.duckdb_extension` file is
+`QUACK_RS_REQUIRE_STRICT_ABI=1`; 76 of 548 slots used, highest is 306, stable
+prefix is 357 — verified by `scripts/check-stable-api.py`). The `.duckdb_extension` file is
 stamped with C API version `v1.2.0` and ABI type `C_STRUCT`, so one binary
 loads into DuckDB 1.3.2 and later (CI checks 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6, 2.0.0, and 2.0.1).
 
@@ -310,8 +327,8 @@ flowchart TB
 | `sequence_*` | In-place event append | O(m) |
 | `sequence_next_node` | In-place event append | O(m) |
 
-The in-place combine (`combine_in_place`) extends `self.events` directly instead
-of allocating a new `Vec`. This reduces a left-fold chain from O(N^2) total
+The in-place combine (`combine_in_place`) extends `self.events` in place instead
+of allocating a new buffer. This reduces a left-fold chain from O(N^2) total
 copies to O(N) amortized. Events are sorted once during finalize, not during
 combine. This deferred sorting strategy avoids redundant work.
 
@@ -322,7 +339,7 @@ Events are sorted with an unstable sort (pdqsort) on a total key:
 | State | Sort key |
 |---|---|
 | `Event` (`window_funnel`, `window_funnel_events`, `sequence_*`) | `(timestamp, conditions)` |
-| `NextNodeEvent` (`sequence_next_node`) | `(timestamp, value, base_condition, conditions)` |
+| `StoredEvent` (`sequence_next_node`) | `(timestamp, value, base_condition, conditions)` |
 
 1. An O(n) presorted check (`windows(2)` over the same key) detects input that
    is already in key order and skips the sort entirely.

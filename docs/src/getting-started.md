@@ -397,8 +397,8 @@ WHERE function_name IN ('sessionize', 'retention', 'window_funnel',
 ORDER BY function_name;
 ```
 
-All eight aggregate functions and `behavioral_version` should appear (794
-overloads on DuckDB 1.x or 1,048 on DuckDB 2.0+ with `TIMESTAMPTZ_NS`: `SELECT
+All eight aggregate functions and `behavioral_version` should appear (1,556
+overloads on DuckDB 1.x or 1,810 on DuckDB 2.0+ with `TIMESTAMPTZ_NS`: `SELECT
 count(*)` without `DISTINCT` returns that). If some are missing, check that
 you loaded the current build (`SELECT behavioral_version();`) and that your
 DuckDB is v1.3.2 or newer.
@@ -450,7 +450,7 @@ tests (feature `e2e`) load the build into a real DuckDB, so a bare
 
 ## Running Tests
 
-The extension includes 585 unit tests, 42 in-process integration tests
+The extension includes 603 unit tests, 44 in-process integration tests
 (`tests/extension_load.rs`), and 1 doc-test:
 
 ```bash

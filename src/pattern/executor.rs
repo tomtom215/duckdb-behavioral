@@ -46,6 +46,7 @@
 use crate::common::event::{Event, MAX_EVENT_CONDITIONS};
 use crate::common::timestamp::{MICROS_PER_SECOND, NANOS_PER_SECOND, TimestampUnit};
 use crate::pattern::parser::{CompiledPattern, PatternError, PatternStep, TimeOp};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// Ticks per second for microsecond timestamps (const generic parameter).
@@ -929,8 +930,6 @@ fn normalize_tail(raw: &[GapStep]) -> Gap {
 
 /// A pattern split into event-consuming steps and the gaps after them.
 struct Plan {
-    /// Original step count before gap normalization (for error messages).
-    original_steps: usize,
     /// One entry per `(?N)` (`Some(N - 1)`) or `.` (`None`), in order.
     consumers: Vec<Option<usize>>,
     /// `gaps[k]` holds the normalized non-consuming steps after consumer `k`;
@@ -971,11 +970,7 @@ impl Plan {
             consumers.push(consumer);
         }
         gaps.push(normalize_tail(&current));
-        Self {
-            original_steps: pattern.steps.len(),
-            consumers,
-            gaps,
-        }
+        Self { consumers, gaps }
     }
 }
 
@@ -1098,9 +1093,15 @@ impl NextTrue {
     ) -> Result<Self, PatternError> {
         let len = matcher.len();
         if let Ok(len_u32) = u32::try_from(len) {
-            Ok(Self::U32(matcher.try_vec(len + 1, len_u32)?))
+            Ok(Self::U32(Matcher::<TICKS_PER_SEC>::try_vec(
+                len + 1,
+                len_u32,
+            )?))
         } else {
-            Ok(Self::Usize(matcher.try_vec(len + 1, len)?))
+            Ok(Self::Usize(Matcher::<TICKS_PER_SEC>::try_vec(
+                len + 1,
+                len,
+            )?))
         }
     }
 
@@ -1481,30 +1482,27 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         earliest.or_else(|| at_end.then_some(len))
     }
 
-    /// The error for a working-memory allocation that failed.
-    fn out_of_memory(&self) -> PatternError {
+    /// Non-allocating error for a working-memory allocation that failed.
+    const fn out_of_memory() -> PatternError {
         PatternError {
-            message: format!(
-                "out of memory matching a pattern of {} steps against {} events in one group",
-                self.plan.original_steps,
-                self.len()
-            ),
+            message: Cow::Borrowed("out of memory while matching sequence pattern for one group"),
             position: PatternError::NO_POSITION,
         }
     }
 
     /// Allocates `len` copies of `value`, reporting failure instead of
     /// aborting the process.
-    fn try_vec<T: Clone>(&self, len: usize, value: T) -> Result<Vec<T>, PatternError> {
+    fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, PatternError> {
         let mut v = Vec::new();
-        v.try_reserve_exact(len).map_err(|_| self.out_of_memory())?;
+        v.try_reserve_exact(len)
+            .map_err(|_| Self::out_of_memory())?;
         v.resize(len, value);
         Ok(v)
     }
 
     /// An all-clear bit set over the event positions.
     fn try_bits(&self) -> Result<Bits, PatternError> {
-        Ok(Bits(self.try_vec(self.len().div_ceil(64), 0u64)?))
+        Ok(Bits(Self::try_vec(self.len().div_ceil(64), 0u64)?))
     }
 
     /// Fills `top` with all positions feasible at consumer `last` (including
@@ -1607,7 +1605,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         let mut levels = Vec::new();
         levels
             .try_reserve_exact(last + 1)
-            .map_err(|_| self.out_of_memory())?;
+            .map_err(|_| Self::out_of_memory())?;
         let mut top = self.try_bits()?;
         self.fill_top_level(last, with_tail, &mut top);
         if top.is_empty() {
@@ -1710,7 +1708,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         &self,
         k: usize,
         reach: &mut Bits,
-        delta: &mut Option<Vec<i64>>,
+        delta: &mut Option<DeltaBuf>,
     ) -> Result<(), PatternError> {
         let Some(steps) = self.plan.gaps[k].as_slice() else {
             reach.clear();
@@ -1766,15 +1764,15 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         steps: &[GapStep],
         k: usize,
         reach: &mut Bits,
-        delta: &mut Option<Vec<i64>>,
+        delta: &mut Option<DeltaBuf>,
     ) -> Result<(), PatternError> {
         let len = self.len();
         let delta_buf = match delta {
             Some(buf) => {
-                buf.fill(0);
+                buf.clear();
                 buf
             }
-            None => delta.insert(self.try_vec(len + 1, 0i64)?),
+            None => delta.insert(DeltaBuf::try_new(self)?),
         };
         let mut cursors: Vec<StepCursor> = Vec::with_capacity(steps.len());
         if let Some((&last, init)) = steps.split_last() {
@@ -1786,19 +1784,12 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         for b in (0..len).filter(|&b| reach.get(b)) {
             for (lo, hi) in self.candidates_cursor(steps, &mut cursors, b) {
                 if lo < hi {
-                    delta_buf[lo] += 1;
-                    delta_buf[hi] -= 1;
+                    delta_buf.add_range(lo, hi);
                 }
             }
         }
-        let mut covering = 0;
         reach.clear();
-        for (b, d) in delta_buf.iter().take(len).enumerate() {
-            covering += d;
-            if covering > 0 && self.consumes(k + 1, b) {
-                reach.set(b);
-            }
-        }
+        delta_buf.apply_to_reach(len, reach, |b| self.consumes(k + 1, b));
         Ok(())
     }
 
@@ -1854,7 +1845,7 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         for b in (0..len).filter(|&b| self.consumes(0, b)) {
             reach.set(b);
         }
-        let mut delta: Option<Vec<i64>> = None;
+        let mut delta: Option<DeltaBuf> = None;
         let mut furthest = None;
         let mut reached_last = false;
         for k in 0..num_consumers {
@@ -1899,6 +1890,73 @@ impl<'a, const TICKS_PER_SEC: u64> Matcher<'a, TICKS_PER_SEC> {
         let b0 = levels[0].next_set(0, len);
         debug_assert!(b0 < len, "the furthest consumer is reachable");
         Ok(self.walk_timestamps(&levels, b0))
+    }
+}
+
+/// Difference-array scratch buffer for [`Matcher::reach_next_by_ranges`].
+///
+/// Selects `Vec<i32>` whenever `len < i32::MAX as usize`, halving peak scratch
+/// memory (`80 MB -> 40 MB` at 10M events), with a `Vec<i64>` fallback for
+/// streams exceeding `i32::MAX` events.
+enum DeltaBuf {
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+}
+
+impl DeltaBuf {
+    fn try_new<const TICKS_PER_SEC: u64>(
+        matcher: &Matcher<'_, TICKS_PER_SEC>,
+    ) -> Result<Self, PatternError> {
+        let len = matcher.len();
+        if i32::try_from(len).is_ok_and(|n| n < i32::MAX) {
+            Ok(Self::I32(Matcher::<TICKS_PER_SEC>::try_vec(len + 1, 0i32)?))
+        } else {
+            Ok(Self::I64(Matcher::<TICKS_PER_SEC>::try_vec(len + 1, 0i64)?))
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::I32(buf) => buf.fill(0),
+            Self::I64(buf) => buf.fill(0),
+        }
+    }
+
+    #[inline]
+    fn add_range(&mut self, lo: usize, hi: usize) {
+        match self {
+            Self::I32(buf) => {
+                buf[lo] += 1;
+                buf[hi] -= 1;
+            }
+            Self::I64(buf) => {
+                buf[lo] += 1;
+                buf[hi] -= 1;
+            }
+        }
+    }
+
+    fn apply_to_reach(&self, len: usize, reach: &mut Bits, consumes: impl Fn(usize) -> bool) {
+        match self {
+            Self::I32(buf) => {
+                let mut covering = 0i32;
+                for (b, &d) in buf.iter().take(len).enumerate() {
+                    covering += d;
+                    if covering > 0 && consumes(b) {
+                        reach.set(b);
+                    }
+                }
+            }
+            Self::I64(buf) => {
+                let mut covering = 0i64;
+                for (b, &d) in buf.iter().take(len).enumerate() {
+                    covering += d;
+                    if covering > 0 && consumes(b) {
+                        reach.set(b);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3155,12 +3213,39 @@ mod memory_tests {
     /// abort of the host process.
     #[test]
     fn failed_allocation_is_an_error() {
-        let pattern = parse_pattern("(?1).(?2)").unwrap();
-        let events = vec![Event::new(0, 0b01), Event::new(1, 0b10)];
-        let matcher = Matcher::<MICROS_PER_SEC>::new(&pattern, &events);
-        let err = matcher.try_vec(usize::MAX / 2, 0u64).unwrap_err();
+        let _pattern = parse_pattern("(?1).(?2)").unwrap();
+        let _events = [Event::new(0, 0b01), Event::new(1, 0b10)];
+        let err = Matcher::<MICROS_PER_SEC>::try_vec(usize::MAX / 2, 0u64).unwrap_err();
         assert!(err.message.contains("out of memory"), "{err}");
-        assert!(err.message.contains("3 steps against 2 events"), "{err}");
+        assert_eq!(err.position, PatternError::NO_POSITION);
+        assert!(
+            matches!(err.message, Cow::Borrowed(_)),
+            "OOM error must not allocate on the heap"
+        );
+    }
+
+    #[test]
+    fn delta_buf_uses_i32_and_marks_overlapping_ranges() {
+        let pattern = parse_pattern("(?1)(?t==1)(?2)").unwrap();
+        let events = vec![
+            Event::new(0, 0b01),
+            Event::new(1_000_000, 0b10),
+            Event::new(2_000_000, 0b10),
+        ];
+        let matcher = Matcher::<MICROS_PER_SEC>::new(&pattern, &events);
+        let mut delta = DeltaBuf::try_new(&matcher).unwrap();
+        assert!(matches!(delta, DeltaBuf::I32(_)));
+        delta.add_range(1, 2);
+        delta.add_range(1, 3);
+        let mut reach = matcher.try_bits().unwrap();
+        delta.apply_to_reach(events.len(), &mut reach, |b| b > 0);
+        assert!(!reach.get(0));
+        assert!(reach.get(1));
+        assert!(reach.get(2));
+        delta.clear();
+        reach.clear();
+        delta.apply_to_reach(events.len(), &mut reach, |_| true);
+        assert!(reach.is_empty());
     }
 
     /// `Bits::next_set` across word boundaries and at the end.

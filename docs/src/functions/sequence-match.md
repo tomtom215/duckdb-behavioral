@@ -15,7 +15,7 @@ sequence_match(pattern VARCHAR, timestamp TIMESTAMP,
 | Parameter | Type | Description |
 |---|---|---|
 | `pattern` | `VARCHAR` | Pattern string using the syntax described below |
-| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
 **Returns:** `BOOLEAN` -- `true` if the event stream contains a subsequence
@@ -119,13 +119,14 @@ A malformed pattern aborts the query with the parser's position-annotated
 message instead of silently returning `NULL`:
 
 ```text
-invalid sequence pattern '(?1)(?': pattern error at position 6: ...
+sequence_match: invalid sequence pattern '(?1)(?': pattern error at position 6: ...
 ```
 
 So do a condition number above the number of conditions passed
-(`condition (?3) is out of range; 2 conditions were passed`) and a time
-constraint with no `(?N)` or `.` before it (`time constraint must follow an
-event condition`).
+(`condition (?3) is out of range; 2 conditions were passed (valid range: (?1)..=(?2))`)
+and a time constraint with no `(?N)` or `.` before it (`time constraint must
+follow an event condition`). Long invalid pattern strings are truncated at 60
+UTF-8 characters in error output.
 
 A pattern of more than 1024 steps or more than 64 KiB of raw pattern text is
 rejected; consecutive `.*` count once. Condition indices must be in `1..=32`.
@@ -141,19 +142,24 @@ group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
-(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
+probed dynamically at load time) are all accepted via native overloads:
 
 - `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
 - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
   preserving exact sub-microsecond ordering and nanosecond-accurate `(?t)`
   whole-second boundaries (e.g., 999,999,999 ns floors to 0 s while
   1,000,000,000 ns floors to 1 s).
+- `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively (avoiding
+  DuckDB's implicit-cast preference for `TIMESTAMP_NS`) and convert losslessly
+  to `i64` microseconds internally, preserving DuckDB's `±infinity` sentinels
+  and the full `±290,000`-year range (finite values outside signed 64-bit
+  microseconds raise a SQL error).
 - For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
   independent of the session time zone (casting to naive `TIMESTAMP` instead
   converts to local time, which can reorder events around a daylight-saving
   change).
-- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 

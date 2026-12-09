@@ -22,10 +22,10 @@ window_funnel_events(window INTERVAL, mode VARCHAR, timestamp TIMESTAMP,
 |---|---|---|
 | `window` | `INTERVAL` | Maximum time window from the first step |
 | `mode` | `VARCHAR` | Optional comma-separated mode string |
-| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Funnel step conditions (1 to 32) |
 
-**Returns:** `TIMESTAMP[]` (`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]` matching the input timestamp type) -- one timestamp per matched funnel step, in match
+**Returns:** `TIMESTAMP[]` (`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]` matching the input timestamp type; `TIMESTAMP[]` for `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS`) -- one timestamp per matched funnel step, in match
 order. The list length always equals `window_funnel`'s return value for the
 same arguments. Empty list when the entry condition never matched.
 
@@ -90,20 +90,24 @@ every row of a group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
-(DuckDB 2.0+, probed dynamically at load time) are all accepted natively, and
-the returned list matches the input timestamp type (`TIMESTAMP[]`,
-`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`):
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
+probed dynamically at load time) are all accepted via native overloads:
 
-- `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
+- `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch and
+  return `TIMESTAMP[]` and `TIMESTAMPTZ[]`, respectively.
 - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
-  preserving exact sub-microsecond precision.
+  preserving exact sub-microsecond precision and returning `TIMESTAMP_NS[]` and
+  `TIMESTAMPTZ_NS[]`.
+- `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively (avoiding
+  DuckDB's implicit-cast preference for `TIMESTAMP_NS`), convert losslessly to
+  `i64` microseconds internally (preserving `±infinity` and the full
+  `±290,000`-year range; finite overflow raises a SQL error), and return
+  `TIMESTAMP[]` for backward compatibility.
 - For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
   independent of the session time zone (casting to naive `TIMESTAMP` instead
   converts to local time, which can reorder events around a daylight-saving
   change).
-- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`
-  (returning `TIMESTAMP[]`).
 
 ## Implementation
 

@@ -204,3 +204,35 @@ SELECT window_funnel(INTERVAL '-1 hour', ts, event = 'view', event = 'cart')
 FROM funnel_events;
 ----
 must be non-negative
+
+# Native TIMESTAMP_NS preserves sub-microsecond strict_increase ordering
+query I
+SELECT window_funnel(INTERVAL '1 second', 'strict_increase', ts, e = 'a', e = 'b')
+FROM (VALUES
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'a'),
+    ('2024-01-01 00:00:00.000000400'::TIMESTAMP_NS, 'b')) t(ts, e);
+----
+2
+
+# Native TIMESTAMPTZ
+query I
+SELECT window_funnel(INTERVAL '1 hour', ts, e = 'a', e = 'b', e = 'c')
+FROM (VALUES
+    ('2024-01-01 00:00:00+00'::TIMESTAMPTZ, 'a'),
+    ('2024-01-01 00:10:00+00'::TIMESTAMPTZ, 'b'),
+    ('2024-01-01 00:20:00+00'::TIMESTAMPTZ, 'c')) t(ts, e);
+----
+3
+
+# Native DATE, TIMESTAMP_S, and TIMESTAMP_MS across pre-1677 and post-2262 dates
+query III
+SELECT
+    window_funnel(INTERVAL '2 days', d, e = 'a', e = 'b'),
+    window_funnel(INTERVAL '2 days', ts_s, e = 'a', e = 'b'),
+    window_funnel(INTERVAL '2 days', ts_ms, e = 'a', e = 'b')
+FROM (VALUES
+    (DATE '1600-01-01', '1600-01-01 00:00:00'::TIMESTAMP_S, '1600-01-01 00:00:00.100'::TIMESTAMP_MS, 'a'),
+    (DATE '1600-01-02', '1600-01-02 00:00:00'::TIMESTAMP_S, '1600-01-02 00:00:00.200'::TIMESTAMP_MS, 'b'),
+    (DATE '2300-01-01', '2300-01-01 00:00:00'::TIMESTAMP_S, '2300-01-01 00:00:00.300'::TIMESTAMP_MS, 'c')) t(d, ts_s, ts_ms, e);
+----
+2	2	2

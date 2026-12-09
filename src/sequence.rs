@@ -148,7 +148,9 @@ impl SequenceState {
     /// `other`'s compiled form, so finalize does not recompile it. (The FFI
     /// layer rejects groups whose rows carry different patterns.)
     pub fn combine_in_place(&mut self, other: &Self) {
-        self.events.extend_from_slice(&other.events);
+        if !other.events.is_empty() {
+            self.events.extend_from_slice(&other.events);
+        }
         self.has_valid_row |= other.has_valid_row;
         self.timestamp_unit = self.timestamp_unit.combine(other.timestamp_unit);
         if self.pattern_str.is_none() {
@@ -511,6 +513,12 @@ mod tests {
         a.combine_in_place(&b);
         // Should have all 3 events, not just b's
         assert_eq!(a.events.len(), 3);
+    }
+
+    #[test]
+    fn test_sequence_state_layout_with_smallvec_union() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<SequenceState>(), 72);
     }
 
     #[test]

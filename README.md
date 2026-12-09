@@ -105,10 +105,14 @@ a C compiler and Python 3.
 | `sequence_match_events` | `(VARCHAR, TIMESTAMP, BOOLEAN, ...)` | `TIMESTAMP[]` | When did each pattern step happen? |
 | `sequence_next_node` | `(VARCHAR, VARCHAR, TIMESTAMP, VARCHAR, BOOLEAN, ...)` | `VARCHAR` | What did the user do right after (or before) a pattern? |
 
-Every `TIMESTAMP` argument also accepts `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB
-1.3.2+), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically at load time);
-`window_funnel_events` and `sequence_match_events` return the matching list type
-(`TIMESTAMP[]`, `TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
+Every `TIMESTAMP` argument natively accepts `TIMESTAMP`, `TIMESTAMPTZ`,
+`TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS` (all DuckDB 1.3.2+
+releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+, probed dynamically at load time);
+`DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` convert losslessly to microseconds
+internally and return `TIMESTAMP[]` on `window_funnel_events` and
+`sequence_match_events` (preserving backward compatibility), while the other
+four return their matching list type (`TIMESTAMP[]`, `TIMESTAMPTZ[]`,
+`TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]`).
 `behavioral_version()` returns the loaded version. `window_funnel` and
 `window_funnel_events` take 1 to 32 conditions, `retention` and the `sequence_*`
 pattern functions 2 to 32, and `sequence_next_node` a base condition plus 1 to
@@ -335,62 +339,78 @@ depend on thread count or row order.
   themselves, so on DuckDB older than 2.0 use `GROUP BY` (and a join to put the
   result back on each row) or a bounded frame. Details:
   [FAQ](https://tomtom215.github.io/duckdb-behavioral/faq.html#which-query-shapes-crash-duckdb).
-- **`GROUP BY … LIMIT n` without `ORDER BY` leaks memory.** When DuckDB stops a
-  grouped scan early (`LIMIT`, an interrupt) it never destroys the aggregate
-  states it did not reach, so each unreached group's collected events stay
-  allocated until the process exits. Measured: ~77 MB lost per query for
-  300,000 groups of 10 events (`window_funnel_events`, `sequence_count`), 136 MB
-  for `sequence_next_node`. Put `ORDER BY` before `LIMIT`, or materialise the
-  aggregate first; a long-lived process that runs such queries repeatedly will
-  grow. This is DuckDB's behaviour for every aggregate that owns heap memory.
+- **`GROUP BY … LIMIT n` without `ORDER BY` leaks memory for spilled groups.**
+  When DuckDB stops a grouped scan early (`LIMIT`, an interrupt) it never
+  destroys the aggregate states it did not reach, so any heap-allocated event
+  buffers stay allocated until the process exits. Confirmed still present on
+  DuckDB 2.0.1 LTS: for 300,000 groups of 10 events, each `LIMIT 10` query
+  leaks ~37 MB for `window_funnel_events` and `sequence_count` and ~124 MB for
+  `sequence_next_node`. By contrast, `retention` (`+0.01 MB`, 100% inline) and
+  small 1–2 matching-event groups in `window_funnel` (`+0.01 MB`), `sequence_*`,
+  and 1–2 event `<= 10 B` `sequence_next_node` groups (`+0.00 MB`) stay inline
+  inside DuckDB's aggregate state arena and leak nothing. Put `ORDER BY` before
+  `LIMIT`, or materialise the aggregate first; a long-lived process that runs
+  such queries repeatedly over larger groups will grow. This is DuckDB's
+  behaviour for every aggregate that owns heap memory.
 - **`sessionize` needs an ordered window.** Use `OVER (… ORDER BY ts)` with an
   ascending order: a descending order, or another column, is an error
   (`rows must arrive in ascending timestamp order`), and as a plain aggregate
   (no `OVER`) a run is correct or that error, depending on thread scheduling.
-- **Running window frames are quadratic.** In `OVER (ORDER BY ts)` every row is a
-  separate aggregate over all earlier rows, and DuckDB holds about 2,048 such
-  frames at once: one 40,000-row partition took 11–12 s and 1.2 GB for
-  `window_funnel` (DuckDB 1.5.6 and 2.0.0, one thread). Partition by user, bound
-  the frame (`ROWS 1000 PRECEDING`), or use `GROUP BY`. `sessionize` is the
-  exception; its state is constant-size.
+- **Running window frames are quadratic for event-collecting functions.** In
+  `OVER (ORDER BY ts)` every row is a separate aggregate over all earlier rows,
+  and DuckDB holds about 2,048 such frames at once: one 40,000-row partition
+  took 3.35 s and 712 MB for `window_funnel` on DuckDB 2.0.1 (bounded
+  `ROWS 1000 PRECEDING`: 0.23 s and 80 MB). Partition by user, bound the frame
+  (`ROWS 1000 PRECEDING`), or use `GROUP BY`. Both `sessionize` and `retention`
+  are constant-size exceptions (non-quadratic `O(N log N)`, flat ~48 MB RAM at
+  40,000 rows on DuckDB 2.0.1).
 - **No cancellation within one group.** DuckDB's C API gives an aggregate no way
   to observe an interrupt, so Ctrl-C takes effect once the group being finalized
-  is done: 0.8–1.3 s for 10 million events and a 3- to 5-step `sequence_*`
-  pattern, longer for very long patterns (capped at 1,024 steps).
-- **Memory outside `memory_limit`.** Collected events (16 bytes each; 24 plus the
-  value bytes for `sequence_next_node`) live on the Rust heap, which DuckDB does
-  not account for or spill. An allocation that fails raises an `out of memory`
-  error instead of crashing.
+  is done: 0.41–0.57 s (350 MB) for 10 million events and a 3-step `sequence_*`
+  pattern on DuckDB 2.0.1, longer for very long patterns (capped at 1,024 steps).
+- **Memory outside `memory_limit`.** All five aggregate states live inline in
+  DuckDB's aggregate state arena (24–104 B via `FfiState<T>`), with the first 2
+  events of each group stored inline in `SmallVec`. Larger groups spill
+  collected events (16 bytes each; for `sequence_next_node`, a 24-byte
+  `StoredEvent` storing `<= 10 B` strings inline, plus external value bytes only
+  for `> 10 B` values) onto the Rust heap, which DuckDB does not account for or
+  spill. An allocation that fails raises an `out of memory` error instead of
+  crashing.
 
 ## Performance
 
-Measured in [`PERF.md`](PERF.md) Session 22 on a shared 4-vCPU Intel Xeon
-@ 2.10 GHz, Linux, Rust 1.97.0, DuckDB 2.0.0, release build.
+Measured in [`PERF.md`](PERF.md) Session 24 on an Intel Core Ultra 7 155H (22
+logical CPUs), Linux x86_64, Rust 1.100.1, DuckDB v2.0.1 LTS (Cyanoptera),
+release build (`overflow-checks = true`).
 
 [`scripts/bench-sql.sh`](scripts/bench-sql.sh) builds 10 million rows in 100,000
 groups of 100 events and runs each query in a fresh `duckdb` process with 4
-threads (wall time in seconds, median [min-max] of 9 runs, 25 for `sessionize`;
-includes DuckDB's scan and grouping):
+threads (wall time in seconds, median [min-max] of 7 alternating runs; includes
+process startup, `LOAD`, DuckDB's scan and grouping):
 
-| Query | Time |
-|---|---|
-| `window_funnel`, 3 steps | 1.07 [0.99-1.41] |
-| `window_funnel_events` | 1.02 [0.96-1.09] |
-| `sequence_count('(?1).*(?2).*(?3)')` | 1.20 [1.06-1.47] |
-| `sequence_match_events('(?1).*(?2)')` | 1.10 [1.06-1.21] |
-| `sequence_next_node` | 2.60 [2.43-2.93] |
-| `retention`, 3 conditions | 0.26 [0.24-0.29] |
-| `sessionize` over `PARTITION BY u ORDER BY ts` | 1.42 [1.31-1.58] |
-| `window_funnel` over one 10-million-row group | 0.41 [0.39-0.48] |
+| Query | v0.11.0 | v0.12.0 | Speedup |
+|---|---|---|---|
+| `window_funnel`, 3 steps | 0.586 [0.540-0.601] | 0.556 [0.530-0.587] | 1.05x |
+| `window_funnel_events` | 0.573 [0.545-0.591] | 0.530 [0.525-0.561] | 1.08x |
+| `sequence_count('(?1).*(?2).*(?3)')` | 0.600 [0.589-0.630] | 0.592 [0.568-0.603] | 1.01x |
+| `sequence_match_events('(?1).*(?2)')` | 0.586 [0.576-0.589] | 0.562 [0.544-0.576] | 1.04x |
+| `sequence_next_node` | 1.434 [1.319-1.756] | 0.875 [0.860-0.951] | 1.64x |
+| `retention`, 3 conditions | 0.167 [0.164-0.170] | 0.208 [0.206-0.221] | 0.80x* |
+| `sessionize` over `PARTITION BY u ORDER BY ts` | 0.833 [0.812-0.845] | 0.839 [0.835-0.859] | 0.99x |
+| `window_funnel` over one 10-million-row group | 0.239 [0.235-0.454] | 0.261 [0.258-0.273] | 0.92x* |
 
-Run alternately with the build from before this release's changes on the same
-machine, no query differed beyond the spread of repeated runs (ratios 0.93 to
-1.07; `PERF.md` has both builds side by side). Compare only with numbers taken
-on one machine: a different machine gave faster times for the same queries
-despite a slower CPU. The Criterion microbenchmarks of the Rust state functions
-(a billion `sessionize` updates, 100 million events for the others, with their
-method and history) are in [`PERF.md`](PERF.md). Reproduce with `cargo bench`
-and `scripts/bench-sql.sh <duckdb> <extension>`.
+\*Each measurement starts a fresh `duckdb` process and runs `LOAD`: registering
+1,810 overloads on DuckDB 2.0.1 (vs 540 in v0.11.0) adds ~32 ms of one-time
+`LOAD` overhead (`100.4 ms` vs `68.3 ms` warm CLI+LOAD), which accounts for the
+difference on the two sub-300 ms queries (`retention` and the single-group
+`window_funnel`). `sequence_next_node` is 1.64x faster than v0.11.0 (1.83x
+faster than pre-overhaul `v0.12-pre`) from 10-byte inline `StoredEvent` values
+and `SmallVec<[StoredEvent; 2]>`; single-thread runs and all three builds side
+by side are in [`PERF.md`](PERF.md) Session 24. Compare only with numbers taken
+on one machine. The Criterion microbenchmarks of the Rust state functions
+(a billion `sessionize` updates at 845 Melem/s, 100 million events for the
+others, with 95% confidence intervals and history) are in [`PERF.md`](PERF.md).
+Reproduce with `cargo bench` and `scripts/bench-sql.sh <duckdb> <extension>`.
 
 ## ClickHouse parity
 
@@ -424,7 +444,8 @@ Deliberate differences, each because ClickHouse is defective or depends on row o
   `(?N)` or `.` is an error here.
 
 Also: NULL conditions count as false (ClickHouse skips the row), timestamps are
-microseconds (`TIMESTAMP` / `TIMESTAMPTZ`) or nanoseconds (`TIMESTAMP_NS` /
+microseconds (`TIMESTAMP`, `TIMESTAMPTZ`, plus native `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` converted to microseconds) or nanoseconds (`TIMESTAMP_NS` /
 `TIMESTAMPTZ_NS`) with `(?t)` thresholds in whole seconds, windows are `INTERVAL`s, and
 `retention` over zero rows returns `[]`. The complete list is in
 [ClickHouse Compatibility](https://tomtom215.github.io/duckdb-behavioral/internals/clickhouse-compatibility.html).
@@ -433,14 +454,14 @@ microseconds (`TIMESTAMP` / `TIMESTAMPTZ`) or nanoseconds (`TIMESTAMP_NS` /
 
 | | |
 |---|---|
-| Unit tests | 585, plus 1 doc-test, including 42 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
-| Integration tests | 42, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, `TIMESTAMP_NS` / `TIMESTAMPTZ_NS` nanosecond precision, `±infinity` timestamps, and parallel determinism |
-| End-to-end | `make test_release` (8 SQL logic files in `test/sql/`) and 25 asserted queries (`scripts/compat-check.sh`; 33 on DuckDB 2.x, where the crash shapes above and `TIMESTAMPTZ_NS` checks also run) on Linux and macOS in DuckDB 2.0.1, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 |
+| Unit tests | 603, plus 1 doc-test, including 44 property tests (proptest). The `window_funnel` engine is compared with an exhaustive reference and every state with order- and combine-tree-invariance checks (`src/oracle_tests.rs`) |
+| Integration tests | 44, in process: the release library is loaded into a real DuckDB and every function runs through SQL, including error paths, native `DATE` / `TIMESTAMP_S` / `TIMESTAMP_MS` / `TIMESTAMP_NS` / `TIMESTAMPTZ_NS`, `±infinity` timestamps, and parallel determinism |
+| End-to-end | `make test_release` (8 SQL logic files with 102 directives — 68 result-checked queries + 34 statements — in `test/sql/`) and 25 asserted queries (`scripts/compat-check.sh`; 33 on DuckDB 2.x, where the crash shapes above and `TIMESTAMPTZ_NS` checks also run) on Linux and macOS in DuckDB 2.0.1, then the same build in DuckDB 1.3.2, 1.4.4, 1.4.5, 1.5.0, 1.5.6 and 2.0.0 |
 | Differential | Against ClickHouse, see above |
 | Mutation testing | cargo-mutants: 93.9% of viable mutants detected across the 9 non-FFI modules (0.10.0 audit, before the test changes in this release) |
 | Lints | Clippy pedantic + nursery + cargo groups with `-D warnings`; `unsafe_code` denied outside `src/ffi`, every `unsafe` block one operation with a `// SAFETY:` note (lint-enforced) |
 | CI | Format, clippy, tests on 3 OSes (Linux, macOS, Windows), docs, MSRV 1.88, compile checks for Windows, macOS x86_64, Linux ARM64 and WASM, Miri, ASan/LSan, PR fuzz smoke, `cargo deny` (root + `fuzz/`), workflow and shell lint, a documentation-consistency check, coverage; weekly toolchain, dependency, DuckDB-nightly and fuzzing canaries |
-| Fuzzing | cargo-fuzz targets for the parser, the sequence matcher and the funnel (`fuzz/`), run per PR (smoke) and weekly |
+| Fuzzing | 4 cargo-fuzz targets for the parser, the sequence matcher, the funnel, and `sequence_next_node` (`fuzz/`: `parse`, `sequence`, `funnel`, `next_node`), run per PR (10 s smoke) and weekly (2 min) |
 | Releases | 4 platforms, SHA-256 checksums and build-provenance attestations; a stable release must be a CI-green commit of `main` |
 
 ## Building and contributing

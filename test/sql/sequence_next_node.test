@@ -179,3 +179,34 @@ SELECT sequence_next_node('forward', 'middle', ts, page, is_home, is_product)
 FROM page_events;
 ----
 unknown base 'middle'
+
+# Native TIMESTAMP_NS preserves sub-microsecond event ordering
+query T
+SELECT sequence_next_node('forward', 'first_match', ts, v, a, a)
+FROM (VALUES
+    ('2024-01-01 00:00:00.000000002'::TIMESTAMP_NS, 'second', false),
+    ('2024-01-01 00:00:00.000000001'::TIMESTAMP_NS, 'first',  true),
+    ('2024-01-01 00:00:00.000000003'::TIMESTAMP_NS, 'third',  false)) t(ts, v, a);
+----
+second
+
+# Native TIMESTAMPTZ
+query T
+SELECT sequence_next_node('forward', 'first_match', ts, v, a, a)
+FROM (VALUES
+    ('2024-01-01 00:00:00+00'::TIMESTAMPTZ, 'home', true),
+    ('2024-01-01 00:01:00+00'::TIMESTAMPTZ, 'cart', false)) t(ts, v, a);
+----
+cart
+
+# Native DATE, TIMESTAMP_S, and TIMESTAMP_MS across 1600..2300
+query TTT
+SELECT
+    sequence_next_node('forward', 'first_match', d, v, a, a),
+    sequence_next_node('forward', 'first_match', ts_s, v, a, a),
+    sequence_next_node('forward', 'first_match', ts_ms, v, a, a)
+FROM (VALUES
+    (DATE '1600-01-01', '1600-01-01 00:00:00'::TIMESTAMP_S, '1600-01-01 00:00:00.100'::TIMESTAMP_MS, 'early', true),
+    (DATE '2300-01-01', '2300-01-01 00:00:00'::TIMESTAMP_S, '2300-01-01 00:00:00.200'::TIMESTAMP_MS, 'late', false)) t(d, ts_s, ts_ms, v, a);
+----
+late	late	late

@@ -6,6 +6,7 @@
 //! Parses patterns like `(?1).*(?2)(?t>=3600)(?3)` into a structured AST
 //! that the executor matches against event streams.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// A single step in a compiled pattern.
@@ -89,12 +90,13 @@ pub const MAX_PATTERN_STEPS: usize = 1024;
 /// pattern strings cannot waste CPU in `parse_pattern`.
 pub const MAX_PATTERN_BYTES: usize = 65_536;
 
-/// Error returned when pattern parsing fails.
+/// Error returned when pattern parsing or matching fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PatternError {
-    /// Human-readable error message.
-    pub message: String,
+    /// Human-readable error message (`Cow::Borrowed` for static OOM messages
+    /// so reporting memory exhaustion never allocates on the heap).
+    pub message: Cow<'static, str>,
     /// Position in the input string where the error occurred.
     pub position: usize,
 }
@@ -139,7 +141,9 @@ impl std::error::Error for PatternError {}
 pub fn parse_pattern(input: &str) -> Result<CompiledPattern, PatternError> {
     if input.len() > MAX_PATTERN_BYTES {
         return Err(PatternError {
-            message: format!("pattern exceeds maximum length of {MAX_PATTERN_BYTES} bytes"),
+            message: Cow::Owned(format!(
+                "pattern exceeds maximum length of {MAX_PATTERN_BYTES} bytes"
+            )),
             position: MAX_PATTERN_BYTES,
         });
     }
@@ -147,7 +151,7 @@ pub fn parse_pattern(input: &str) -> Result<CompiledPattern, PatternError> {
     let steps = parser.parse()?;
     if steps.is_empty() {
         return Err(PatternError {
-            message: "empty pattern".to_string(),
+            message: Cow::Borrowed("empty pattern"),
             position: 0,
         });
     }
@@ -204,14 +208,15 @@ impl<'a> Parser<'a> {
                     .any(|s| matches!(s, PatternStep::Condition(_) | PatternStep::OneEvent))
             {
                 return Err(PatternError {
-                    message: "time constraint must follow an event condition `(?N)` or `.`"
-                        .to_string(),
+                    message: Cow::Borrowed(
+                        "time constraint must follow an event condition `(?N)` or `.`",
+                    ),
                     position: start,
                 });
             }
             if steps.len() == MAX_PATTERN_STEPS {
                 return Err(PatternError {
-                    message: format!("pattern has more than {MAX_PATTERN_STEPS} steps"),
+                    message: Cow::Owned(format!("pattern has more than {MAX_PATTERN_STEPS} steps")),
                     position: start,
                 });
             }
@@ -225,11 +230,11 @@ impl<'a> Parser<'a> {
             Some(b'(') => self.parse_group(),
             Some(b'.') => self.parse_dot(),
             Some(_) => Err(PatternError {
-                message: format!("unexpected character '{}'", self.current_char()),
+                message: Cow::Owned(format!("unexpected character '{}'", self.current_char())),
                 position: self.pos,
             }),
             None => Err(PatternError {
-                message: "unexpected end of pattern".to_string(),
+                message: Cow::Borrowed("unexpected end of pattern"),
                 position: self.pos,
             }),
         }
@@ -243,14 +248,14 @@ impl<'a> Parser<'a> {
             Some(b't') => self.parse_time_constraint(),
             Some(c) if c.is_ascii_digit() => self.parse_condition(),
             Some(_) => Err(PatternError {
-                message: format!(
+                message: Cow::Owned(format!(
                     "expected digit or 't' after '(?', got '{}'",
                     self.current_char()
-                ),
+                )),
                 position: self.pos,
             }),
             None => Err(PatternError {
-                message: "unexpected end of pattern after '(?'".to_string(),
+                message: Cow::Borrowed("unexpected end of pattern after '(?'"),
                 position: self.pos,
             }),
         }
@@ -262,14 +267,14 @@ impl<'a> Parser<'a> {
         self.expect(b')')?;
         if num == 0 {
             return Err(PatternError {
-                message: "condition index must be >= 1 (1-indexed)".to_string(),
+                message: Cow::Borrowed("condition index must be >= 1 (1-indexed)"),
                 position: start,
             });
         }
         let max_cond = crate::common::event::MAX_EVENT_CONDITIONS;
         if num > max_cond as u64 {
             return Err(PatternError {
-                message: format!("condition index {num} exceeds maximum {max_cond}"),
+                message: Cow::Owned(format!("condition index {num} exceeds maximum {max_cond}")),
                 position: start,
             });
         }
@@ -287,7 +292,10 @@ impl<'a> Parser<'a> {
         // An unchecked `as i64` would wrap values in (i64::MAX, u64::MAX]
         // to negative thresholds, silently inverting the constraint.
         let seconds = i64::try_from(raw).map_err(|_| PatternError {
-            message: format!("time constraint {raw} exceeds maximum {}", i64::MAX),
+            message: Cow::Owned(format!(
+                "time constraint {raw} exceeds maximum {}",
+                i64::MAX
+            )),
             position: number_pos,
         })?;
         self.expect(b')')?;
@@ -325,8 +333,9 @@ impl<'a> Parser<'a> {
                 Ok(TimeOp::Lt)
             }
             _ => Err(PatternError {
-                message: "expected comparison operator (>=, <=, >, <, ==, !=) after '(?t'"
-                    .to_string(),
+                message: Cow::Borrowed(
+                    "expected comparison operator (>=, <=, >, <, ==, !=) after '(?t'",
+                ),
                 position: self.pos,
             }),
         }
@@ -351,8 +360,8 @@ impl<'a> Parser<'a> {
                 num = num
                     .checked_mul(10)
                     .and_then(|n| n.checked_add(u64::from(c - b'0')))
-                    .ok_or_else(|| PatternError {
-                        message: "number overflow in pattern".to_string(),
+                    .ok_or(PatternError {
+                        message: Cow::Borrowed("number overflow in pattern"),
                         position: start,
                     })?;
                 digits += 1;
@@ -363,7 +372,7 @@ impl<'a> Parser<'a> {
         }
         if digits == 0 {
             return Err(PatternError {
-                message: "expected number".to_string(),
+                message: Cow::Borrowed("expected number"),
                 position: self.pos,
             });
         }
@@ -399,15 +408,18 @@ impl<'a> Parser<'a> {
                 Ok(())
             }
             Some(_) => Err(PatternError {
-                message: format!(
+                message: Cow::Owned(format!(
                     "expected '{}', got '{}'",
                     char::from(expected),
                     self.current_char()
-                ),
+                )),
                 position: self.pos,
             }),
             None => Err(PatternError {
-                message: format!("expected '{}', got end of pattern", char::from(expected)),
+                message: Cow::Owned(format!(
+                    "expected '{}', got end of pattern",
+                    char::from(expected)
+                )),
                 position: self.pos,
             }),
         }
@@ -615,7 +627,7 @@ mod tests {
     #[test]
     fn test_pattern_error_display() {
         let err = PatternError {
-            message: "test error".to_string(),
+            message: Cow::Borrowed("test error"),
             position: 5,
         };
         assert_eq!(err.to_string(), "pattern error at position 5: test error");
@@ -624,7 +636,7 @@ mod tests {
     #[test]
     fn test_pattern_error_is_std_error() {
         let err = PatternError {
-            message: "test".to_string(),
+            message: Cow::Borrowed("test"),
             position: 0,
         };
         // Ensure PatternError implements std::error::Error

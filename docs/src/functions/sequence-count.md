@@ -15,7 +15,7 @@ sequence_count(pattern VARCHAR, timestamp TIMESTAMP,
 | Parameter | Type | Description |
 |---|---|---|
 | `pattern` | `VARCHAR` | Pattern string (same syntax as `sequence_match`) |
-| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
 **Returns:** `BIGINT` -- the number of non-overlapping matches of the pattern
@@ -76,7 +76,7 @@ A malformed pattern aborts the query with the parser's position-annotated
 message instead of silently returning `NULL`:
 
 ```text
-invalid sequence pattern '(?1)(?': pattern error at position 6: ...
+sequence_count: invalid sequence pattern '(?1)(?': pattern error at position 6: ...
 ```
 
 An out-of-range condition number and a time constraint with no `(?N)` or `.`
@@ -92,18 +92,23 @@ group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
-(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
+probed dynamically at load time) are all accepted via native overloads:
 
 - `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
 - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
   preserving exact sub-microsecond ordering and nanosecond-accurate `(?t)`
   whole-second boundaries.
+- `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively (avoiding
+  DuckDB's implicit-cast preference for `TIMESTAMP_NS`) and convert losslessly
+  to `i64` microseconds internally, preserving DuckDB's `±infinity` sentinels
+  and the full `±290,000`-year range (finite values outside signed 64-bit
+  microseconds raise a SQL error).
 - For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
   independent of the session time zone (casting to naive `TIMESTAMP` instead
   converts to local time, which can reorder events around a daylight-saving
   change).
-- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 

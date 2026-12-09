@@ -123,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse, sequence, funnel]
+        target: [parse, sequence, funnel, next_node]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -133,7 +133,12 @@ jobs:
           toolchain: nightly
           cache-key: fuzz
       - name: Install cargo-fuzz
-        run: cargo install --locked --version 0.13.2 cargo-fuzz
+        env:
+          CARGO_FUZZ_VERSION: "0.13.2"
+        run: |
+          if [ "$(cargo fuzz --version 2>/dev/null || true)" != "cargo-fuzz ${CARGO_FUZZ_VERSION}" ]; then
+            cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
+          fi
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}

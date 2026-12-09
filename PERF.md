@@ -31,6 +31,8 @@ reproducible via `cargo bench`.
 - [Session 20: Per-Row Allocation and Run-Based Update](#session-20-per-row-allocation-and-run-based-update)
 - [Session 21: Same-Machine Check of the FFI Views, Edition 2024 and the `sequence_next_node` Store](#session-21-same-machine-check-of-the-ffi-views-edition-2024-and-the-sequence_next_node-store)
 - [Session 22: Same-Machine Check After the Audit, and the `strict_once` Cliff](#session-22-same-machine-check-after-the-audit-and-the-strict_once-cliff)
+- [Session 23: Same-Machine Check of quack-rs 0.20.0 and the 1.99.1 Toolchain](#session-23-same-machine-check-of-quack-rs-0200-and-the-1991-toolchain)
+- [Session 24: v0.12.0 Inline StoredEvent, SmallVec/union, Compact States, and DuckDB 2.0.1 Baseline](#session-24-v0120-inline-storedevent-smallvecunion-compact-states-and-duckdb-201-baseline)
 - [Current Baseline](#current-baseline)
   - [Sessionize](#sessionize)
   - [Retention](#retention)
@@ -75,9 +77,9 @@ cargo bench -- sequence_match
 | Benchmark | Function | Operation | Input Sizes | Measures |
 |---|---|---|---|---|
 | `sessionize_update` | `sessionize` | update + finalize | 100 to 1B events | Per-row throughput |
-| `sessionize_combine` | `sessionize` | combine chain | 100 to 1M states | Segment tree merge cost |
+| `sessionize_combine` | `sessionize` | combine chain | 100 to 100M states | Segment tree merge cost |
 | `retention_update` | `retention` | update + finalize | 4, 8, 16, 32 conditions | Per-condition scaling |
-| `retention_combine` | `retention` | combine chain | 100 to 1B states | O(1) combine verification |
+| `retention_combine` | `retention` | combine chain | 100 to 100M states | O(1) combine verification |
 | `window_funnel_finalize` | `window_funnel` | update + finalize | 100 to 100M events | Funnel scan throughput |
 | `window_funnel_combine` | `window_funnel` | combine_in_place + finalize | 100 to 1M states | In-place append + sort cost |
 | `sequence_match` | `sequence_match` | update + finalize | 100 to 100M events | NFA pattern matching |
@@ -85,7 +87,7 @@ cargo bench -- sequence_match
 | `sequence_combine` | `sequence_*` | combine_in_place + finalize | 100 to 1M states | In-place append + NFA cost |
 | `sort_events` | (isolated) | sort only | 100 to 100M events | pdqsort scaling (reverse-ordered timestamps with jitter) |
 | `sort_events_presorted` | (isolated) | sort only | 100 to 100M events | pdqsort adaptive path |
-| `sequence_next_node` | `sequence_next_node` | `try_push` per row + finalize | 100 to 10M events | Sequential matching + copying each value into the state's byte buffer (before Session 21: `Arc<str>` clone) |
+| `sequence_next_node` | `sequence_next_node` | `try_push` per row + finalize | 100 to 10M events | Sequential matching + 24-byte `StoredEvent` (`<= 10 B` inline / external byte buffer for `> 10 B`; before Session 21: `Arc<str>` clone) |
 | `sequence_next_node_combine` | `sequence_next_node` | combine_in_place + finalize | 100 to 1M states | In-place append + sequential matching |
 | `sequence_match_events` | `sequence_match_events` | update + finalize_events | 100 to 100M events | NFA pattern matching + timestamp collection |
 | `sequence_match_events_combine` | `sequence_match_events` | combine_in_place + finalize_events | 100 to 1M states | In-place append + NFA + timestamp cost |
@@ -98,10 +100,10 @@ cargo bench -- sequence_match
 | `sessionize` | O(1) | O(1) | O(1) | O(1) — tracks only first/last timestamp + boundary count |
 | `retention` | O(k) | O(1) | O(k) | O(1) — single u32 bitmask, k = conditions |
 | `window_funnel` | O(1) amortized | O(m) append | O(n*k) greedy scan | O(n) — collected events |
-| `sequence_match` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n log n) feasibility pass + greedy walk | O(n) — collected events, plus O(n·s) bytes while finalizing |
-| `sequence_count` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n log n) feasibility pass + greedy walk | O(n) — collected events, plus O(n·s) bytes while finalizing |
-| `sequence_match_events` | O(1) amortized | O(m) append | O(n) wildcard-separated fast path; otherwise O(s · n log n) | O(n) — collected events, plus O(n·s) bytes while finalizing |
-| `sequence_next_node` | O(1) amortized (plus the value's bytes) | O(m) append, ranges rebased | O(n*s) sequential scan | O(n) — 24-byte records + one byte buffer of values |
+| `sequence_match` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n) feasibility pass + greedy walk | O(n) — collected events, plus O(n) bytes (`2` rolling bitsets + `u32` index) while finalizing |
+| `sequence_count` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n) feasibility pass + greedy walk | O(n) — collected events, plus O(n·s) bits + O(n) `i32` scratch while finalizing |
+| `sequence_match_events` | O(1) amortized | O(m) append | O(n) fast paths; otherwise O(s · n) feasibility pass + greedy walk | O(n) — collected events, plus O(n·s) bits + O(n) `i32` scratch while finalizing |
+| `sequence_next_node` | O(1) amortized (inline for `<= 10 B`; plus external bytes for `> 10 B`) | O(m) append, external ranges rebased | O(n log n) sort + O(n) anchor scan + O(k) chain check | O(n) — 24-byte `StoredEvent` (`<= 10 B` inline) + byte buffer for `> 10 B` values |
 
 Where n = events, m = events in other state, k = conditions (up to 32), s = pattern steps.
 
@@ -1192,23 +1194,124 @@ single 10M-row group (new slower), each inside the ranges, so no speed-up or
 slow-down is claimed. This is a check that the upgrade and the compiler move did not
 regress, not an improvement.
 
+## Session 24: v0.12.0 Inline StoredEvent, SmallVec/union, Compact States, and DuckDB 2.0.1 Baseline
+
+### Environment
+
+- **CPU**: Intel Core Ultra 7 155H (22 logical CPUs), Linux x86_64
+- **Toolchain**: Rust `1.100.1`, Criterion `0.8.2`
+- **DuckDB**: `v2.0.1 LTS (Cyanoptera)`
+- **Profiles**: Release (`opt-level = 3`, `lto = true`, `codegen-units = 1`,
+  `overflow-checks = true`, `panic = "unwind"`, `strip = true`) for SQL
+  benchmarks; `bench` (`opt-level = 3`, `lto = "thin"`) for Criterion.
+
+### Changes Measured
+
+Compared three builds alternately on the same machine:
+
+- **`v0.11.0`**: prior stable release (540 overloads).
+- **`v0.12-pre (3baa221)`**: `quack-rs 0.21.0` + DuckDB `2.0.1 LTS` +
+  `TIMESTAMP_NS` / `TIMESTAMPTZ_NS` (1,048 overloads), before the Phase 2–4
+  optimizations and Decision 5A.
+- **`v0.12-final`**: adds native `DATE` / `TIMESTAMP_S` / `TIMESTAMP_MS`
+  overloads (1,556 on DuckDB 1.x / 1,810 on DuckDB 2.0+), `smallvec/union`,
+  48 B `Copy` `SessionizeBoundaryState` (56 B `FfiState`, single cache line),
+  `window_funnel` `strict_once` non-candidate span collapse, `DeltaBuf`
+  `Vec<i32>` below `i32::MAX` events, and **Decision 5A Variant 5A-2** in
+  `sequence_next_node` (24-byte `Copy` `StoredEvent` storing `<= 10 B` UTF-8
+  strings directly inline + `SmallVec<[StoredEvent; 2]>`, giving
+  `SequenceNextNodeState` = 96 B / `FfiState` = 104 B). All five aggregate
+  states live inline in DuckDB's aggregate state arena under `quack-rs`'s
+  256 B `INLINE_LIMIT` (`24 / 56 / 72 / 80 / 104 B` on 64-bit).
+
+### SQL Timings (`scripts/bench-sql.sh`, 10M rows, 100k groups × 100 rows)
+
+7 alternating repetitions per build, fresh `duckdb` process per query (wall
+time in seconds, median [min-max]; includes process startup and `LOAD`):
+
+**`threads=4`:**
+
+| Query | v0.11.0 | v0.12-pre (`3baa221`) | v0.12-final | Speedup (vs v0.11 / vs pre) |
+|---|---|---|---|---|
+| `window_funnel`, 100k groups | 0.586 [0.540-0.601] | 0.573 [0.552-0.579] | 0.556 [0.530-0.587] | 1.05x / 1.03x |
+| `window_funnel_events`, 100k groups | 0.573 [0.545-0.591] | 0.562 [0.546-0.570] | 0.530 [0.525-0.561] | 1.08x / 1.06x |
+| `sequence_count`, 100k groups | 0.600 [0.589-0.630] | 0.606 [0.596-0.620] | 0.592 [0.568-0.603] | 1.01x / 1.02x |
+| `sequence_match_events`, 100k groups | 0.586 [0.576-0.589] | 0.595 [0.586-0.606] | 0.562 [0.544-0.576] | 1.04x / 1.06x |
+| `sequence_next_node`, 100k groups | 1.434 [1.319-1.756] | 1.605 [1.420-1.749] | 0.875 [0.860-0.951] | **1.64x / 1.83x** |
+| `retention`, 100k groups | 0.167 [0.164-0.170] | 0.196 [0.191-0.201] | 0.208 [0.206-0.221] | 0.80x / 0.94x* |
+| `sessionize`, `OVER (PARTITION BY u ORDER BY ts)` | 0.833 [0.812-0.845] | 0.915 [0.895-2.797] | 0.839 [0.835-0.859] | 0.99x / 1.09x |
+| `window_funnel`, one 10M-row group | 0.239 [0.235-0.454] | 0.248 [0.244-1.889] | 0.261 [0.258-0.273] | 0.92x / 0.95x* |
+
+**`threads=1` (medians of 7 alternating reps):**
+
+| Query | v0.11.0 | v0.12-pre (`3baa221`) | v0.12-final | Speedup (vs v0.11 / vs pre) |
+|---|---|---|---|---|
+| `window_funnel`, 100k groups | 0.830 | 0.818 | 0.788 | 1.05x / 1.04x |
+| `window_funnel_events`, 100k groups | 0.894 | 0.823 | 0.784 | 1.14x / 1.05x |
+| `sequence_count`, 100k groups | 0.929 | 0.960 | 0.917 | 1.01x / 1.05x |
+| `sequence_match_events`, 100k groups | 0.917 | 0.969 | 0.910 | 1.01x / 1.06x |
+| `sequence_next_node`, 100k groups | 2.346 | 2.946 | 1.489 | **1.58x / 1.98x** |
+| `retention`, 100k groups | 0.294 | 0.297 | 0.314 | 0.94x / 0.95x* |
+| `sessionize`, `OVER` | 2.409 | 2.627 | 2.418 | 1.00x / 1.09x |
+| `window_funnel`, 10M single group | 0.365 | 0.358 | 0.368 | 0.99x / 0.97x* |
+
+\* **Fresh-process `LOAD` registration delta:** Because `bench-sql.sh` starts a
+fresh `duckdb` process per measurement, registering 1,810 overloads on DuckDB
+2.0.1 (`v0.12-final`) versus 1,048 (`v0.12-pre`) and 540 (`v0.11.0`) adds
+`+12–41 ms` of one-time `LOAD` overhead (warm CLI+`LOAD`: `100.4 ms` vs
+`81.8 ms` / `68.3 ms`). That one-time `LOAD` cost fully accounts for the wall
+time delta on the two fastest queries (`retention` and the single 10M-row
+`window_funnel` group).
+
+### Targeted Stress & Memory Checks (DuckDB `v2.0.1 LTS`)
+
+| Scenario | Before | After (`v0.12-final`) | Result |
+|---|---|---|---|
+| `sequence_next_node`: 1M tiny 2-row groups | 0.978 s | 0.286 s | **3.42x** faster (zero heap allocs) |
+| `sequence_next_node`: 40 long URLs (36 B) | 1.575 s | 1.492 s | **1.06x** faster (no regression on spilled values) |
+| `sequence_next_node`: unique long strings (16 B) | 1.854 s | 1.754 s | **1.06x** faster |
+| `window_funnel` `strict_once`: 5M same-timestamp burst | 0.856 s | 0.444 s | **1.93x** faster (non-candidate span collapse) |
+| `GROUP BY ... LIMIT 10` RSS leak: 1–2 matching-event `window_funnel` groups | +22.77 MB/query | +0.01 MB/query | Inline `SmallVec<[Event; 2]>` eliminates leak |
+| `GROUP BY ... LIMIT 10` RSS leak: 1–2 event `<= 10 B` `sequence_next_node` groups | +45.50 MB/query | +0.00 MB/query | Inline `SmallVec<[StoredEvent; 2]>` + inline value eliminates leak |
+| `GROUP BY ... LIMIT 10` RSS leak: spilled 300k × 10-row groups (`window_funnel_events` / `sequence_count`) | ~77 MB/query (2.0.0) | ~37 MB/query | Upstream DuckDB 2.0.1 still skips `destroy` on unreached groups |
+| `GROUP BY ... LIMIT 10` RSS leak: spilled 300k × 10-row `sequence_next_node` | ~136 MB/query (2.0.0) | ~124 MB/query | Upstream DuckDB 2.0.1 still skips `destroy` on unreached groups |
+| `GROUP BY ... LIMIT 10` RSS leak: `retention` (300k groups) | — | +0.01 MB/query | 100% inline (24 B `FfiState`) |
+| Running frame `OVER (ORDER BY ts)`, 40k rows (`window_funnel`) | 11.1 s, 1.25 GB (1.5.6) | 3.35 s, 712 MB | Bounded `ROWS 1000 PRECEDING`: 0.23 s, 80 MB; `sessionize` & `retention`: flat ~48 MB (`O(N log N)`) |
+| Single 10M-row group, 3-step `sequence_*` finalize | 0.78–0.90 s (1.5.6) | 0.41–0.57 s (350 MB) | Uninterruptible finalize window on DuckDB 2.0.1 |
+
+### Analysis
+
+- **Why `sequence_next_node` jumped 1.64x–1.98x (and 3.42x on tiny groups):**
+  Packing strings `<= 10 B` directly into the 24-byte `StoredEvent` struct
+  eliminates the second-buffer heap allocation, the DRAM write/read traffic to
+  `values` during `update` and `sort`, and offset rebasing during `combine` for
+  short page/event labels. Adding `SmallVec<[StoredEvent; 2]>` keeps 1–2 event
+  groups completely off the Rust heap inside the 104 B inline `FfiState`, while
+  longer strings (`16 B` / `36 B`) still come out `1.06x` faster rather than
+  regressing.
+- **Why `sessionize` recovered from `0.915 s` (`v0.12-pre`) to `0.839 s`:**
+  Packing `first_ts`/`last_ts` + `has_valid_ts` into 48 B (`56 B` `FfiState`,
+  `Copy`) puts the entire state inside one 64-byte cache line instead of
+  straddling two lines during segment-tree combines.
+
 ## Current Baseline
 
 The headline tables at the end of this section (Per-Element Cost at Scale and
-Headline Numbers) were re-measured in Session 21 on rustc 1.97.0. The per-size
-tables for each function below are still the Session 15 values (rustc 1.93.0,
-Criterion 0.8.2, rand 0.9.2, a different machine) and, for `window_funnel`,
-belong to the engine replaced in 0.10.0: do not compare them with Session 21
-numbers. Any future optimization must demonstrate improvement against
-measurements taken on the same machine in the same session.
+Headline Numbers) were re-measured in **Session 24** on Intel Core Ultra 7 155H
+(22 logical CPUs), Linux x86_64, rustc `1.100.1`, Criterion `0.8.2`, `bench`
+profile. The per-size tables for each function immediately below are still the
+Session 15 values (rustc 1.93.0, Criterion 0.8.2, rand 0.9.2, a different
+machine) and, for `window_funnel`, belong to the engine replaced in 0.10.0: do
+not compare them with Session 24 numbers. Any future optimization must
+demonstrate improvement against measurements taken on the same machine in the
+same session.
 
 > **v0.8.0 note**: `window_funnel_events` (added in v0.8.0) shares
 > `window_funnel`'s greedy scan via a zero-sized recorder abstraction, so the
-> `window_funnel` numbers below remain the relevant baseline for the shared
-> path. Dedicated `window_funnel_events_finalize` benchmarks exist in
-> `window_funnel_bench.rs`; a reference-hardware baseline for them has not
-> been recorded yet (smoke-measured at ~390 Melem/s for 1M events on
-> non-reference hardware).
+> `window_funnel` numbers below remain the historical Session 15 reference for
+> the shared path. Dedicated `window_funnel_events_finalize` benchmarks exist
+> in `window_funnel_bench.rs` and are recorded at 100M scale in Session 24's
+> headline table below (`468 ms [419, 511]`, `214 Melem/s`).
 
 **Environment**: rustc 1.93.0, x86_64 Linux, Criterion 0.8.2, 100 samples
 (10 samples for 100M/1B).
@@ -1329,10 +1432,12 @@ measurements taken on the same machine in the same session.
 ### Sequence Next Node
 
 Session 15 values, from the `Arc<str>` implementation and a benchmark that
-pre-built the `Arc`s. Since 0.10.1 a state keeps its values in one byte buffer
-with a 24-byte record per event, and the benchmark calls `try_push` with a
-borrowed `&str`; the Session 21 section has the comparison and the current
-10M value (587 ms).
+pre-built the `Arc`s. In 0.10.1 (Session 21: `587 ms` at 10M) a state replaced
+`Arc<str>` with one byte buffer and 24-byte records, and the benchmark switched
+to `try_push` with a borrowed `&str`; in 0.12.0 (Session 24), each 24-byte
+`StoredEvent` packs `<= 10 B` strings directly inline with
+`SmallVec<[StoredEvent; 2]>` (current 10M values: `265 ms` unique / `178 ms`
+realistic in Per-Element Cost at Scale below).
 
 | Benchmark | Mean [95% CI] | Throughput |
 |---|---|---|
@@ -1360,47 +1465,43 @@ allocation the FFI paid; see Session 21.
 
 ### Per-Element Cost at Scale
 
-Session 21 (this branch, Criterion 0.8.2, rustc 1.97.0, shared 4-vCPU Intel
-Xeon @ 2.80 GHz, `bench` profile, 95% CI of the mean; 100 samples at 10M and
-below, 10 samples at 100M and above, which is why those intervals are wide):
+Session 24 (`v0.12.0`, Criterion 0.8.2, rustc 1.100.1, Intel Core Ultra 7 155H,
+22 logical CPUs, Linux x86_64, `bench` profile, 95% CI of the mean; 100 samples
+at 10M and below, 10 samples at 100M and 1B):
 
-| Function | Scale | Time [95% CI] | ns/element | Throughput [95% CI] | Bottleneck |
+| Function | Scale | Time [95% CI] | ns/element | Throughput | Bottleneck |
 |---|---|---|---|---|---|
-| `sessionize_update` | 1B | 1.681 s [1.660, 1.703] | 1.68 | 595 Melem/s [587, 603] | O(1) per-event, compute-bound |
-| `retention_combine` | 100M | 251 ms [246, 256] | 2.51 | 398 Melem/s [390, 406] | O(1) per-state, DRAM-bound |
-| `window_funnel_finalize` (8 conditions) | 100M | 2.12 s [1.93, 2.27] | 21.2 | 47 Melem/s [44, 52] | Sort + one entry per true condition |
-| `window_funnel_events_finalize` | 100M | 1.49 s [1.31, 1.73] | 14.9 | 67 Melem/s [58, 77] | Same scan, plus the reported chain |
-| `sequence_match` | 100M | 1.49 s [1.26, 1.70] | 14.9 | 67 Melem/s [59, 79] | Sort + O(n) fast-path scan |
-| `sequence_count` | 100M | 1.50 s [1.28, 1.72] | 15.0 | 67 Melem/s [58, 78] | Sort + O(n) fast-path counting |
-| `sequence_match_events` | 100M | 1.30 s [1.18, 1.52] | 13.0 | 77 Melem/s [66, 85] | Sort + linear scan + timestamp collection |
-| `sequence_next_node` | 10M | 587 ms (median of 3 runs, range 569 to 593) | 58.7 | 17 Melem/s | Sort + copy of each value into the state + sequential scan |
+| `sessionize_update` | 1B | 1.18 s [1.11, 1.26] | 1.18 | 845 Melem/s | O(1) per-event, compute-bound (56 B inline `FfiState`) |
+| `retention_combine` | 100M | 104 ms [98.4, 109] | 1.04 | 959 Melem/s | O(1) per-state, DRAM-bound (24 B inline `FfiState`) |
+| `window_funnel_finalize` (8 conditions) | 100M | 468 ms [445, 492] | 4.68 | 214 Melem/s | Sort + one entry per true condition |
+| `window_funnel_events_finalize` (8 conditions) | 100M | 468 ms [419, 511] | 4.68 | 214 Melem/s | Same scan, plus the reported chain |
+| `sequence_match` | 100M | 432 ms [430, 435] | 4.32 | 232 Melem/s | Sort + O(n) fast-path scan |
+| `sequence_count` | 100M | 472 ms [471, 473] | 4.72 | 212 Melem/s | Sort + O(n) fast-path counting |
+| `sequence_match_events` | 100M | 430 ms [429, 432] | 4.30 | 232 Melem/s | Sort + linear scan + timestamp collection |
+| `sequence_next_node` | 10M | 265 ms [242, 280] | 26.5 | 37.8 Melem/s | Sort + 24-byte `StoredEvent` (`<= 10 B` inline / external buffer) + sequential scan |
+| `sequence_next_node_realistic` (100 distinct values) | 10M | 178 ms [162, 196] | 17.8 | 56.1 Melem/s | Sort + inline `<= 10 B` values + sequential scan |
 
 `sort_events` was not re-run; its Session 15 values (2.079 s reverse-ordered
 and 1.895 s presorted at 100M) stand for the Session 15 machine only.
 
-The `window_funnel_finalize` row is not comparable with Session 15 (791 ms at
-100M): the funnel engine was replaced in 0.10.0 by a port of ClickHouse's
-`windowFunnel`, which keeps one entry per true condition. The other rows differ
-from Session 15 because the machine does: Session 21's same-machine A/B against
-v0.10.1 shows `sessionize_update` at 17.7 ms and 17.0 ms for base and new at
-10M, with identical production code, while Session 15 recorded 12.1 ms at 10M.
-
 ### Headline Numbers
 
-The first eight rows of the table above are the headline numbers: 595 Melem/s
-for `sessionize_update` at one billion elements, 398 Melem/s for
-`retention_combine` at 100 million, and 47 to 77 Melem/s for the
-event-collecting functions at 100 million. These are throughput of the Rust
-state functions, not SQL queries; `scripts/bench-sql.sh` times the queries
-(README, Performance).
+The nine rows of the table above are the Session 24 headline numbers:
+**845 Melem/s** for `sessionize_update` at one billion elements, **959 Melem/s**
+for `retention_combine` at 100 million, **212 to 232 Melem/s** for the
+event-collecting functions at 100 million, and **37.8 Melem/s** (unique) /
+**56.1 Melem/s** (100 distinct values) for `sequence_next_node` at 10 million.
+These are throughput of the Rust state functions, not SQL queries;
+`scripts/bench-sql.sh` times the SQL queries (Session 24 above and README,
+Performance).
 
 Memory constraint: event-collecting functions store 16 bytes per event. At 100M
 events that is a 1.6 GB working set. 1B events would need 16 GB plus clone
-overhead, exceeding the 21 GB available during Criterion's measurement loop, so
+overhead, exceeding the memory budget during Criterion's measurement loop, so
 100M is the measured maximum for these functions, not an extrapolation.
-`sequence_next_node` stores a 24-byte record per event plus the value bytes
-(6 to 12 bytes per event in the benchmark), which limits its practical maximum
-to 10M events.
+`sequence_next_node` stores a 24-byte `StoredEvent` per event (`<= 10 B`
+strings inline, plus external value bytes only for `> 10 B` values), keeping
+its practical maximum at 10M events.
 
 ## Session Improvement Protocol
 

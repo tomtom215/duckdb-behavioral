@@ -454,6 +454,12 @@ mod tests {
         assert_eq!(combined.num_conditions, 5);
         assert_eq!(combined.conditions_met, 0b10001);
     }
+
+    #[test]
+    fn test_retention_state_layout() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<RetentionState>(), 16);
+    }
 }
 
 #[cfg(test)]

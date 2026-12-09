@@ -39,6 +39,10 @@
 //! array shorter than the row count. No callback can detect that, and no view
 //! can help.
 
+use super::TimestampInputKind;
+use crate::common::timestamp::{
+    date_days_to_micros, timestamp_ms_to_micros, timestamp_s_to_micros,
+};
 use libduckdb_sys::{
     duckdb_aggregate_state, duckdb_data_chunk, duckdb_function_info, duckdb_vector,
     duckdb_vector_get_data, idx_t,
@@ -125,16 +129,51 @@ impl Chunk {
         Bools(self.reader(col))
     }
 
-    /// Column `col` as `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or
-    /// `TIMESTAMPTZ_NS` (all stored as `i64` ticks since the Unix epoch:
-    /// microseconds for the first two, nanoseconds for the latter two).
+    /// Column `col` as `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`,
+    /// `TIMESTAMPTZ_NS`, `TIMESTAMP_S`, or `TIMESTAMP_MS` (all stored as flat
+    /// `i64` ticks since the Unix epoch).
     ///
     /// # Safety
     ///
-    /// Column `col` of this chunk must be a `TIMESTAMP`, `TIMESTAMPTZ`,
-    /// `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` column.
+    /// Column `col` of this chunk must be an `i64`-backed timestamp column.
     pub unsafe fn timestamps(&self, col: usize) -> Timestamps {
         Timestamps(self.reader(col))
+    }
+
+    /// Column `col` as `DATE` (stored as flat `i32` days since 1970-01-01).
+    ///
+    /// # Safety
+    ///
+    /// Column `col` of this chunk must be a `DATE` column.
+    pub unsafe fn dates(&self, col: usize) -> Dates {
+        Dates(self.reader(col))
+    }
+
+    /// Column `col` wrapped according to its registered [`TimestampInputKind`].
+    ///
+    /// # Safety
+    ///
+    /// Column `col` of this chunk must match `kind`'s physical type (`i32` for
+    /// [`TimestampInputKind::Date`], `i64` for all other variants).
+    pub unsafe fn timestamp_column(&self, col: usize, kind: TimestampInputKind) -> TimestampColumn {
+        match kind {
+            TimestampInputKind::Micros | TimestampInputKind::Nanos => {
+                // SAFETY: forwarded from caller's contract.
+                TimestampColumn::Raw(unsafe { self.timestamps(col) })
+            }
+            TimestampInputKind::Date => {
+                // SAFETY: forwarded from caller's contract.
+                TimestampColumn::Date(unsafe { self.dates(col) })
+            }
+            TimestampInputKind::Seconds => {
+                // SAFETY: forwarded from caller's contract.
+                TimestampColumn::Seconds(unsafe { self.timestamps(col) })
+            }
+            TimestampInputKind::Millis => {
+                // SAFETY: forwarded from caller's contract.
+                TimestampColumn::Millis(unsafe { self.timestamps(col) })
+            }
+        }
     }
 
     /// Column `col` as `INTERVAL`.
@@ -330,8 +369,9 @@ impl Bools {
     }
 }
 
-/// A `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` input
-/// column (all stored as flat `i64` ticks since the Unix epoch).
+/// A `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`,
+/// `TIMESTAMP_S`, or `TIMESTAMP_MS` input column (all stored as flat `i64`
+/// ticks since the Unix epoch).
 pub struct Timestamps(VectorReader);
 
 impl Timestamps {
@@ -342,16 +382,10 @@ impl Timestamps {
         if !reader_all_valid(&self.0) {
             return None;
         }
-        // SAFETY: flat `TIMESTAMP`/`TIMESTAMPTZ`/`TIMESTAMP_NS`/`TIMESTAMPTZ_NS`
-        // vectors store aligned `i64` values, and `reader_all_valid` guarantees
-        // every slot is initialized.
+        // SAFETY: flat `TIMESTAMP`/`TIMESTAMPTZ`/`TIMESTAMP_NS`/`TIMESTAMPTZ_NS`/
+        // `TIMESTAMP_S`/`TIMESTAMP_MS` vectors store aligned `i64` values, and
+        // `reader_all_valid` guarantees every slot is initialized.
         Some(unsafe { self.0.as_slice::<i64>() })
-    }
-
-    /// Whether row `i` is non-`NULL`.
-    #[inline]
-    pub fn is_valid(&self, i: usize) -> bool {
-        is_valid(&self.0, i)
     }
 
     /// Timestamp ticks since the Unix epoch at row `i`, or `None` for `NULL`.
@@ -366,10 +400,102 @@ impl Timestamps {
     }
 }
 
+/// A `DATE` input column (stored as flat `i32` days since 1970-01-01).
+pub struct Dates(VectorReader);
+
+impl Dates {
+    /// Days since 1970-01-01 at row `i`, or `None` for `NULL`.
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<i32> {
+        if !is_valid(&self.0, i) {
+            return None;
+        }
+        // SAFETY: `i` is in range and row `i` is non-NULL (checked above);
+        // the column holds `DATE` (`i32`) values (constructor contract).
+        Some(unsafe { self.0.read_date(i) })
+    }
+}
+
+/// Unified view over any registered timestamp-like input column.
+///
+/// `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, and `TIMESTAMPTZ_NS` keep their
+/// zero-overhead `&[i64]` fast path via [`Self::as_raw_slice_if_all_valid`];
+/// `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` convert checked, infinity-preserving
+/// values to `i64` microseconds on the fly via [`Self::try_get`].
+pub enum TimestampColumn {
+    /// `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS`.
+    Raw(Timestamps),
+    /// `DATE` (`i32` days -> `i64` microseconds).
+    Date(Dates),
+    /// `TIMESTAMP_S` (`i64` seconds -> `i64` microseconds).
+    Seconds(Timestamps),
+    /// `TIMESTAMP_MS` (`i64` milliseconds -> `i64` microseconds).
+    Millis(Timestamps),
+}
+
+impl TimestampColumn {
+    /// Zero-copy `&[i64]` slice when the column holds raw microsecond or
+    /// nanosecond ticks and every row is non-`NULL`. Returns `None` for
+    /// converted types (`DATE`, `TIMESTAMP_S`, `TIMESTAMP_MS`) or nullable rows.
+    #[inline]
+    pub fn as_raw_slice_if_all_valid(&self) -> Option<&[i64]> {
+        match self {
+            Self::Raw(ts) => ts.as_slice_if_all_valid(),
+            Self::Date(_) | Self::Seconds(_) | Self::Millis(_) => None,
+        }
+    }
+
+    /// Reads row `i` as `i64` ticks (microseconds for all types except
+    /// `TIMESTAMP_NS`/`TIMESTAMPTZ_NS`, which return nanoseconds), or `Ok(None)`
+    /// for `NULL`. Returns `Err(type_name)` if a finite `DATE`, `TIMESTAMP_S`,
+    /// or `TIMESTAMP_MS` value overflows `i64` microseconds.
+    #[inline]
+    pub fn try_get(&self, i: usize) -> Result<Option<i64>, &'static str> {
+        match self {
+            Self::Raw(ts) => Ok(ts.get(i)),
+            Self::Date(dates) => dates
+                .get(i)
+                .map(|days| date_days_to_micros(days).ok_or("DATE"))
+                .transpose(),
+            Self::Seconds(ts) => ts
+                .get(i)
+                .map(|secs| timestamp_s_to_micros(secs).ok_or("TIMESTAMP_S"))
+                .transpose(),
+            Self::Millis(ts) => ts
+                .get(i)
+                .map(|ms| timestamp_ms_to_micros(ms).ok_or("TIMESTAMP_MS"))
+                .transpose(),
+        }
+    }
+}
+
 /// An `INTERVAL` input column.
 pub struct Intervals(VectorReader);
 
 impl Intervals {
+    /// Bulk slice of [`DuckInterval`] values when every row is non-`NULL`.
+    #[inline]
+    pub fn as_slice_if_all_valid(&self) -> Option<&[DuckInterval]> {
+        if !reader_all_valid(&self.0) {
+            return None;
+        }
+        // SAFETY: flat `INTERVAL` vectors store aligned 16-byte `duckdb_interval`
+        // structs matching `#[repr(C)] DuckInterval`, and `reader_all_valid`
+        // guarantees every slot is initialized.
+        Some(unsafe { self.0.as_slice::<DuckInterval>() })
+    }
+
+    /// If every row is non-`NULL` and carries the exact same raw
+    /// `(months, days, micros)` value (the common case for SQL `INTERVAL`
+    /// literals), returns that interval. Returns `None` for empty columns,
+    /// nullable columns, or columns whose rows differ.
+    #[inline]
+    pub fn uniform_interval(&self) -> Option<DuckInterval> {
+        let slice = self.as_slice_if_all_valid()?;
+        let (&first, rest) = slice.split_first()?;
+        rest.iter().all(|&iv| iv == first).then_some(first)
+    }
+
     /// Whether every row in this column is non-`NULL` (no validity bitmap, or
     /// all active bits set in [`VectorReader::validity_words`]).
     #[inline]
@@ -395,6 +521,17 @@ impl Intervals {
     }
 }
 
+/// Returns the number of initialized bytes in a non-`NULL` 16-byte
+/// `duckdb_string_t` slot with length `len`.
+#[inline]
+fn string_slot_init_len(len: u32) -> usize {
+    if len <= 12 {
+        4 + usize::try_from(len).unwrap_or(0)
+    } else {
+        8 + core::mem::size_of::<*const u8>()
+    }
+}
+
 /// Copies only the initialized bytes of one 16-byte `duckdb_string_t` slot
 /// into a zero-initialized `[u8; 16]`.
 ///
@@ -412,17 +549,51 @@ impl Intervals {
 unsafe fn read_string_slot(base: *const u8) -> [u8; 16] {
     // SAFETY: caller guarantees bytes 0..4 hold the native-endian `u32` length.
     let len = unsafe { core::ptr::read_unaligned(base.cast::<u32>()) };
-    let init_len = if len <= 12 {
-        4 + usize::try_from(len).unwrap_or(0)
-    } else {
-        8 + core::mem::size_of::<*const u8>()
-    };
+    let init_len = string_slot_init_len(len);
     let mut out = [0u8; 16];
     // SAFETY: `init_len <= 16` (`4 + 12 == 16`, `8 + 8 == 16` on 64-bit,
     // `8 + 4 == 12` on 32-bit), `base` is readable for `init_len` initialized
     // bytes per caller's contract, and `out` is a distinct stack buffer.
     unsafe { core::ptr::copy_nonoverlapping(base, out.as_mut_ptr(), init_len) };
     out
+}
+
+/// Returns `true` if the live, non-`NULL` `duckdb_string_t` slot at `base`
+/// has length `first_len` and identical initialized bytes to `first`.
+///
+/// # Safety
+///
+/// - `base` must be non-null and point to a live, non-`NULL` 16-byte
+///   `duckdb_string_t` slot whose length field and active payload are
+///   initialized.
+/// - `first.len()` must equal `string_slot_init_len(first_len)` (`<= 16`).
+#[inline]
+unsafe fn slot_matches_prefix(base: *const u8, first_len: u32, first: &[u8]) -> bool {
+    // SAFETY: caller guarantees bytes 0..4 hold the native-endian `u32` length.
+    let len = unsafe { core::ptr::read_unaligned(base.cast::<u32>()) };
+    if len != first_len {
+        return false;
+    }
+    // SAFETY: `len == first_len`, so `first.len() == string_slot_init_len(len)`
+    // bytes starting at `base` are initialized and readable per caller's contract.
+    let bytes = unsafe { core::slice::from_raw_parts(base, first.len()) };
+    bytes == first
+}
+
+/// Pre-validated view over a non-`NULL` `VARCHAR` column, skipping per-row
+/// validity bitmap checks.
+pub struct ValidVarchars<'a>(&'a VectorReader);
+
+impl ValidVarchars<'_> {
+    /// The string at row `i`, returning `Err` if the underlying bytes are not
+    /// valid UTF-8.
+    #[inline]
+    pub fn try_get(&self, i: usize) -> Result<&str, core::str::Utf8Error> {
+        check(self.0, i);
+        // SAFETY: `i` is in range (checked above), `as_all_valid` verified
+        // every row is non-NULL, and the column is `VARCHAR` (constructor contract).
+        unsafe { self.0.try_read_str(i) }
+    }
 }
 
 /// A `VARCHAR` input column.
@@ -434,6 +605,50 @@ pub struct Varchars {
 }
 
 impl Varchars {
+    /// Whether every row in this column is non-`NULL`.
+    #[inline]
+    pub fn all_valid(&self) -> bool {
+        reader_all_valid(&self.reader)
+    }
+
+    /// Returns a [`ValidVarchars`] view when every row is non-`NULL`, allowing
+    /// per-row reads without validity checks.
+    #[inline]
+    pub fn as_all_valid(&self) -> Option<ValidVarchars<'_>> {
+        self.all_valid().then_some(ValidVarchars(&self.reader))
+    }
+
+    /// If every row in this column is non-`NULL` and shares the exact same
+    /// normalized 16-byte `duckdb_string_t` slot (the common case for SQL
+    /// string literals), returns that slot. Returns `None` for empty columns,
+    /// columns with any `NULL`, or columns whose slots differ.
+    #[inline]
+    pub fn uniform_slot(&self) -> Option<[u8; 16]> {
+        let rows = self.reader.row_count();
+        if rows == 0 || self.slots.is_null() || !reader_all_valid(&self.reader) {
+            return None;
+        }
+        // SAFETY: `self.slots` is non-null and row 0 is in bounds and non-NULL.
+        let first_len = unsafe { core::ptr::read_unaligned(self.slots.cast::<u32>()) };
+        let init_len = string_slot_init_len(first_len);
+        // SAFETY: row 0 is non-NULL and readable.
+        let first = unsafe { read_string_slot(self.slots) };
+        let first_prefix = &first[..init_len];
+        for i in 1..rows {
+            let byte_offset = i
+                .checked_mul(16)
+                .expect("VARCHAR slot byte offset overflow");
+            // SAFETY: `i < rows` and `self.slots` holds one 16-byte slot per row.
+            let base = unsafe { self.slots.add(byte_offset) };
+            // SAFETY: row `i` is non-NULL (`reader_all_valid`) and
+            // `first_prefix.len()` equals `string_slot_init_len(first_len)`.
+            if !unsafe { slot_matches_prefix(base, first_len, first_prefix) } {
+                return None;
+            }
+        }
+        Some(first)
+    }
+
     /// The string at row `i`, or `None` for `NULL`, returning `Err` if the
     /// underlying bytes are not valid UTF-8.
     #[inline]
@@ -1188,6 +1403,84 @@ mod tests {
         // SAFETY: bytes 0..4 are initialized with len = 0.
         let slot = unsafe { read_string_slot(ptr.cast_const()) };
         assert_eq!(slot, [0u8; 16]);
+    }
+
+    /// Verifies `slot_matches_prefix` never reads uninitialized trailing bytes
+    /// on inline strings (`len < 12`) or mismatches of different lengths.
+    #[test]
+    fn slot_matches_prefix_leaves_uninit_tail_untouched() {
+        let make_inline = |bytes: &[u8]| {
+            let mut raw = MaybeUninit::<[u8; 16]>::uninit();
+            let ptr = raw.as_mut_ptr().cast::<u8>();
+            let len = u32::try_from(bytes.len()).unwrap();
+            // SAFETY: `raw` is a 16-byte stack slot; write `len` into bytes 0..4.
+            unsafe {
+                core::ptr::copy_nonoverlapping(len.to_ne_bytes().as_ptr(), ptr, 4);
+            }
+            // SAFETY: bytes `4..4 + len` lie within `raw`.
+            let inline_ptr = unsafe { ptr.add(4) };
+            // SAFETY: `inline_ptr` points to `bytes.len()` writable bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), inline_ptr, bytes.len());
+            }
+            raw
+        };
+        let a = make_inline(b"fwd");
+        let b = make_inline(b"fwd");
+        let c = make_inline(b"bwd");
+        let d = make_inline(b"forward");
+        // SAFETY: `a` has bytes 0..7 initialized (`len = 3`).
+        let first = unsafe { read_string_slot(a.as_ptr().cast::<u8>()) };
+        let first_prefix = &first[..string_slot_init_len(3)];
+        // SAFETY: `b` has bytes 0..7 initialized (`len = 3`).
+        assert!(unsafe { slot_matches_prefix(b.as_ptr().cast::<u8>(), 3, first_prefix) });
+        // SAFETY: `c` has bytes 0..7 initialized (`len = 3`).
+        assert!(!unsafe { slot_matches_prefix(c.as_ptr().cast::<u8>(), 3, first_prefix) });
+        // SAFETY: `d` has bytes 0..11 initialized (`len = 7`).
+        assert!(!unsafe { slot_matches_prefix(d.as_ptr().cast::<u8>(), 3, first_prefix) });
+
+        // Pointer-format slots (`len > 12`) must also compare only the
+        // initialized `8 + size_of::<*const u8>()` bytes (leaving any 32-bit
+        // trailing padding unread).
+        let make_ptr = |payload: &[u8]| {
+            let mut raw = MaybeUninit::<[u8; 16]>::uninit();
+            let ptr = raw.as_mut_ptr().cast::<u8>();
+            let len = u32::try_from(payload.len()).unwrap();
+            // SAFETY: `raw` is a 16-byte stack slot; write `len` into bytes 0..4.
+            unsafe {
+                core::ptr::copy_nonoverlapping(len.to_ne_bytes().as_ptr(), ptr, 4);
+            }
+            // SAFETY: bytes 4..8 lie within `raw`.
+            let prefix_ptr = unsafe { ptr.add(4) };
+            // SAFETY: `prefix_ptr` points to 4 writable bytes in `raw`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(payload.as_ptr(), prefix_ptr, 4);
+            }
+            // SAFETY: bytes `8..8 + size_of::<*const u8>()` lie within `raw`.
+            let data_ptr = unsafe { ptr.add(8) };
+            // SAFETY: `data_ptr` points to `size_of::<*const u8>()` writable bytes.
+            unsafe {
+                core::ptr::write_unaligned(data_ptr.cast::<*const u8>(), payload.as_ptr());
+            }
+            raw
+        };
+        let payload_a = b"strict_order, strict_once";
+        let payload_b = b"strict_order, allow_entry";
+        let pa = make_ptr(payload_a);
+        let pa_same = make_ptr(payload_a);
+        let pb = make_ptr(payload_b);
+        let ptr_len = u32::try_from(payload_a.len()).unwrap();
+        // SAFETY: `pa` has bytes `0..8 + size_of::<*const u8>()` initialized.
+        let first_ptr = unsafe { read_string_slot(pa.as_ptr().cast::<u8>()) };
+        let first_ptr_prefix = &first_ptr[..string_slot_init_len(ptr_len)];
+        // SAFETY: `pa_same` has identical length, prefix, and pointer bytes initialized.
+        assert!(unsafe {
+            slot_matches_prefix(pa_same.as_ptr().cast::<u8>(), ptr_len, first_ptr_prefix)
+        });
+        // SAFETY: `pb` has a distinct pointer (same length and 4-byte prefix).
+        assert!(!unsafe {
+            slot_matches_prefix(pb.as_ptr().cast::<u8>(), ptr_len, first_ptr_prefix)
+        });
     }
 
     #[test]

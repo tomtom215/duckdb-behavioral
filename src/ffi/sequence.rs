@@ -7,18 +7,22 @@
 //! registration, [`quack_rs::aggregate::FfiState`] for safe state management,
 //! and [`quack_rs::vector::VectorReader`] for safe vector reading.
 
+use super::TimestampInputKind;
 use super::view::{
-    BoolKind, Combine, ConditionCols, FastConditions, Finalize, I64Kind, States, Update, Varchars,
+    BoolKind, Combine, ConditionCols, FastConditions, Finalize, I64Kind, States, TimestampColumn,
+    Update, Varchars,
 };
-use crate::common::config::{conflict_message, out_of_memory_static};
+use crate::common::config::{
+    conflict_message, out_of_memory_static, quote_truncated, timestamp_overflow_message,
+};
 use crate::common::event::Event;
-use crate::common::timestamp::TimestampUnit;
-use crate::pattern::parser::{CompiledPattern, parse_pattern};
+use crate::pattern::parser::{CompiledPattern, PatternError, parse_pattern};
 use crate::sequence::SequenceState;
 use quack_rs::aggregate::AggregateFunctionSetBuilder;
 use quack_rs::connection::Registrar;
 use quack_rs::error::ExtensionError;
 use quack_rs::types::TypeId;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Minimum number of boolean condition parameters for sequence functions.
@@ -42,11 +46,15 @@ pub fn register_sequence_match<R: Registrar>(
 ) -> Result<(), ExtensionError> {
     let mut builder = AggregateFunctionSetBuilder::new("sequence_match").returns(TypeId::Boolean);
     // Register overloads for every supported timestamp type (TIMESTAMP,
-    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+).
+    // TIMESTAMPTZ, TIMESTAMP_NS, DATE, TIMESTAMP_S, TIMESTAMP_MS, and
+    // TIMESTAMPTZ_NS on DuckDB 2.0+).
     for &ts in ts_types {
-        let update_fn = match super::timestamp_unit_for(ts) {
-            TimestampUnit::Micros => sequence_match_update as quack_rs::aggregate::UpdateFn,
-            TimestampUnit::Nanos => sequence_match_update_ns as quack_rs::aggregate::UpdateFn,
+        let update_fn: quack_rs::aggregate::UpdateFn = match super::timestamp_input_kind_for(ts) {
+            TimestampInputKind::Micros => sequence_match_update,
+            TimestampInputKind::Nanos => sequence_match_update_ns,
+            TimestampInputKind::Date => sequence_match_update_date,
+            TimestampInputKind::Seconds => sequence_match_update_s,
+            TimestampInputKind::Millis => sequence_match_update_ms,
         };
         builder = builder.overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
             let mut b = builder.param(TypeId::Varchar).param(ts);
@@ -79,11 +87,15 @@ pub fn register_sequence_count<R: Registrar>(
 ) -> Result<(), ExtensionError> {
     let mut builder = AggregateFunctionSetBuilder::new("sequence_count").returns(TypeId::BigInt);
     // Register overloads for every supported timestamp type (TIMESTAMP,
-    // TIMESTAMPTZ, TIMESTAMP_NS, and TIMESTAMPTZ_NS on DuckDB 2.0+).
+    // TIMESTAMPTZ, TIMESTAMP_NS, DATE, TIMESTAMP_S, TIMESTAMP_MS, and
+    // TIMESTAMPTZ_NS on DuckDB 2.0+).
     for &ts in ts_types {
-        let update_fn = match super::timestamp_unit_for(ts) {
-            TimestampUnit::Micros => sequence_count_update as quack_rs::aggregate::UpdateFn,
-            TimestampUnit::Nanos => sequence_count_update_ns as quack_rs::aggregate::UpdateFn,
+        let update_fn: quack_rs::aggregate::UpdateFn = match super::timestamp_input_kind_for(ts) {
+            TimestampInputKind::Micros => sequence_count_update,
+            TimestampInputKind::Nanos => sequence_count_update_ns,
+            TimestampInputKind::Date => sequence_count_update_date,
+            TimestampInputKind::Seconds => sequence_count_update_s,
+            TimestampInputKind::Millis => sequence_count_update_ms,
         };
         builder = builder.overloads(MIN_CONDITIONS..=MAX_CONDITIONS, move |n, builder| {
             let mut b = builder.param(TypeId::Varchar).param(ts);
@@ -107,7 +119,7 @@ pub fn register_sequence_count<R: Registrar>(
 // `Update::from_raw`, `Combine::from_raw` and `Finalize::from_raw` require, for
 // the aggregates registered in `register_sequence_match` and
 // `register_sequence_count`: `FfiState<SequenceState>` states, arguments
-// (VARCHAR pattern, TIMESTAMP | TIMESTAMPTZ, BOOLEAN...), and a BOOLEAN or
+// (VARCHAR pattern, registered timestamp type, BOOLEAN...), and a BOOLEAN or
 // BIGINT result.
 
 // -- sequence_match finalize --
@@ -138,7 +150,11 @@ quack_rs::aggregate_finalize_callback!(
             match state.finalize_match() {
                 Ok(matched) => out.write(i, matched),
                 Err(e) => {
-                    info.set_error(&format!("sequence_match: {e}"));
+                    if e.position == PatternError::NO_POSITION {
+                        info.set_error(out_of_memory_static("sequence_match"));
+                    } else {
+                        info.set_error(&format!("sequence_match: {e}"));
+                    }
                     out.set_null(i);
                     return;
                 }
@@ -172,7 +188,11 @@ quack_rs::aggregate_finalize_callback!(
             match state.finalize_count() {
                 Ok(n) => out.write(i, n),
                 Err(e) => {
-                    info.set_error(&format!("sequence_count: {e}"));
+                    if e.position == PatternError::NO_POSITION {
+                        info.set_error(out_of_memory_static("sequence_count"));
+                    } else {
+                        info.set_error(&format!("sequence_count: {e}"));
+                    }
                     out.set_null(i);
                     return;
                 }
@@ -186,25 +206,61 @@ quack_rs::aggregate_finalize_callback!(
 quack_rs::aggregate_update_callback!(sequence_match_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, TimestampUnit::Micros, "sequence_match");
+    update_impl(call, TimestampInputKind::Micros, "sequence_match");
 });
 
 quack_rs::aggregate_update_callback!(sequence_match_update_ns, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, TimestampUnit::Nanos, "sequence_match");
+    update_impl(call, TimestampInputKind::Nanos, "sequence_match");
+});
+
+quack_rs::aggregate_update_callback!(sequence_match_update_date, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Date, "sequence_match");
+});
+
+quack_rs::aggregate_update_callback!(sequence_match_update_s, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Seconds, "sequence_match");
+});
+
+quack_rs::aggregate_update_callback!(sequence_match_update_ms, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Millis, "sequence_match");
 });
 
 quack_rs::aggregate_update_callback!(sequence_count_update, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, TimestampUnit::Micros, "sequence_count");
+    update_impl(call, TimestampInputKind::Micros, "sequence_count");
 });
 
 quack_rs::aggregate_update_callback!(sequence_count_update_ns, |info, input, states| {
     // SAFETY: see above.
     let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
-    update_impl(call, TimestampUnit::Nanos, "sequence_count");
+    update_impl(call, TimestampInputKind::Nanos, "sequence_count");
+});
+
+quack_rs::aggregate_update_callback!(sequence_count_update_date, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Date, "sequence_count");
+});
+
+quack_rs::aggregate_update_callback!(sequence_count_update_s, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Seconds, "sequence_count");
+});
+
+quack_rs::aggregate_update_callback!(sequence_count_update_ms, |info, input, states| {
+    // SAFETY: see above.
+    let call = unsafe { Update::<SequenceState>::from_raw(info, input, states) };
+    update_impl(call, TimestampInputKind::Millis, "sequence_count");
 });
 
 quack_rs::aggregate_combine_callback!(sequence_match_combine, |info, source, target, count| {
@@ -219,18 +275,140 @@ quack_rs::aggregate_combine_callback!(sequence_count_combine, |info, source, tar
     combine_impl(call, "sequence_count");
 });
 
-/// Quotes a pattern for an error message, shortening a long one so the
-/// message stays readable.
-fn quote_pattern(pattern: &str) -> String {
-    const SHOWN: usize = 60;
-    match pattern.char_indices().nth(SHOWN) {
-        Some((cut, _)) => format!("'{}...' ({} bytes)", &pattern[..cut], pattern.len()),
-        None => format!("'{pattern}'"),
+/// Pushes one event fallibly without prematurely spilling `SmallVec<[Event; 2]>`
+/// on non-matching rows.
+#[inline]
+fn try_push_event(events: &mut smallvec::SmallVec<[Event; 2]>, event: Event) -> Result<(), ()> {
+    if events.len() == events.capacity() {
+        events.try_reserve(1).map_err(|_| ())?;
+    }
+    events.push(event);
+    Ok(())
+}
+
+/// Parses and range-checks `pattern` against `num_conditions`, producing a
+/// `{func}: invalid sequence pattern ...` error message on failure.
+fn compile_and_validate_pattern(
+    pattern: &str,
+    num_conditions: usize,
+    func: &str,
+) -> Result<CompiledPattern, String> {
+    match parse_pattern(pattern) {
+        Err(e) => Err(format!(
+            "{func}: invalid sequence pattern {}: {e}",
+            quote_truncated(pattern),
+        )),
+        // As in ClickHouse, a condition number beyond those passed is an
+        // error, not a step that never matches.
+        Ok(p) if p.max_condition().is_some_and(|n| n > num_conditions) => Err(format!(
+            "{func}: invalid sequence pattern {}: condition (?{}) is out of range; \
+             {num_conditions} conditions were passed (valid range: (?1)..=(?{num_conditions}))",
+            quote_truncated(pattern),
+            p.max_condition().unwrap_or(0),
+        )),
+        Ok(p) => Ok(p),
     }
 }
 
+/// Records an already-validated compiled pattern on `state`, sharing `Arc`
+/// allocations across states in the same chunk and rejecting conflicts.
+#[inline]
+fn apply_compiled_pattern(
+    state: &mut SequenceState,
+    text: &Arc<str>,
+    compiled: &Arc<CompiledPattern>,
+    func: &str,
+) -> Result<(), String> {
+    match &state.pattern_str {
+        None => state.set_compiled_pattern(text, compiled),
+        Some(existing) if Arc::ptr_eq(existing, text) => {}
+        // The same pattern from an earlier chunk: adopt this chunk's copy so
+        // later checks compare pointers.
+        Some(existing) if existing == text => state.replace_pattern(text, compiled),
+        Some(existing) => {
+            return Err(conflict_message(
+                func,
+                "pattern",
+                &quote_truncated(existing),
+                &quote_truncated(text),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Shared pattern text and compiled AST cached once per chunk.
+type CachedPattern = (Arc<str>, Arc<CompiledPattern>);
+
+/// Compiles and validates a chunk-uniform SQL literal pattern once per chunk.
+fn parse_uniform_pattern(
+    patterns: &Varchars,
+    num_conditions: usize,
+    func: &str,
+) -> Result<Option<CachedPattern>, String> {
+    if patterns.uniform_slot().is_none() {
+        return Ok(None);
+    }
+    match patterns.try_get(0) {
+        Ok(Some(s)) => {
+            let p = compile_and_validate_pattern(s, num_conditions, func)?;
+            Ok(Some((Arc::from(s), Arc::new(p))))
+        }
+        Ok(None) => Ok(None),
+        Err(_) => Err(format!("{func}: pattern argument is not valid UTF-8")),
+    }
+}
+
+/// Pushes one run's matching events into `state` lazily so non-matching rows
+/// never spill `SmallVec<[Event; 2]>` onto the heap.
+#[inline]
+fn push_run_events(
+    state: &mut SequenceState,
+    run: std::ops::Range<usize>,
+    timestamps: &TimestampColumn,
+    ts_slice: Option<&[i64]>,
+    fast_conds: Option<&FastConditions<'_>>,
+    nullable_conds: Option<&ConditionCols<'_>>,
+    func: &str,
+) -> Result<(), Cow<'static, str>> {
+    if let (Some(ts_slice), Some(fast)) = (ts_slice, fast_conds) {
+        if !run.is_empty() {
+            state.has_valid_row = true;
+        }
+        let run_start = run.start;
+        for (offset, &timestamp_us) in ts_slice[run].iter().enumerate() {
+            let bitmask = fast.mask(run_start + offset);
+            // Only events with a true condition can match a `(?N)` step
+            // (as in `SequenceState::update`).
+            if bitmask != 0
+                && try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
+            {
+                return Err(Cow::Borrowed(out_of_memory_static(func)));
+            }
+        }
+    } else if let Some(conds) = nullable_conds {
+        for i in run {
+            let timestamp_us = match timestamps.try_get(i) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => continue,
+                Err(type_name) => {
+                    return Err(Cow::Owned(timestamp_overflow_message(func, type_name)));
+                }
+            };
+            state.has_valid_row = true;
+            let bitmask = conds.mask(i);
+            if bitmask != 0
+                && try_push_event(&mut state.events, Event::new(timestamp_us, bitmask)).is_err()
+            {
+                return Err(Cow::Borrowed(out_of_memory_static(func)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Update shared by `sequence_match`, `sequence_count` and
-/// `sequence_match_events`: columns (VARCHAR pattern, TIMESTAMP, BOOLEAN...).
+/// `sequence_match_events`: columns (VARCHAR pattern, timestamp, BOOLEAN...).
 ///
 /// A row with a `NULL` timestamp still validates and records any non-`NULL`
 /// pattern argument (so malformed or conflicting patterns never slip past and
@@ -245,25 +423,33 @@ fn quote_pattern(pattern: &str) -> String {
 /// position-annotated message); a different pattern later in the group is an
 /// error. `func` names the SQL function in error messages.
 #[inline]
-pub(super) fn update_impl(call: Update<SequenceState>, unit: TimestampUnit, func: &str) {
+pub(super) fn update_impl(call: Update<SequenceState>, kind: TimestampInputKind, func: &str) {
     let Update {
         info,
         chunk,
         mut states,
     } = call;
+    let unit = kind.unit();
     // SAFETY: column 0 is registered as VARCHAR (the pattern).
     let patterns = unsafe { chunk.varchars(0) };
-    // SAFETY: column 1 is registered as TIMESTAMP, TIMESTAMPTZ, TIMESTAMP_NS,
-    // or TIMESTAMPTZ_NS.
-    let timestamps = unsafe { chunk.timestamps(1) };
+    // SAFETY: column 1 is registered with the timestamp type matching `kind`.
+    let timestamps = unsafe { chunk.timestamp_column(1, kind) };
     // SAFETY: every column after the timestamp is registered as BOOLEAN.
     let conditions = unsafe { chunk.bool_range(2..chunk.cols()) };
-    let ts_slice = timestamps.as_slice_if_all_valid();
+
+    let uniform_pattern = match parse_uniform_pattern(&patterns, conditions.len(), func) {
+        Ok(p) => p,
+        Err(msg) => {
+            info.set_error(&msg);
+            return;
+        }
+    };
+
+    let ts_slice = timestamps.as_raw_slice_if_all_valid();
     let fast_conds = FastConditions::try_new(&conditions);
     let nullable_conds = (ts_slice.is_none() || fast_conds.is_none())
         .then(|| ConditionCols::new(&conditions, chunk.rows()));
-    // The last distinct pattern in this chunk: its raw slot, text and
-    // compiled form.
+    // The last distinct pattern in this chunk (used only when patterns vary).
     let mut last_pattern: Option<([u8; 16], Arc<str>, Arc<CompiledPattern>)> = None;
 
     // DuckDB hands consecutive rows of one group the same state, so work per
@@ -283,7 +469,12 @@ pub(super) fn update_impl(call: Update<SequenceState>, unit: TimestampUnit, func
         //    rows of the run — including NULL-timestamp rows (CORR-3) — so
         //    malformed or conflicting patterns never slip past silently and a
         //    valid pattern on a NULL-timestamp row is preserved for the group.
-        if let Err(message) = record_run_patterns(
+        if let Some((text, compiled)) = uniform_pattern.as_ref() {
+            if let Err(message) = apply_compiled_pattern(state, text, compiled, func) {
+                info.set_error(&message);
+                return;
+            }
+        } else if let Err(message) = record_run_patterns(
             &patterns,
             run.clone(),
             conditions.len(),
@@ -295,43 +486,20 @@ pub(super) fn update_impl(call: Update<SequenceState>, unit: TimestampUnit, func
             return;
         }
 
-        // 2. Events. Reserve the run once, fallibly (an allocation failure
-        //    becomes a SQL error instead of aborting the host process);
-        //    `extend` then writes into the reserved space.
-        let needed = run.len();
-        if state.events.capacity() - state.events.len() < needed
-            && state.events.try_reserve(needed).is_err()
-        {
-            info.set_error(out_of_memory_static(func));
+        // 2. Events. Push matching events lazily so non-matching rows never
+        //    spill `SmallVec<[Event; 2]>` onto the heap; allocation failure
+        //    becomes a SQL error instead of aborting the host process.
+        if let Err(msg) = push_run_events(
+            state,
+            run,
+            &timestamps,
+            ts_slice,
+            fast_conds.as_ref(),
+            nullable_conds.as_ref(),
+            func,
+        ) {
+            info.set_error(&msg);
             return;
-        }
-        if let (Some(ts_slice), Some(fast)) = (ts_slice, fast_conds.as_ref()) {
-            if !run.is_empty() {
-                state.has_valid_row = true;
-            }
-            let run_start = run.start;
-            state
-                .events
-                .extend(
-                    ts_slice[run]
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(offset, &timestamp_us)| {
-                            let bitmask = fast.mask(run_start + offset);
-                            // Only events with a true condition can match a `(?N)` step (as
-                            // in `SequenceState::update`).
-                            (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
-                        }),
-                );
-        } else if let Some(conds) = nullable_conds.as_ref() {
-            state.events.extend(run.filter_map(|i| {
-                let timestamp_us = timestamps.get(i)?;
-                state.has_valid_row = true;
-                let bitmask = conds.mask(i);
-                // Only events with a true condition can match a `(?N)` step (as
-                // in `SequenceState::update`).
-                (bitmask != 0).then(|| Event::new(timestamp_us, bitmask))
-            }));
         }
     }
 }
@@ -364,45 +532,16 @@ fn record_run_patterns(
             };
             match last_pattern {
                 Some((cached, text, _)) if &**text == s => *cached = slot,
-                _ => match parse_pattern(s) {
-                    Err(e) => {
-                        return Err(format!(
-                            "invalid sequence pattern {}: {e}",
-                            quote_pattern(s)
-                        ));
-                    }
-                    // As in ClickHouse, a condition number beyond those
-                    // passed is an error, not a step that never matches.
-                    Ok(p) if p.max_condition().is_some_and(|n| n > num_conditions) => {
-                        return Err(format!(
-                            "invalid sequence pattern {}: condition (?{}) is out of \
-                             range; {num_conditions} conditions were passed",
-                            quote_pattern(s),
-                            p.max_condition().unwrap_or(0),
-                        ));
-                    }
-                    Ok(p) => *last_pattern = Some((slot, Arc::from(s), Arc::new(p))),
-                },
+                _ => {
+                    let p = compile_and_validate_pattern(s, num_conditions, func)?;
+                    *last_pattern = Some((slot, Arc::from(s), Arc::new(p)));
+                }
             }
         }
         let Some((_, text, compiled)) = last_pattern.as_ref() else {
             continue;
         };
-        match &state.pattern_str {
-            None => state.set_compiled_pattern(text, compiled),
-            Some(existing) if Arc::ptr_eq(existing, text) => {}
-            // The same pattern from an earlier chunk: adopt this chunk's
-            // copy so later checks compare pointers.
-            Some(existing) if existing == text => state.replace_pattern(text, compiled),
-            Some(existing) => {
-                return Err(conflict_message(
-                    func,
-                    "pattern",
-                    &quote_pattern(existing),
-                    &quote_pattern(text),
-                ));
-            }
-        }
+        apply_compiled_pattern(state, text, compiled, func)?;
     }
     Ok(())
 }
@@ -425,12 +564,12 @@ pub(super) fn combine_impl(call: Combine<SequenceState>, func: &str) {
             info.set_error(&conflict_message(
                 func,
                 "pattern",
-                &quote_pattern(a),
-                &quote_pattern(b),
+                &quote_truncated(a),
+                &quote_truncated(b),
             ));
             return;
         }
-        if tgt.events.try_reserve(src.events.len()).is_err() {
+        if !src.events.is_empty() && tgt.events.try_reserve(src.events.len()).is_err() {
             info.set_error(out_of_memory_static(func));
             return;
         }
@@ -441,19 +580,35 @@ pub(super) fn combine_impl(call: Combine<SequenceState>, func: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::timestamp::TimestampUnit;
+    use quack_rs_tools::testing::AggregateTestHarness;
 
     #[test]
     fn long_patterns_are_shortened_in_errors() {
-        assert_eq!(quote_pattern("(?1)(?2)"), "'(?1)(?2)'");
+        assert_eq!(quote_truncated("(?1)(?2)"), "'(?1)(?2)'");
         let long = "é".repeat(100);
-        let quoted = quote_pattern(&long);
+        let quoted = quote_truncated(&long);
         assert!(
             quoted.starts_with(&format!("'{}...'", "é".repeat(60))),
             "{quoted}"
         );
         assert!(quoted.ends_with("(200 bytes)"), "{quoted}");
     }
-    use quack_rs_tools::testing::AggregateTestHarness;
+
+    #[test]
+    fn compile_and_validate_pattern_prefixes_func_and_states_valid_range() {
+        let syntax = compile_and_validate_pattern("(?1)(?", 3, "sequence_match").unwrap_err();
+        assert!(
+            syntax.starts_with("sequence_match: invalid sequence pattern '(?1)(?'"),
+            "{syntax}"
+        );
+        let oob = compile_and_validate_pattern("(?1)(?4)", 3, "sequence_count").unwrap_err();
+        assert!(
+            oob.starts_with("sequence_count: invalid sequence pattern"),
+            "{oob}"
+        );
+        assert!(oob.contains("valid range: (?1)..=(?3)"), "{oob}");
+    }
 
     #[test]
     fn test_sequence_combine_preserves_events() {

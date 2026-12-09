@@ -15,8 +15,8 @@ cargo build
 ./scripts/check.sh
 
 # Or run checks individually
-cargo test --lib                                     # 585 unit tests, no libduckdb needed
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features      # 585 unit + 42 integration + 1 doc-test
+cargo test --lib                                     # 603 unit tests, no libduckdb needed
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features      # 603 unit + 44 integration + 1 doc-test
 cargo clippy --all-targets --all-features            # Zero warnings required
 cargo fmt -- --check                                 # Format check
 ```
@@ -56,7 +56,7 @@ src/
 │   ├── mod.rs
 │   ├── config.rs           # Error messages for per-group constant arguments and out-of-memory
 │   ├── event.rs            # Shared Event type (16-byte bitmask, Copy)
-│   └── timestamp.rs        # Interval-to-microseconds conversion
+│   └── timestamp.rs        # Interval-to-microseconds, TimestampUnit (Micros / Nanos), DATE/TIMESTAMP_S/TIMESTAMP_MS conversions
 ├── pattern/
 │   ├── mod.rs
 │   ├── parser.rs           # Recursive descent pattern parser
@@ -98,14 +98,14 @@ All checks must pass before submitting a PR:
 
 | Check | Command | What it validates |
 |---|---|---|
-| Tests | `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features` | 585 unit tests + 42 in-process integration tests + 1 doc-test |
+| Tests | `DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features` | 603 unit tests + 44 in-process integration tests + 1 doc-test |
 | Lints | `cargo clippy --all-targets --all-features` | Zero warnings (pedantic + nursery + cargo) |
 | Format | `cargo fmt -- --check` | Code formatting |
 | Docs | `cargo doc --no-deps` | Documentation builds without warnings |
 | Docs agree with the repo | `python3 -I scripts/check-docs.py` | Test counts, the DuckDB releases CI checks, the pinned `quack-rs` and `libduckdb-sys` versions, links and anchors, and the demo page's results match their sources. Adding a test means updating every count it names |
 
 Run all at once with `./scripts/check.sh`, or add
-`--quick` to skip doc and benchmark compilation checks.
+`--quick` to skip the doc build and the stable-API check.
 
 ## Testing Expectations
 
@@ -136,8 +136,8 @@ DuckDB.
 
 ### Fuzzing
 
-`fuzz/` holds three cargo-fuzz targets (`parse`, `sequence`, `funnel`) for the
-pure-Rust core. They run weekly in `scheduled.yml`; to run one by hand:
+`fuzz/` holds four cargo-fuzz targets (`parse`, `sequence`, `funnel`, `next_node`) for the
+pure-Rust core. All four run on every PR in `ci.yml` (10 s smoke) and weekly in `scheduled.yml` (2 min); to run one by hand:
 
 ```bash
 cargo install cargo-fuzz        # once; needs a nightly toolchain

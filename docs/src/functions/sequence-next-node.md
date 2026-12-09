@@ -17,7 +17,7 @@ sequence_next_node(direction VARCHAR, base VARCHAR, timestamp TIMESTAMP,
 |---|---|---|
 | `direction` | `VARCHAR` | `'forward'` or `'backward'` |
 | `base` | `VARCHAR` | `'head'`, `'tail'`, `'first_match'`, or `'last_match'` |
-| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, or `TIMESTAMPTZ_NS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
+| `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `event_column` | `VARCHAR` | Value column (returned as result) |
 | `base_condition` | `BOOLEAN` | Condition for the base/anchor event |
 | `event1..eventN` | `BOOLEAN` | Sequential event conditions (1 to 32) |
@@ -143,32 +143,42 @@ for every row of a group`). `NULL` values are ignored.
 
 ### Timestamp types
 
-`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` (DuckDB 1.3.2+), and `TIMESTAMPTZ_NS`
-(DuckDB 2.0+, probed dynamically at load time) are all accepted natively:
+`TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
+`TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
+probed dynamically at load time) are all accepted via native overloads:
 
 - `TIMESTAMP` and `TIMESTAMPTZ` are read as microseconds since the epoch.
 - `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` are read as nanoseconds since the epoch,
   preserving exact sub-microsecond ordering.
+- `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` are registered natively (avoiding
+  DuckDB's implicit-cast preference for `TIMESTAMP_NS`) and convert losslessly
+  to `i64` microseconds internally, preserving DuckDB's `±infinity` sentinels
+  and the full `±290,000`-year range (finite values outside signed 64-bit
+  microseconds raise a SQL error).
 - For `TIMESTAMPTZ` and `TIMESTAMPTZ_NS`, timestamps represent UTC instants
   independent of the session time zone (casting to naive `TIMESTAMP` instead
   converts to local time, which can reorder events around a daylight-saving
   change).
-- `TIMESTAMP_S`, `TIMESTAMP_MS`, and `DATE` convert implicitly to `TIMESTAMP`.
 
 ## Implementation
 
 | Operation | Complexity |
 |---|---|
-| Update | O(1) amortized (event append, plus the value's bytes) |
-| Combine | O(m) where m = events and value bytes in the other state |
+| Update | O(1) amortized (inline for `<= 10 B` values; appends external bytes for `> 10 B` values) |
+| Combine | O(m) where m = events (plus external value bytes for `> 10 B` values) in the other state |
 | Finalize | O(n log n) sort (O(n) when the events arrive ordered), then an O(n) scan for the anchor and an O(k) chain check, where n = events, k = event conditions |
-| Space | O(n) -- one 24-byte record per event, plus the value bytes |
+| Space | O(n) -- one 24-byte `StoredEvent` per event (`<= 10 B` strings inline), plus external value bytes only for `> 10 B` values |
 
 Note: Unlike the other event-collecting functions, which store a 16-byte `Copy`
-`Event`, `sequence_next_node` keeps a state's values back to back in one byte
-buffer, and each event is a 24-byte `Copy` record holding a `(start, len)`
-range into it. A value equal to the previous event's is stored once, so a
-column with long runs of one value costs one copy per run. Growth is
+`Event`, `sequence_next_node` stores each event as a 24-byte `Copy`
+`StoredEvent` that packs strings up to 10 UTF-8 bytes directly inline (zero
+heap allocation, zero second-buffer DRAM miss during `update`, pure `memcpy`
+during `combine`). Values longer than 10 bytes are appended back to back into
+one byte buffer per state with adjacent equal values deduplicated and stored as
+a `(start, len)` span in the record. The first two events live inline in
+`SmallVec<[StoredEvent; 2]>` (`SequenceNextNodeState` = 96 B, `FfiState` =
+104 B), so 1–2 event groups with short values make zero heap allocations and
+leak nothing if DuckDB stops a grouped scan early (`LIMIT`). Growth is
 fallible: running out of memory is a SQL error, not an abort.
 
 ## See Also
