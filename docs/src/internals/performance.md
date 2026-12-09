@@ -1,126 +1,121 @@
 # Performance
 
 All performance claims in this project are backed by measured data from
-[Criterion.rs](https://bheisler.github.io/criterion.rs/book/) benchmarks with
-95% confidence intervals, validated across three or more consecutive runs.
-Improvements are accepted only when confidence intervals do not overlap.
+[Criterion.rs](https://bheisler.github.io/criterion.rs/book/) benchmarks (95%
+confidence intervals across 3+ runs), synthetic 10M-row SQL timings
+(`scripts/bench-sql.sh`), and real-data
+[ClickBench `hits`](./hits-benchmark.md) benchmarks (`scripts/bench-hits.py`).
+Improvements are accepted only when confidence intervals do not overlap or
+strictly interleaved A/B runs confirm a clean win.
 
-The Criterion benchmarks are microbenchmarks of the Rust aggregate state
-(update, combine, finalize), not end-to-end SQL queries through DuckDB.
-`scripts/bench-sql.sh` times the SQL queries (10 million rows, 100,000 groups,
-4 threads); its numbers are in the [SQL timings](#sql-timings) below.
+The Criterion benchmarks time the Rust aggregate state functions (`update`,
+`combine`, `finalize`) in isolation; `scripts/bench-sql.sh` and
+`scripts/bench-hits.py` time end-to-end SQL queries through DuckDB. See
+[Benchmarking Methodology](../operations/benchmarking.md) for reproduction
+instructions.
+
+> **Hardware disclosure:** Sessions 24–26 (Criterion, `scripts/bench-sql.sh`,
+> and the 10M ClickBench `hits` vs ClickHouse `26.12.1` comparison) were
+> measured on a **shared, noisy-neighbor CPU** (Intel Core Ultra 7 155H, 22
+> logical CPUs, Linux x86_64, Rust `1.100.1`, DuckDB `v2.0.1 LTS`). Always
+> inspect min–max spreads alongside medians and compare only numbers measured
+> on the same machine.
 
 ## Current Baseline
 
-Measured in PERF.md Session 24 on an Intel Core Ultra 7 155H (22 logical CPUs),
-Linux x86_64, Rust 1.100.1, `bench` profile, Criterion 0.8.2 (95% CI of the
-mean). Absolute numbers vary by hardware; compare only with numbers taken on
-the same machine in the same session.
+### Criterion Microbenchmarks (Rust Aggregate State)
 
-### Headline Numbers
+Measured in `PERF.md` Session 24 on the shared, noisy-neighbor Intel Core Ultra
+7 155H host (Linux x86_64, Rust `1.100.1`, `bench` profile, Criterion `0.8.2`,
+95% CI of the mean; 10 samples at 100M/1B, 100 samples at 10M):
 
-| Benchmark | Scale | Time [95% CI] | Throughput |
-|---|---|---|---|
-| `sessionize_update` | 1 billion | 1.18 s [1.11, 1.26] | 845 Melem/s |
-| `retention_combine` | 100 million | 104 ms [98.4, 109] | 959 Melem/s |
-| `window_funnel_finalize` (8 conditions) | 100 million | 468 ms [445, 492] | 214 Melem/s |
-| `window_funnel_events_finalize` (8 conditions) | 100 million | 468 ms [419, 511] | 214 Melem/s |
-| `sequence_match` | 100 million | 432 ms [430, 435] | 232 Melem/s |
-| `sequence_count` | 100 million | 472 ms [471, 473] | 212 Melem/s |
-| `sequence_match_events` | 100 million | 430 ms [429, 432] | 232 Melem/s |
-| `sequence_next_node` | 10 million | 265 ms [242, 280] | 37.8 Melem/s |
-| `sequence_next_node_realistic` (100 distinct values) | 10 million | 178 ms [162, 196] | 56.1 Melem/s |
-
-The 100-million and 1-billion rows have 10 samples each.
-
-### Per-Element Cost
-
-| Function | Cost per Element |
-|---|---|
-| `sessionize` | 1.18 ns |
-| `retention` | 1.04 ns |
-| `window_funnel` | 4.68 ns |
-| `window_funnel_events` | 4.68 ns |
-| `sequence_match` | 4.32 ns |
-| `sequence_count` | 4.72 ns |
-| `sequence_match_events` | 4.30 ns |
-| `sequence_next_node` (unique values) | 26.5 ns |
-| `sequence_next_node` (100 distinct values) | 17.8 ns |
-
-### SQL timings
-
-`scripts/bench-sql.sh`: 10 million rows in 100,000 groups of 100 events,
-wall time in seconds of a fresh `duckdb` v2.0.1 LTS (Cyanoptera) process,
-median [min-max] of 7 alternating reps (release profile with
-`overflow-checks = true`, includes process startup, `LOAD`, scan, and grouping).
-Measured in PERF.md Session 24 on the same Intel Core Ultra 7 155H machine as
-the Criterion numbers above, comparing `v0.11.0`, `v0.12-pre (3baa221)`, and
-`v0.12-final`:
-
-**4 threads (`threads=4`):**
-
-| Query | v0.11.0 | v0.12-pre (3baa221) | v0.12-final | Speedup (vs v0.11 / vs pre) |
+| Benchmark | Scale | Time [95% CI] | Throughput | Cost / Element |
 |---|---|---|---|---|
-| `window_funnel`, 3 steps | 0.586 [0.540-0.601] | 0.573 [0.552-0.579] | 0.556 [0.530-0.587] | 1.05x / 1.03x |
-| `window_funnel_events` | 0.573 [0.545-0.591] | 0.562 [0.546-0.570] | 0.530 [0.525-0.561] | 1.08x / 1.06x |
-| `sequence_count('(?1).*(?2).*(?3)')` | 0.600 [0.589-0.630] | 0.606 [0.596-0.620] | 0.592 [0.568-0.603] | 1.01x / 1.02x |
-| `sequence_match_events('(?1).*(?2)')` | 0.586 [0.576-0.589] | 0.595 [0.586-0.606] | 0.562 [0.544-0.576] | 1.04x / 1.06x |
-| `sequence_next_node` | 1.434 [1.319-1.756] | 1.605 [1.420-1.749] | 0.875 [0.860-0.951] | 1.64x / 1.83x |
-| `retention`, 3 conditions | 0.167 [0.164-0.170] | 0.196 [0.191-0.201] | 0.208 [0.206-0.221] | 0.80x / 0.94x* |
-| `sessionize` over `PARTITION BY u ORDER BY ts` | 0.833 [0.812-0.845] | 0.915 [0.895-2.797] | 0.839 [0.835-0.859] | 0.99x / 1.09x |
-| `window_funnel` over one 10M-row group | 0.239 [0.235-0.454] | 0.248 [0.244-1.889] | 0.261 [0.258-0.273] | 0.92x / 0.95x* |
+| `sessionize_update` | 1 billion | 1.18 s [1.11, 1.26] | 845 Melem/s | 1.18 ns |
+| `retention_combine` | 100 million | 104 ms [98.4, 109] | 959 Melem/s | 1.04 ns |
+| `window_funnel_finalize` (8 conditions) | 100 million | 468 ms [445, 492] | 214 Melem/s | 4.68 ns |
+| `window_funnel_events_finalize` (8 conditions) | 100 million | 468 ms [419, 511] | 214 Melem/s | 4.68 ns |
+| `sequence_match` | 100 million | 432 ms [430, 435] | 232 Melem/s | 4.32 ns |
+| `sequence_count` | 100 million | 472 ms [471, 473] | 212 Melem/s | 4.72 ns |
+| `sequence_match_events` | 100 million | 430 ms [429, 432] | 232 Melem/s | 4.30 ns |
+| `sequence_next_node` (unique values) | 10 million | 265 ms [242, 280] | 37.8 Melem/s | 26.5 ns |
+| `sequence_next_node_realistic` (100 distinct values) | 10 million | 178 ms [162, 196] | 56.1 Melem/s | 17.8 ns |
 
-**1 thread (`threads=1`, medians of 7 alternating reps):**
+### SQL Timings (`scripts/bench-sql.sh`)
 
-| Query | v0.11.0 | v0.12-pre (3baa221) | v0.12-final | Speedup (vs v0.11 / vs pre) |
+10 million rows in 100,000 groups of 100 events; fresh `duckdb` `v2.0.1 LTS`
+process per query, median [min–max] of 7 runs (release profile with
+`overflow-checks = true`, includes process startup, `LOAD`, scan, and grouping;
+measured on the same shared, noisy-neighbor CPU).
+
+**4 threads (`threads=4` — `v0.11.0` & Session 24 vs final `v0.12.0` Session 26):**
+
+| Query | v0.11.0 (S24) | v0.12 (S24) | **v0.12.0 final (S26)** | Speedup vs v0.11.0 |
+|---|---|---|---|---|
+| `window_funnel`, 3 steps | 0.586 [0.540-0.601] | 0.556 [0.530-0.587] | **0.498 [0.484-0.529]** | **1.18x** |
+| `window_funnel_events` | 0.573 [0.545-0.591] | 0.530 [0.525-0.561] | **0.527 [0.510-0.553]** | **1.09x** |
+| `sequence_count('(?1).*(?2).*(?3)')` | 0.600 [0.589-0.630] | 0.592 [0.568-0.603] | **0.506 [0.480-0.525]** | **1.19x** |
+| `sequence_match_events('(?1).*(?2)')` | 0.586 [0.576-0.589] | 0.562 [0.544-0.576] | **0.485 [0.468-0.527]** | **1.21x** |
+| `sequence_next_node` | 1.434 [1.319-1.756] | 0.875 [0.860-0.951] | **0.771 [0.757-0.799]** | **1.86x** |
+| `retention`, 3 conditions | 0.167 [0.164-0.170] | 0.208 [0.206-0.221] | 0.214 [0.206-0.217] | 0.78x\* |
+| `sessionize` over `PARTITION BY u ORDER BY ts` | 0.833 [0.812-0.845] | 0.839 [0.835-0.859] | 0.851 [0.841-0.871] | 0.98x |
+| `window_funnel` over one 10M-row group | 0.239 [0.235-0.454] | 0.261 [0.258-0.273] | 0.272 [0.261-1.620] | 0.88x\* |
+
+**1 thread (`threads=1`, Session 24 alternating medians of 7 reps):**
+
+| Query | v0.11.0 | v0.12-pre (`3baa221`) | v0.12 (S24) | Speedup (vs v0.11 / vs pre) |
 |---|---|---|---|---|
 | `window_funnel`, 3 steps | 0.830 | 0.818 | 0.788 | 1.05x / 1.04x |
 | `window_funnel_events` | 0.894 | 0.823 | 0.784 | 1.14x / 1.05x |
 | `sequence_count('(?1).*(?2).*(?3)')` | 0.929 | 0.960 | 0.917 | 1.01x / 1.05x |
 | `sequence_match_events('(?1).*(?2)')` | 0.917 | 0.969 | 0.910 | 1.01x / 1.06x |
-| `sequence_next_node` | 2.346 | 2.946 | 1.489 | 1.58x / 1.98x |
-| `retention`, 3 conditions | 0.294 | 0.297 | 0.314 | 0.94x / 0.95x* |
+| `sequence_next_node` | 2.346 | 2.946 | 1.489 | **1.58x / 1.98x** |
+| `retention`, 3 conditions | 0.294 | 0.297 | 0.314 | 0.94x / 0.95x\* |
 | `sessionize` over `PARTITION BY u ORDER BY ts` | 2.409 | 2.627 | 2.418 | 1.00x / 1.09x |
-| `window_funnel` over one 10M-row group | 0.365 | 0.358 | 0.368 | 0.99x / 0.97x* |
+| `window_funnel` over one 10M-row group | 0.365 | 0.358 | 0.368 | 0.99x / 0.97x\* |
 
 \*Each measurement launches a fresh `duckdb` process and runs `LOAD`:
-registering 1,810 overloads on DuckDB 2.0.1 (vs 1,048 in `v0.12-pre` and 540
-in `v0.11.0`) adds `+12–41 ms` of one-time `LOAD` registration time (warm
-CLI+LOAD: `100.4 ms` vs `81.8 ms` / `68.3 ms`), which accounts for the delta on
+registering 1,810 overloads on DuckDB 2.0.1 (vs 1,048 in `v0.12-pre` and 540 in
+`v0.11.0`) adds `+12–41 ms` of one-time `LOAD` registration time (`100.4 ms` vs
+`81.8 ms` / `68.3 ms` warm CLI+`LOAD`), which accounts for the delta on
 `retention` and the single 10M-row `window_funnel` group.
+
+For real-world web-analytics SQL timings (10M ClickBench `hits` vs ClickHouse
+`26.12.1` and the archived 100M-row `v0.11.0` run), see the
+[ClickBench `hits` Benchmark](./hits-benchmark.md).
 
 ## Algorithmic Complexity
 
 | Function | Update | Combine | Finalize | Space |
 |---|---|---|---|---|
-| `sessionize` | O(1) | O(1) | O(1) | O(1) |
-| `retention` | O(k) | O(1) | O(k) | O(1) |
-| `window_funnel` | O(1) | O(m) | O(n*k) | O(n) |
-| `sequence_match` | O(1) | O(m) | O(n*s) | O(n) |
-| `sequence_count` | O(1) | O(m) | O(n*s) | O(n) |
-| `sequence_match_events` | O(1) | O(m) | O(n*s) | O(n) |
-| `sequence_next_node` | O(1) | O(m) | O(n) | O(n) |
+| `sessionize` | O(1) | O(1) | O(1) | O(1) — 56 B inline `FfiState` |
+| `retention` | O(k) | O(1) | O(k) | O(1) — 24 B inline `FfiState` (`u32` bitmask) |
+| `window_funnel` | O(1) | O(m) | O(1) short-circuit; else O(n·k) scan (Kuhn matching on `strict_once` ties) | O(n) — 16 B/event |
+| `window_funnel_events` | O(1) | O(m) | O(1) short-circuit; else O(n·k) scan + path recording | O(n) — 16 B/event + 320 B stack path |
+| `sequence_match` | O(1) | O(m) | O(1) short-circuit; O(n) fast paths; else O(s·n) | O(n) events + O(n) bytes rolling bitsets |
+| `sequence_count` | O(1) | O(m) | O(1) short-circuit; O(n) fast paths; else O(s·n) | O(n) events + O(n·s) bits + O(n) `i32` scratch |
+| `sequence_match_events` | O(1) | O(m) | O(1) short-circuit; O(n) fast paths; else O(s·n) | O(n) events + O(n·s) bits + O(n) `i32` scratch |
+| `sequence_next_node` | O(1) | O(m) | O(1) `has_anchor` short-circuit; else O(n) anchor + top-K selection | O(n) — 24 B `StoredEvent` (`<= 10 B` inline) + external bytes for `> 10 B` |
 
-Where n = events, m = events in other state, k = conditions (up to 32),
-s = pattern steps. Finalize of `window_funnel` and `sequence_*` starts by
-sorting collected events: O(n log n), or O(n) when they already arrive in
-order, which DuckDB often provides. `sequence_next_node` uses O(n) anchor
-and top-K selection (zero-swap stack scan for `k <= 4`; partition +
-`select_nth_unstable_by` + O(k log k) sort for `5 <= k <= 32`) instead of
-sorting all `n` events.
+Where `n` = events in group, `m` = events in source state, `k` = conditions (up
+to 32), `s` = pattern steps (up to 1,024). Finalize of `window_funnel*` and
+`sequence_*` checks `(timestamp, conditions)` order in O(n) and skips
+`O(n log n)` `pdqsort` whenever input is already ordered. `sequence_next_node`
+never sorts all `n` events (zero-swap stack scan for `k <= 4`; partition +
+`select_nth_unstable_by` + O(k log k) sort for `5 <= k <= 32`).
 
 ## Optimization History
 
-`PERF.md` records the optimization sessions (numbered from Session 1 to
-Session 26) that produced the current performance profile. Each
-optimization below was measured independently with before/after Criterion data
-and non-overlapping confidence intervals (except where noted as negative results).
+`PERF.md` records all 26 optimization sessions (Sessions 1 through 26). Each
+change below was measured independently with before/after Criterion CIs or
+interleaved SQL runs (except where noted as negative results).
 
-### Event Bitmask Optimization
+### Event Bitmask Optimization (Session 1)
 
-Replaced `Vec<bool>` per event with a `u32` bitmask, eliminating per-event heap
-allocation and enabling `Copy` semantics. The `Event` struct shrank from 32+
-bytes with heap allocation to 16 bytes with zero heap allocation.
+Replaced `Vec<bool>` per event with a `u8` bitmask (later widened zero-cost to
+`u32` in Session 6), eliminating per-event heap allocation and enabling `Copy`
+semantics. The `Event` struct shrank from 32+ bytes + heap to 16 bytes with
+zero heap allocation.
 
 | Function | Scale | Before | After | Speedup |
 |---|---|---|---|---|
@@ -128,11 +123,10 @@ bytes with heap allocation to 16 bytes with zero heap allocation.
 | `window_funnel` | 100,000 events | 2.35 ms | 188 us | 12.5x |
 | `sequence_match` | 10,000 events | 260 us | 28.0 us | 9.3x |
 
-### In-Place Combine
+### In-Place Combine (Session 2)
 
-Replaced O(N^2) merge-allocate combine with O(N) in-place extend. Switched from
-stable sort (TimSort) to unstable sort (pdqsort). Eliminated redundant pattern
-cloning.
+Replaced O(N²) merge-allocate combine with O(N) in-place extend, switched to
+unstable `pdqsort`, and eliminated redundant pattern cloning.
 
 | Function | Scale | Before | After | Speedup |
 |---|---|---|---|---|
@@ -140,246 +134,124 @@ cloning.
 | `window_funnel_combine` | 1,000 states | 781 us | 3.03 us | 258x |
 | `window_funnel_combine` | 10,000 states | 75.3 ms | 30.9 us | 2,436x |
 
-### NFA Lazy Matching
+### NFA Lazy Matching (Session 3 — historical, engine replaced in Session 19)
 
-Fixed `.*` exploration order in the NFA executor. The NFA was using greedy
-matching (consume event first), causing O(n^2) backtracking. Switching to lazy
-matching (advance pattern first) reduced complexity to O(n * pattern_len).
+Fixed `.*` exploration order in the original backtracking NFA executor from
+greedy to lazy, eliminating O(n²) backtracking on common patterns (1,961× at
+1M events: 4.43 s → 2.23 ms). Later replaced entirely in Session 19 by the
+worst-case O(s · n) feasibility-then-greedy matcher.
 
-| Function | Scale | Before | After | Speedup |
-|---|---|---|---|---|
-| `sequence_match` | 100 events | 750 ns | 427 ns | 1.76x |
-| `sequence_match` | 1,000,000 events | 4.43 s | 2.23 ms | 1,961x |
+### Billion-Row Benchmarks (Session 4)
 
-### Billion-Row Benchmarks
+Expanded benchmarks to 100M for event-collecting functions and 1B for
+O(1)-state functions (`sessionize_update` 1.21 s = 824 Melem/s;
+`retention_combine` 3.06 s = 327 Melem/s — later capped at 100M in the bench
+harness; `window_funnel` 898 ms; `sequence_match` 1.08 s; `sequence_count`
+1.57 s).
 
-Expanded benchmarks to 100M for event-collecting functions and 1B for O(1)-state
-functions (PERF.md Session 4; the `retention_combine` benchmark has since been
-capped at 100M, so only `sessionize_update` still runs at 1B). Validated that all functions scale as documented with no hidden
-bottlenecks at extreme scale.
+### Presorted Detection + 32-Condition Support (Session 6)
 
-| Function | Scale | Wall Clock | Throughput |
-|---|---|---|---|
-| `sessionize_update` | 1 billion | 1.21 s | 824 Melem/s |
-| `retention_combine` | 1 billion | 3.06 s | 327 Melem/s |
-| `window_funnel` | 100 million | 898 ms | 111 Melem/s |
-| `sequence_match` | 100 million | 1.08 s | 92.7 Melem/s |
-| `sequence_count` | 100 million | 1.57 s | 63.5 Melem/s |
+Added an O(n) presorted check before `pdqsort` and widened the bitmask from
+`u8` (8 conditions) to `u32` (32 conditions) at zero struct-size cost (`Event`
+remains 16 bytes due to `i64` alignment padding).
 
-### ClickHouse Feature Parity
+### Negative Results (Session 7)
 
-Architectural refactoring session. Implemented combinable `FunnelMode` bitflags,
-three new `window_funnel` modes (`strict_increase`, `strict_once`,
-`allow_reentry`), multi-step advancement per event, and the
-`sequence_match_events` function. No performance optimization targets.
+Documented to prevent redundant exploration:
+- **LSD Radix Sort**: 4.3× slower at 100M events due to poor scatter cache locality on 16-byte embedded-key structs.
+- **Branchless `sessionize`**: 5–10% slower; branch predictor achieves ~99% accuracy on monotonic streams.
+- **`retention_update` micro-optimization**: Not attempted; harness bottleneck was `Vec<bool>` allocation rather than the scalar bitmask loop.
 
-### Presorted Detection + 32-Condition Support
+### `sequence_next_node` & `Arc<str>` (Sessions 8–9 — superseded in Sessions 21 & 24)
 
-Added an O(n) `is_sorted` check before sorting. When events already arrive in
-timestamp order, the O(n log n) sort is skipped entirely. The O(n) overhead for unsorted input is negligible.
+Implemented `sequence_next_node` and replaced `Option<String>` with
+`Option<Arc<str>>` (1.8×–5.8× faster update+finalize; 2.8×–6.4× faster
+combine; a separate `Vec<String>` pool regressed 10–55% due to dual-vector
+indirection). Later superseded in v0.10.1 (Session 21: single byte buffer per
+state) and v0.12.0 (Session 24: 24-byte `StoredEvent` packing `<= 10 B` strings
+inline).
 
-Also expanded condition support from `u8` (8 conditions) to `u32` (32
-conditions). This was a zero-cost change: the `Event` struct remains 16 bytes
-due to alignment padding from the `i64` field.
+### E2E Validation & FFI Bug Fixes (Session 10)
 
-### Negative Results
+Added real DuckDB CLI E2E tests and caught three critical FFI bugs that all 375
+passing unit tests at the time (now 610) missed: entry-point pointer arithmetic
+segfault, missing `duckdb_aggregate_function_set_name`, and missing config
+propagation in `combine_in_place`.
 
-Session 7 measured two optimization hypotheses that produced negative results
-and ruled out a third without implementing it. These are documented to prevent
-redundant investigation:
+### Fast-Path Linear Scans (Session 11 — NFA replaced in Session 19)
 
-- **LSD Radix Sort**: 8-bit radix, 8 passes. Measured 4.3x slower at 100M
-  elements. The scatter pattern has poor cache locality for 16-byte structs.
-  pdqsort's in-place partitioning is superior for embedded-key structs.
+Added O(n) fast-path classification for adjacent and wildcard-separated
+patterns (`sequence_count` improved 56–60% at 1K–1M events combined with stack
+reuse). A first-condition pre-check regressed 0–8% and was reverted.
 
-- **Branchless Sessionize**: Replaced conditional branches with `i64::from(bool)`
-  and `max`/`min`. Measured 5-10% slower. The branch predictor handles the
-  90/10 gap-exceeds-threshold pattern with near-perfect accuracy. CMOV adds
-  fixed overhead that exceeds the near-zero cost of correctly predicted branches.
+### Feasibility-Then-Greedy Sequence Matcher & Run-Based Update (Sessions 19–22)
 
-- **Retention Update Micro-optimization**: Analysis showed the benchmark
-  bottleneck is `Vec<bool>` allocation in the test harness, not the bitmask
-  update loop. No optimization possible without changing the benchmark structure.
+- **Session 19**: Replaced the backtracking NFA (which remained quadratic when
+  a pattern failed to complete: 8.3–9.1 s at 32k events) with the worst-case
+  O(s · n) feasibility-then-greedy matcher (normalized gaps, monotonic
+  two-pointer gate cursors, bit-parallel Shift-And for adjacent patterns up to
+  1,024 steps).
+- **Session 20**: Eliminated per-row allocations and added run-based chunk
+  updates (`validity_words`).
+- **Session 21 (v0.11.0)**: Replaced per-event `Arc<str>` in
+  `sequence_next_node` with one contiguous byte buffer and 24-byte records
+  (`6.85 s → 3.33 s` SQL; `0.42–0.48×` Criterion ingest cost).
+- **Session 22**: Identified and fixed the `strict_once` tie-group quadratic
+  cliff with Kuhn maximum matching.
 
-### sequence_next_node Implementation
+### Session 24 (v0.12.0): Inline `StoredEvent`, `SmallVec/union`, Cache-Line `sessionize`, and `strict_once` Burst Collapse
 
-Implemented `sequence_next_node` with full direction (forward/backward) and
-base (head/tail/first_match/last_match) support. Uses a dedicated
-`NextNodeEvent` struct with per-event string storage (separate from the
-`Copy` `Event` struct). Simple sequential matching algorithm.
+Measured on the shared, noisy-neighbor Intel Core Ultra 7 155H host (DuckDB
+`v2.0.1 LTS`, Rust `1.100.1`, 7 alternating reps):
 
-Added a dedicated benchmark (`benches/sequence_next_node_bench.rs`) measuring
-update + finalize throughput and combine operations at multiple scales. No
-performance optimization targets — this session focused on feature
-completeness, achieving complete ClickHouse behavioral analytics parity.
-
-### Arc\<str\> Optimization
-
-Replaced `Option<String>` with `Option<Arc<str>>` in `NextNodeEvent`, reducing
-struct size from 40 to 32 bytes and enabling O(1) clone via reference counting.
-
-| Function | Scale | Improvement |
-|---|---|---|
-| `sequence_next_node` update+finalize | all scales | 1.8x-5.8x |
-| `sequence_next_node` combine | all scales | 2.8x-6.4x |
-
-A string pool attempt (`PooledEvent` with `Copy` semantics, 24 bytes) was
-measured 10-55% slower at most scales due to dual-vector overhead. The key
-insight: below one cache line (64 bytes), clone cost matters more than absolute
-struct size. `Arc::clone` (~1ns atomic increment) consistently beats
-`String::clone` (copies len bytes).
-
-Also added a realistic cardinality benchmark using a pool of 100 distinct
-`Arc<str>` values, showing 35% improvement over unique strings at 1M events.
-
-> Superseded in 0.10.1 (Session 21: single byte buffer per state) and again in
-> 0.12.0 (Session 24 below: 24-byte `StoredEvent` storing `<= 10 B` strings
-> inline + external byte buffer for `> 10 B` + `SmallVec<[StoredEvent; 2]>`).
-
-### E2E Validation + Custom C Entry Point
-
-Discovered and fixed 3 critical bugs that all 375 passing unit tests at the time (now 603) missed:
-
-1. **SEGFAULT on extension load**: `extract_raw_connection` used incorrect
-   pointer arithmetic. Replaced with a custom C entry point
-   (`behavioral_init_c_api`) that obtains `duckdb_connection` via
-   `duckdb_connect` directly from `duckdb_extension_access`.
-
-2. **Silent function registration failure**: `duckdb_aggregate_function_set_name`
-   must be called on each function in a set. Without this, 6 of 7 functions
-   silently failed to register.
-
-3. **Incorrect combine propagation**: `combine_in_place` did not propagate
-   `window_size_us` or `mode`. DuckDB's segment tree creates fresh
-   zero-initialized target states, so these fields remained zero at finalize
-   time.
-
-No performance optimization targets. 11 E2E tests added against real DuckDB
-v1.4.4 CLI.
-
-### NFA Fast Paths
-
-Two Criterion-validated optimizations for the NFA pattern executor:
-
-1. **NFA reusable stack**: Pre-allocate the NFA state Vec once and reuse
-   across all starting positions via `clear()`. Eliminates O(N) alloc/free
-   pairs in `sequence_count`.
-
-2. **Fast-path linear scan**: Pattern classification dispatches common shapes
-   to specialized O(n) scans:
-   - Adjacent conditions (`(?1)(?2)`): sliding window scan
-   - Wildcard-separated (`(?1).*(?2)`): single-pass step counter
-   - Complex patterns: fall back to NFA
-
-| Function | Scale | Improvement |
-|---|---|---|
-| `sequence_count` | 100-1M events | 33-47% (NFA reusable stack) |
-| `sequence_count` | 100-1M events | 39-40% additional (fast-path linear scan) |
-| `sequence_count` | 1K-1M events | 56-60% combined improvement |
-
-A first-condition pre-check was tested and produced negative results (0-8%
-regression). The NFA already handles non-matching starts efficiently (~5ns per
-check), so the extra branch in the hot loop costs more than it saves. Reverted.
-
-### Session 21 (v0.11.0): safe FFI views, edition 2024, byte-buffer store
-
-Base (v0.10.1, commit 63e5a64) and the branch were built and run alternately on
-the same machine; the full tables are in `PERF.md`.
-
-- Eight Criterion state benchmarks at 10 million elements, three alternating
-  passes: no difference beyond the spread of the passes (ratios 0.96 to 1.06).
-  The 1.06 is `retention_combine`: ranges did not overlap in those passes, but
-  five more alternating passes gave +2.5% with overlapping ranges, and its
-  production code is unchanged.
-- Eight SQL queries at 10 million rows: no difference beyond the spread of 9
-  runs, except `sequence_next_node`: 6.85 s to 3.33 s (0.49) on the reproducible
-  data, 0.58 on a second data set in both wall and CPU time.
-- `sequence_next_node` stores values in one byte buffer per state, with a
-  24-byte record per event, instead of an `Arc<str>` per event. The per-row
-  ingest cost in Criterion (allocating an `Arc` from a borrowed string and
-  `update`, against `try_push`) fell to 0.48 at 10 million unique values and
-  0.42 with 100 distinct values.
-
-### Session 24 (v0.12.0): inline `StoredEvent` values, `SmallVec/union`, cache-line `SessionizeBoundaryState`, and `strict_once` burst collapse
-
-Measured in `PERF.md` Session 24 on Intel Core Ultra 7 155H, Linux x86_64,
-Rust 1.100.1, DuckDB v2.0.1 LTS (7 alternating reps per build):
-
-- **`sequence_next_node` Variant 5A-2**: Each 24-byte `Copy` `StoredEvent`
-  now stores strings `<= 10 B` directly inline (spilling only `> 10 B` values
-  to the per-state byte buffer), and the first 2 events live inline in
-  `SmallVec<[StoredEvent; 2]>` (`SequenceNextNodeState` = 96 B, `FfiState` =
-  104 B). On `scripts/bench-sql.sh` (10M rows, 100k groups), wall time dropped
-  from `1.434 s` (`v0.11.0`) / `1.605 s` (`v0.12-pre`) to `0.875 s` (`1.64x` /
-  `1.83x` at `threads=4`; `1.58x` / `1.98x` at `threads=1`). On targeted
-  workloads: 1M tiny 2-row groups dropped `0.978 s → 0.286 s` (`3.42x`), 40
-  long 36 B URLs improved `1.575 s → 1.492 s` (`1.06x`), unique 16 B strings
-  improved `1.854 s → 1.754 s` (`1.06x`), and `LIMIT 10` RSS leak on 1–2 event
-  `<= 10 B` groups dropped `+45.50 MB → +0.00 MB/query`.
-- **Compact inline `FfiState<T>` + `smallvec/union`**: Packing
-  `SessionizeBoundaryState` to 48 B (`FfiState` = 56 B, single cache line,
-  `Copy`) and enabling `smallvec/union` shrinks `WindowFunnelState` to 64 B
-  (72 B `FfiState`) and `SequenceState` to 72 B (80 B `FfiState`). Small 1–2
-  matching-event `window_funnel` groups drop their `LIMIT 10` RSS leak from
+- **`sequence_next_node` Variant 5A-2**: 24-byte `Copy` `StoredEvent` packs
+  `<= 10 B` UTF-8 values inline + `SmallVec<[StoredEvent; 2]>` (`FfiState` =
+  104 B). `scripts/bench-sql.sh` dropped `1.434 s → 0.875 s` (`1.64×` vs
+  v0.11.0; `1.83×` vs `v0.12-pre` at `t=4`), 1M tiny 2-row groups improved
+  `3.42×` (`0.978 → 0.286 s`), long 36 B URLs and unique 16 B strings improved
+  `1.06×`, and `LIMIT 10` RSS leak on 1–2 event `<= 10 B` groups dropped
+  `+45.50 MB → +0.00 MB/query`.
+- **Compact inline `FfiState<T>` + `smallvec/union`**: `SessionizeBoundaryState`
+  packed to 48 B (`56 B` `FfiState`, single cache line, `Copy`),
+  `WindowFunnelState` 64 B (`72 B`), `SequenceState` 72 B (`80 B`). Small 1–2
+  matching-event `window_funnel` groups dropped their `LIMIT 10` RSS leak from
   `+22.77 MB` to `+0.01 MB/query`.
-- **`strict_once` non-candidate span collapse & `i32` `DeltaBuf`**: Collapsing
-  non-candidate spans in `window_funnel` `strict_once` cut a 5M-row
-  same-timestamp burst from `0.856 s` to `0.444 s` (`1.93x`); selecting
-  `Vec<i32>` for `DeltaBuf` below `i32::MAX` events halves `sequence_*`
-  difference-array peak scratch memory (`80 MB → 40 MB` at 10M events).
+- **`strict_once` non-candidate span collapse & `i32` `DeltaBuf`**: 5M-row
+  same-timestamp `strict_once` burst improved `1.93×` (`0.856 → 0.444 s`);
+  `Vec<i32>` `DeltaBuf` halved difference-array scratch RAM (`80 → 40 MB` at
+  10M events).
 
-### Session 25 (v0.12.0): thread-local pattern cache, `PreparedPattern`, O(N) `sequence_next_node` selection, and first-spill tuning
+### Session 25 (v0.12.0): Thread-Local Pattern Cache, `PreparedPattern`, O(n) `sequence_next_node` Selection & First-Spill Tuning
 
-Follow-up profiling on DuckDB v2.0.1 LTS (`PERF.md` Session 25, 100% safe Rust):
+100% safe Rust on the same shared, noisy-neighbor host:
+- **8-slot TLS pattern cache & `PreparedPattern`**: Eliminated per-chunk
+  re-parsing and ~40M `replace_pattern` atomic RMWs, moved `Matcher` scratch
+  onto stack-inline `SmallVec`s, and hoisted reusable `Vec<i64>` buffers in
+  `*_events` finalize (`1.14×–1.29×` faster on 10M-row in-memory `t=4` queries).
+- **O(n) `sequence_next_node` anchor + top-K selection & first-spill jump**:
+  Replaced `finalize_str`'s full `O(n log n)` sort with O(n) selection across
+  all 6 valid `(Direction, Base)` pairs and jumped first heap spills `2 → 8`
+  (`window_funnel`/`sequence_*`) and `2 → 16` (`sequence_next_node`), bringing
+  `bench-sql.sh` `sequence_next_node` down to `0.787 s`.
+- **Negative Result #6**: Widening `SmallVec<[Event; 2]>` → `[Event; 4]`
+  regressed MaxRSS by `+72.9 MB` (+19.5%) and slowed tiny-group and
+  single-thread `strict_order` workloads by `-9% to -13%`; rejected.
 
-- **Thread-local pattern cache & `PreparedPattern`**: Replaced per-chunk `Arc`
-  re-parsing and `replace_pattern` atomic RMW churn in `src/ffi/sequence.rs`
-  with an 8-slot per-thread MRU cache (`<= 1,024 B` patterns) and pre-normalized
-  `PreparedPattern` (same 80 B `FfiState`), plus stack-inline `SmallVec`
-  scratch buffers inside `Matcher` and reusable finalize `Vec<i64>` buffers in
-  `window_funnel_events` and `sequence_match_events`. On the 10M-row / 100k-group
-  in-memory workload (`t=4`), `sequence_count` improved `1.29x` (`0.471 → 0.365 s`),
-  `sequence_match_events` `1.25x` (`0.451 → 0.361 s`), `sequence_match` `1.21x`
-  (`0.433 → 0.359 s`), `sequence_count` with `(?t<=600)` `1.18x` (`0.458 → 0.387 s`),
-  and `window_funnel_events` `1.14x` (`0.406 → 0.357 s`).
-- **O(N) `sequence_next_node` anchor + top-K selection & first-spill tuning**:
-  Replaced `finalize_str`'s full `O(N log N)` sort with an `O(N)` anchor scan +
-  top-K selection across all 6 valid `(Direction, Base)` pairs (read-only
-  zero-swap stack scan for `k <= 4`; partition + `select_nth_unstable_by` for
-  `k > 4`) and jumped first heap spills straight to 8 slots (`window_funnel` /
-  `sequence_*`) or 16 slots (`sequence_next_node`), bringing `sequence_next_node`
-  down further to `0.787 s` in `scripts/bench-sql.sh` (`t=4`, median of 7 runs;
-  `1.13x–1.24x` over Session 24 on in-memory `head` / `first_match`, `1.18x–1.20x`
-  at `t=8`). Widening `SmallVec<[Event; 2]>` to `[Event; 4]` was rejected as a
-  documented negative result (`+72.9 MB` MaxRSS and `-8% to -13%` on tiny groups
-  and single-thread `strict_order`).
+### Session 26 (v0.12.0): Lock-Free Pattern Interning, Zero-Byte O(1) Short-Circuits & Read-Only Non-Matching Rows
 
-### Session 26 (v0.12.0): lock-free pattern interning, zero-byte O(1) short-circuits, and read-only non-matching rows
-
-Driven by profiling ClickBench's real web-analytics `hits` dataset (10M rows,
-1.53M users) on DuckDB v2.0.1 LTS (`PERF.md` Session 26, 100% safe Rust, zero
-struct-size growth):
-
-- **Lock-free-on-read pattern interning (`pattern_slot: u16`)**: Short SQL
-  patterns (`<= 128 B`, up to 256 per process) intern into a static
-  `[OnceLock<InternedPattern>; 256]` table and store only a `u16` slot ID in
-  `SequenceState`'s existing trailing padding (`FfiState` stays 80 B),
-  eliminating 12M–24M cross-core `Arc::clone`/`Arc::drop` atomic RMWs across
-  parallel partial states. On ClickBench `hits` (1.53M users, strictly
-  interleaved 5 rounds), `sequence_match` (`(?t<=300)`) improved `1.59x`
-  (`0.214 → 0.135 s` at `t=4`; `1.27x` at `t=8`), `sequence_count` `1.30x`
-  (`0.202 → 0.155 s` at `t=4`; `1.25x` at `t=8`), and `sequence_match_events`
-  `1.54x` (`0.215 → 0.140 s` at `t=4`; `1.21x` at `t=8`).
-- **Zero-byte `seen_conditions: u32` & `has_anchor: bool` O(1) short-circuits
-  and read-only non-matching rows**: Packed `seen_conditions: u32` into
-  `WindowFunnelState` (64 B) and `SequenceState` (72 B) and `has_anchor: bool`
-  into `SequenceNextNodeState` (96 B) to reject impossible/1-step groups in
-  O(1) without sorting, guarded unchanged config writes across
-  `window_funnel`, `sequence_*`, and `retention` so non-matching rows never
-  dirty hash-table cache lines, and hoisted per-run `seen_run` accumulation out
-  of inner loops. Fresh-process `scripts/bench-sql.sh` (`t=4`, 7 reps) dropped
-  further to `0.498 s` (`window_funnel`), `0.506 s` (`sequence_count`),
-  `0.485 s` (`sequence_match_events`), and `0.771 s` (`sequence_next_node`).
+Driven by real-world ClickBench `hits` (10M rows, 1.53M users) profiling on the
+same shared, noisy-neighbor host (100% safe Rust, zero struct-size growth):
+- **Lock-free `pattern_slot: u16` interning**: Static 256-slot
+  `[OnceLock<InternedPattern>; 256]` table for `<= 128 B` SQL patterns
+  eliminated 12M–24M cross-core `Arc` atomic RMWs across parallel partial
+  states (`1.21×–1.59×` faster `sequence_*` on ClickBench `hits`).
+- **Zero-byte `seen_conditions: u32` & `has_anchor: bool` O(1) short-circuits +
+  read-only non-matching rows**: Rejected impossible/1-step groups in O(1)
+  without sorting, avoided dirtying hash-table cache lines on non-matching rows,
+  and hoisted `seen_run` accumulation into a register — lowering fresh-process
+  `scripts/bench-sql.sh` (`t=4`) to `0.498 s` (`window_funnel`), `0.506 s`
+  (`sequence_count`), `0.485 s` (`sequence_match_events`), and `0.771 s`
+  (`sequence_next_node` — `1.86×` vs `v0.11.0`).
 
 ## Benchmark Inventory
 
@@ -395,7 +267,7 @@ struct-size growth):
 | `sequence_match` | `sequence_match` | 100 to 100 million |
 | `sequence_count` | `sequence_count` | 100 to 100 million |
 | `sequence_combine` | `sequence_*` | 100 to 1 million |
-| `sequence_match_time_constraint` | `sequence_match` | 100,000 and 1 million |
+| `sequence_match_time_constraint` | `sequence_count` (with `(?t<=...)`) | 100,000 and 1 million |
 | `sequence_match_events` | `sequence_match_events` | 100 to 100 million |
 | `sequence_match_events_combine` | `sequence_match_events` | 100 to 1 million |
 | `sort_events` | (isolated; reverse-ordered timestamps with jitter) | 100 to 100 million |
@@ -407,36 +279,16 @@ struct-size growth):
 ## Reproduction
 
 ```bash
-# Run all benchmarks
+# Criterion microbenchmarks (Rust aggregate states)
 cargo bench
-
-# Run a specific group
 cargo bench -- sessionize
 cargo bench -- window_funnel
-cargo bench -- sequence_match_events
 
-# Results stored in target/criterion/ for comparison
-```
-
-Criterion automatically compares against previous runs and reports confidence
-intervals. Run benchmarks three or more times before drawing conclusions from
-the data. For SQL timings:
-
-```bash
+# Synthetic 10M-row SQL timings
 scripts/bench-sql.sh "$(command -v duckdb)" build/release/behavioral.duckdb_extension
 ```
 
-## Methodology
-
-- **Framework**: Criterion.rs 0.8, 100 samples per benchmark, 95% CI
-- **Large-scale benchmarks**: reduced sample counts and longer measurement
-  times for 100M and 1B element counts
-- **Validation**: Every claim requires three consecutive runs with non-overlapping
-  confidence intervals
-- **Negative results**: Documented with the same rigor as positive results,
-  including measured data and root cause analysis
-
-Full optimization history with raw Criterion data, confidence intervals, and
-detailed analysis is maintained in
+Full optimization history with raw Criterion tables, 95% CIs, and methodology
+details is maintained in
 [`PERF.md`](https://github.com/tomtom215/duckdb-behavioral/blob/main/PERF.md)
-in the repository.
+and [Benchmarking Methodology](../operations/benchmarking.md).

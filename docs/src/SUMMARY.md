@@ -22,6 +22,7 @@
 - [sequence_count](./functions/sequence-count.md)
 - [sequence_match_events](./functions/sequence-match-events.md)
 - [sequence_next_node](./functions/sequence-next-node.md)
+- [behavioral_version](./functions/behavioral-version.md)
 
 # Technical Deep Dive
 

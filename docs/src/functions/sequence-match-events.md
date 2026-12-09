@@ -9,7 +9,7 @@ was satisfied.
 
 ```
 sequence_match_events(pattern VARCHAR, timestamp TIMESTAMP,
-                      cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> LIST(TIMESTAMP)
+                      cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> TIMESTAMP[]
 ```
 
 **Parameters:**
@@ -20,10 +20,12 @@ sequence_match_events(pattern VARCHAR, timestamp TIMESTAMP,
 | `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
-**Returns:** `LIST(TIMESTAMP)` (`LIST(TIMESTAMPTZ)`, `LIST(TIMESTAMP_NS)`, or `LIST(TIMESTAMPTZ_NS)` matching the input timestamp type; `LIST(TIMESTAMP)` for `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS`) -- a list of timestamps corresponding to each
+**Returns:** `TIMESTAMP[]` (`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]` matching the input timestamp type; `TIMESTAMP[]` for `DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS`) -- a list of timestamps corresponding to each
 matched `(?N)` step in the pattern. If the full pattern does not match, it returns
-the timestamps of the longest partial chain (see [Behavior](#behavior)); the
-list is empty only when no `(?N)` step is ever reached.
+the timestamps of the longest partial chain (see [Behavior](#behavior)). Returns
+an empty list `[]` when no `(?N)` step is reached, on a `NULL` pattern, on empty
+or all-`NULL`-timestamp groups, or on patterns containing no `(?N)` steps (such
+as `'.*'` or `'.'`).
 
 ## Usage
 
@@ -49,10 +51,11 @@ GROUP BY user_id;
    `.*` matching as few events as possible.
 4. If the full pattern never matches, the timestamps of the **longest partial
    chain** are returned — the chain reaching the furthest `(?N)` step, the
-   earliest-starting one if several do. This is ClickHouse's
+   earliest-starting one if several do. This matches ClickHouse's
    `sequenceMatchEvents` behavior ("timestamps for the longest chain of
-   events matched the pattern"). The list is empty only when no `(?N)` step
-   is ever reached.
+   events matched the pattern"). Returns `[]` when no `(?N)` step is reached,
+   when the pattern has no `(?N)` steps, or on empty / `NULL`-pattern /
+   all-`NULL`-timestamp groups.
 
 The returned list contains one timestamp per matched `(?N)` step. Wildcard
 steps (`.` and `.*`) and time constraint steps do not contribute timestamps
@@ -70,33 +73,39 @@ Given events for a user with pattern `(?1).*(?2)`:
 
 Result: `[10:00, 10:30]`
 
-The timestamp of the `(?1)` match (10:00) and the `(?2)` match (10:30).
+The timestamp of the `(?1)` match (10:00) and the `(?2)` match (10:30). Note
+that the 10:15 row satisfies neither condition and is dropped before matching
+(see [`sequence_match`: Which events count](./sequence-match.md#which-events-count)).
 
 ## Pattern Syntax
 
 Uses the same pattern syntax as [`sequence_match`](./sequence-match.md). Refer
 to that page for the full syntax reference.
 
-## Errors
+## Errors & NULL Handling
 
 A malformed pattern aborts the query with the parser's position-annotated
-message instead of silently returning `NULL`:
+message instead of silently returning `[]`:
 
 ```text
 sequence_match_events: invalid sequence pattern '(?1)(?': pattern error at position 6: ...
 ```
 
-An out-of-range condition number and a time constraint with no `(?N)` or `.`
-before it are errors too (see [`sequence_match`](./sequence-match.md#errors)).
+Shares all validation rules with
+[`sequence_match`](./sequence-match.md#errors--null-handling) (empty patterns,
+out-of-range conditions, leading time constraints, `> i64::MAX` thresholds,
+1,024-step / 64 KiB caps, conflicting per-group patterns, coarse timestamp
+overflow, invalid UTF-8, OOM, plus the `2^28`-element chunk list output limit).
 
-A `NULL` pattern yields an empty list.
+**`NULL` and empty input:**
 
-The `pattern` argument must be the same for every row of a group (normally a
-literal). A group with two different non-`NULL` values is an error, whatever
-the row order (`... the pattern argument must be the same for every row of a
-group`). `NULL` values are ignored.
+- A group with no rows, only `NULL`-timestamp rows, or no non-`NULL` pattern
+  returns an empty list `[]` (unlike `sequence_match` and `sequence_count`,
+  which return `NULL`).
+- Non-`NULL` patterns on `NULL`-timestamp rows are still validated and recorded
+  for the group; `NULL` boolean conditions count as `false`.
 
-### Timestamp types
+## Timestamp Types
 
 `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
@@ -129,10 +138,10 @@ reached, using monotonic two-pointer gate cursors in O(s · n) worst-case time.
 
 | Operation | Complexity |
 |---|---|
-| Update | O(1) amortized (event append) |
-| Combine | O(m) where m = events in other state |
-| Finalize | O(n log n) sort; then O(n) for wildcard-separated patterns and O(n · ceil(k / 64)) Shift-And for adjacent conditions, otherwise O(s · n) worst-case for s pattern steps |
-| Space | O(n) -- all collected events |
+| Update | O(1) amortized (read-only on non-matching rows; lock-free `u16` pattern interning) |
+| Combine | O(m) where m = stored events in other state |
+| Finalize | O(1) when first `(?N)` never fires; otherwise O(n log n) sort (O(n) if presorted), then O(n) for wildcard-separated patterns and O(n · ceil(k / 64)) Shift-And for adjacent conditions, or O(s · n) worst-case with a single reused `Vec<i64>` output buffer |
+| Space | O(n) stored matching events (`SequenceState` = 72 B, inline `FfiState` = 80 B for `<= 2` events) + O(n · s) bits + O(n) `i32` scratch during general-matcher finalize |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 
@@ -145,4 +154,5 @@ matched every step but then failed a later time constraint; see
 
 - [`sequence_match`](./sequence-match.md) -- check whether the pattern matches (boolean)
 - [`sequence_count`](./sequence-count.md) -- count non-overlapping matches of the same pattern
+- [`window_funnel_events`](./window-funnel-events.md) -- matched step timestamps for conversion funnels
 - [`sequence_next_node`](./sequence-next-node.md) -- find the next event value after a pattern match

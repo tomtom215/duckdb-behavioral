@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 200" width="512" height="200">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 200" width="512" height="200" role="img" aria-labelledby="banner-light-title">
+  <title id="banner-light-title">duckdb-behavioral — Behavioral Analytics for DuckDB</title>
   <defs>
     <linearGradient id="signal-grad" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#FFC107"/>
@@ -64,12 +65,12 @@
     <circle cx="298" cy="35" r="6" fill="#FF9800" stroke="white" stroke-width="2"/>
     <circle cx="330" cy="62" r="4.5" fill="#F57C00" stroke="white" stroke-width="1.5"/>
 
-    <!-- Event labels on major peaks -->
-    <text x="165" y="16" font-family="'SF Mono', 'Consolas', monospace" font-size="9" fill="#E65100" text-anchor="middle" font-weight="600">(?1)</text>
-    <text x="298" y="23" font-family="'SF Mono', 'Consolas', monospace" font-size="9" fill="#E65100" text-anchor="middle" font-weight="600">(?2)</text>
+    <!-- Event labels on major peaks (WCAG AA >= 4.5:1 on #FAFAFA) -->
+    <text x="165" y="16" font-family="'SF Mono', 'Consolas', monospace" font-size="9" fill="#BF360C" text-anchor="middle" font-weight="600">(?1)</text>
+    <text x="298" y="23" font-family="'SF Mono', 'Consolas', monospace" font-size="9" fill="#BF360C" text-anchor="middle" font-weight="600">(?2)</text>
   </g>
 
   <!-- Title -->
   <text x="256" y="168" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="28" font-weight="700" fill="#2D2D2D" text-anchor="middle" letter-spacing="3">BEHAVIORAL</text>
-  <text x="256" y="190" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#757575" text-anchor="middle" letter-spacing="5">FOR DUCKDB</text>
+  <text x="256" y="190" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="400" fill="#595959" text-anchor="middle" letter-spacing="5">FOR DUCKDB</text>
 </svg>

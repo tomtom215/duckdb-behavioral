@@ -1,7 +1,6 @@
 # sessionize
 
-Window function that assigns monotonically increasing session IDs. A new session
-begins when the gap between consecutive events exceeds a configurable threshold.
+Aggregate function designed to be used as a window function (`OVER (PARTITION BY ... ORDER BY ts)`) that assigns monotonically increasing session IDs. A new session begins when the gap between consecutive events exceeds a configurable threshold.
 
 ## Signature
 
@@ -16,7 +15,7 @@ sessionize(timestamp TIMESTAMP, gap INTERVAL) -> BIGINT
 | `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `gap` | `INTERVAL` | Maximum allowed inactivity gap between events in the same session |
 
-**Returns:** `BIGINT` -- the session ID (1-indexed, monotonically increasing within each partition).
+**Returns:** `BIGINT` (nullable) -- the session ID (1-indexed, monotonically increasing within each partition), or `NULL` for empty input, a `NULL` timestamp, or a `NULL` gap.
 
 ## Usage
 
@@ -25,16 +24,17 @@ sessionize(timestamp TIMESTAMP, gap INTERVAL) -> BIGINT
 timestamp, ascending, and keep the default frame (or any frame ending at
 `CURRENT ROW`): the ID counts sessions from the start of the frame, so a frame
 that starts at `UNBOUNDED PRECEDING` gives IDs that are stable across the
-partition. A descending order, or an order by another column, is an error
-(`sessionize: rows must arrive in ascending timestamp order`); it used to
-return a session per row without a word. On DuckDB before 2.0.0 do not use `OVER ()`, a
-`BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` frame, or a window with
-only a `PARTITION BY`: DuckDB crashes on those for every C API aggregate
-([FAQ](../faq.md#which-query-shapes-crash-duckdb)). Without `OVER` it is an
-ordinary aggregate whose rows DuckDB does not order and whose per-thread states
-it merges in any order: a run is either correct or fails with the
-ascending-order error, depending on thread scheduling (it used to return a
-different count per run). Use the window form.
+partition.
+
+- **Descending or non-timestamp order:** Raises
+  `sessionize: rows must arrive in ascending timestamp order (got a timestamp earlier than the previous row); use OVER ([PARTITION BY ...] ORDER BY <timestamp_col> ASC)`.
+- **Plain `GROUP BY` without `OVER`:** DuckDB does not order rows or segment
+  combines for plain aggregates, so out-of-order parallel combines raise
+  `sessionize: segments must be combined in ascending timestamp order; sessionize is a window function and cannot be used as a plain GROUP BY aggregate — use OVER ([PARTITION BY ...] ORDER BY <timestamp_col> ASC)`. Always use the window form.
+- **Pre-2.0 DuckDB (`duckdb/duckdb#26109`):** Fixed in DuckDB 2.0.0+. On DuckDB
+  before 2.0.0, avoid `OVER ()` and `BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`
+  frames (and on 1.3.2–1.4.5, also avoid `OVER (PARTITION BY ...)` without
+  `ORDER BY`); see [FAQ](../faq.md#which-query-shapes-crash-duckdb).
 
 ```sql
 SELECT user_id, event_time,
@@ -73,28 +73,35 @@ Given events for a single user with a 30-minute threshold:
 | 11:45 | 2 | 15 min gap (within threshold) |
 | 13:00 | 3 | 75 min gap (exceeds threshold) |
 
-## Errors
+## Errors & NULL Handling
 
-Invalid gap intervals abort the query with a descriptive SQL error instead of
-silently sessionizing with a zero threshold:
+Invalid inputs abort the query with a descriptive SQL error instead of silently
+sessionizing with a zero threshold:
 
-- **Month-based gap** — month intervals are ambiguous (28-31 days); use
-  day/hour/minute/second units (e.g. `INTERVAL '30 minutes'`)
-- **Negative gap** — the gap must be non-negative
+- **Month-based gap** — month intervals are ambiguous (28–31 days); use
+  day/hour/minute/second units (e.g. `INTERVAL '30 minutes'`).
+- **Negative gap** — the gap must be non-negative (reports the offending span,
+  e.g. `got INTERVAL -1800 seconds`).
+- **Interval overflow** — `sessionize: invalid INTERVAL gap: the total must fit in signed 64-bit microseconds`.
+- **Out-of-order timestamps / plain `GROUP BY`** — raises the ascending-order
+  update or combine error with an actionable `OVER (... ORDER BY <ts> ASC)` hint.
+- **Coarse timestamp overflow** — finite `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS`
+  values outside signed 64-bit microseconds raise a range error (even on
+  `NULL`-gap rows).
 
-With a frame ending at the current row (the default), a `NULL` timestamp or a
-`NULL` gap produces a `NULL` session ID for that row (without advancing or
-corrupting the session chain for subsequent non-`NULL` rows). The rule follows
-the frame's last row, so with a frame that ends elsewhere it applies to that
-row instead: over `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`
-with `NULL` rows sorted last (`NULLS LAST`) every row of the partition is
-`NULL`, and sorted first every row gets the last session's ID. Keep `NULL`
-timestamps and gaps out of such windows (`WHERE ts IS NOT NULL`). Non-`NULL`
-gaps on `NULL`-timestamp rows are still validated (month-based or negative gaps
-raise an error).
+**`NULL` and empty input:**
 
+- Empty input (zero rows) returns `NULL`.
+- With a frame ending at the current row (the default), a `NULL` timestamp or a
+  `NULL` gap produces a `NULL` session ID for that row without advancing or
+  corrupting the session chain for subsequent non-`NULL` rows.
+- The rule follows the frame's last row, so with a frame that ends elsewhere
+  (such as `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`) filter
+  `NULL` timestamps and gaps out (`WHERE ts IS NOT NULL`).
+- Non-`NULL` gaps on `NULL`-timestamp rows are still validated (month-based,
+  negative, or overflowing gaps raise an error).
 
-### Timestamp types
+## Timestamp Types
 
 `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
@@ -116,16 +123,18 @@ probed dynamically at load time) are all accepted via native overloads:
 
 ## Implementation
 
-The state tracks the first timestamp, last timestamp, and the number of session
-boundaries (gaps exceeding the threshold). The `combine` operation is O(1),
-which enables efficient evaluation via DuckDB's segment tree windowing machinery.
+`SessionizeBoundaryState` (48 B `Copy`, inline `FfiState` = 56 B — fits in a
+single 64-byte cache line with zero heap allocations) tracks the first and last
+valid timestamps, threshold metadata, boundary count, and a `has_rows` monoid
+identity flag. The `combine` operation is O(1) and associative, enabling
+efficient evaluation via DuckDB's `WindowSegmentTree`.
 
 | Operation | Complexity |
 |---|---|
 | Update | O(1) |
 | Combine | O(1) |
 | Finalize | O(1) |
-| Space | O(1) per partition segment |
+| Space | O(1) -- 56 B inline `FfiState` per partition segment (zero heap allocations) |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 

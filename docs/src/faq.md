@@ -1,86 +1,105 @@
 # FAQ
 
-Frequently asked questions about `duckdb-behavioral`.
+Frequently asked questions about `duckdb-behavioral`. For exact signatures and
+modes see the [Quick Reference](./quick-reference.md) and
+[Function Reference](./functions/sessionize.md); for ready-to-run SQL templates
+see the [SQL Cookbook](./cookbook.md).
 
 ## Loading the Extension
 
 ### How do I install the extension?
 
-The extension is available in the
+`duckdb-behavioral` is published in the
 [DuckDB Community Extensions](https://github.com/duckdb/community-extensions)
-repository. Install and load with:
+repository (DuckDB 1.4.4+ on Linux, macOS, and Windows x86_64). Install and load
+with:
 
 ```sql
 INSTALL behavioral FROM community;
 LOAD behavioral;
 ```
 
-No build tools, compilation, or `-unsigned` flag required.
+No build tools, compilation, or `-unsigned` flag required. Prebuilt,
+provenance-attested archives are also available on
+[GitHub Releases](https://github.com/tomtom215/duckdb-behavioral/releases).
 
 ### Can I build from source instead?
 
 Yes. DuckDB only loads files ending in `.duckdb_extension` that carry its
-metadata footer, so build in release mode and append the footer first:
+metadata footer, so build the release `cdylib` and stamp the footer first:
 
 ```bash
-cargo build --release
 git submodule update --init --recursive   # first time only
-cp target/release/libbehavioral.so /tmp/behavioral.duckdb_extension   # .dylib on macOS
+DUCKDB_DOWNLOAD_LIB=0 cargo build --release --lib --locked
 python3 extension-ci-tools/scripts/append_extension_metadata.py \
-  -l /tmp/behavioral.duckdb_extension -n behavioral \
+  -l target/release/libbehavioral.so -n behavioral \
   -p linux_amd64 -dv v1.2.0 -ev v0.12.0 \
   -o /tmp/behavioral.duckdb_extension
 ```
 
-Locally built extensions are unsigned, so load them with `-unsigned`:
+Replace `libbehavioral.so` with `libbehavioral.dylib` on macOS or
+`behavioral.dll` on Windows, and adjust `-p` (`linux_arm64`, `osx_amd64`,
+`osx_arm64`, `windows_amd64`). Locally built extensions are unsigned, so start
+DuckDB with `-unsigned`:
 
 ```bash
 duckdb -unsigned -c "LOAD '/tmp/behavioral.duckdb_extension'; SELECT behavioral_version();"
 ```
 
-`make configure release` does the same through DuckDB's `extension-ci-tools`
-and writes `build/release/behavioral.duckdb_extension`. See
-[Getting Started](./getting-started.md) for the platform names.
+`make configure release` runs the same build and stamping step through DuckDB's
+`extension-ci-tools` and writes `build/release/behavioral.duckdb_extension`. See
+[Installation & Quick Start](./getting-started.md) for details.
 
 ### The extension fails to load. What should I check?
 
-1. **DuckDB version mismatch**: The community repository publishes a build
-   per DuckDB release; a release newer than the last community build may not
-   have one yet. A locally built extension is stamped for the stable C API
-   (`-dv v1.2.0`, ABI type `C_STRUCT`) and loads into any DuckDB release with
-   that C API or newer; stamping it `C_STRUCT_UNSTABLE` would pin it to the one
-   release named by `-dv`.
+1. **DuckDB version mismatch**: The community repository publishes a build per
+   DuckDB release; a brand-new DuckDB release may not have a community binary
+   published yet. A locally built or GitHub Release binary is stamped for the
+   stable C API (`-dv v1.2.0`, ABI type `C_STRUCT`) and loads into any DuckDB
+   release from `1.3.2` through `2.0.1 LTS`+. Stamping `C_STRUCT_UNSTABLE` pins
+   the binary to one release and breaks loading on other versions.
 
-2. **Missing `-unsigned` flag** (local builds only): DuckDB rejects unsigned
-   extensions by default. Use `duckdb -unsigned` or set
-   `allow_unsigned_extensions=true`. This does not apply when installing via
-   `INSTALL behavioral FROM community`.
+2. **Missing `-unsigned` flag** (local / GitHub Release builds only): DuckDB
+   rejects unsigned extensions by default. This setting must be enabled **when
+   opening the database** (`duckdb -unsigned` or
+   `duckdb.connect(config={"allow_unsigned_extensions": "true"})`) — calling
+   `SET allow_unsigned_extensions = true` mid-session is rejected by DuckDB.
+   Community installs are signed by DuckDB Labs and never need this flag.
 
 3. **Wrong file path** (local builds only): Point `LOAD` at the stamped
-   `.duckdb_extension` file (`build/release/behavioral.duckdb_extension` from
-   `make configure release`, or the file you ran `append_extension_metadata.py`
-   on). DuckDB refuses the raw `.so`/`.dylib` from `cargo build --release`
-   ("DuckDB extensions are files ending with '.duckdb_extension'").
+   `.duckdb_extension` file (`build/release/behavioral.duckdb_extension`).
+   DuckDB refuses raw `.so` / `.dylib` / `.dll` files (`DuckDB extensions are
+   files ending with '.duckdb_extension'`).
 
-4. **Platform mismatch** (local builds only): An extension built on Linux cannot
-   be loaded on macOS, and vice versa. The community extension handles platform
-   selection automatically.
+4. **Platform or glibc mismatch** (local / GitHub Release builds): An extension
+   must match the OS and CPU architecture of DuckDB (Linux release archives
+   target glibc 2.34+). Community installs select the right platform
+   automatically.
 
-## Functions
+### How can I check which extension version is loaded?
 
-### What is the difference between sequence_match, sequence_count, and sequence_match_events?
+Call [`behavioral_version()`](./functions/behavioral-version.md):
 
-All three use the same pattern syntax and matching engine, but return different results:
+```sql
+SELECT behavioral_version();  -- e.g. '0.12.0'
+```
+
+## Functions & Semantics
+
+### What is the difference between `sequence_match`, `sequence_count`, and `sequence_match_events`?
+
+All three share the same pattern syntax and O(s · n) matching engine, but return
+different outputs:
 
 | Function | Returns | Use Case |
 |---|---|---|
-| `sequence_match` | `BOOLEAN` | Did the pattern occur at all? |
-| `sequence_count` | `BIGINT` | How many times did the pattern occur (non-overlapping)? |
-| `sequence_match_events` | `LIST(TIMESTAMP)` | At what timestamps did each step match? |
+| [`sequence_match`](./functions/sequence-match.md) | `BOOLEAN` | Did the pattern occur at least once? |
+| [`sequence_count`](./functions/sequence-count.md) | `BIGINT` | How many non-overlapping times did the pattern occur? |
+| [`sequence_match_events`](./functions/sequence-match-events.md) | `TIMESTAMP[]`\* | At what timestamps did each matched `(?N)` step occur (or longest partial chain)? |
 
-Use `sequence_match` for filtering, `sequence_count` for frequency analysis, and
-`sequence_match_events` for diagnostic investigation of when each step was
-satisfied.
+\* `sequence_match_events` (and `window_funnel_events`) return `TIMESTAMP[]`,
+`TIMESTAMPTZ[]`, `TIMESTAMP_NS[]`, or `TIMESTAMPTZ_NS[]` matching the input
+column (`DATE`, `TIMESTAMP_S`, and `TIMESTAMP_MS` return `TIMESTAMP[]`).
 
 ### How many boolean conditions can I use?
 
@@ -90,42 +109,87 @@ satisfied.
 | `retention`, `sequence_match`, `sequence_count`, `sequence_match_events` | 2 to 32 |
 | `sequence_next_node` | a base condition plus 1 to 32 event conditions |
 
-The conditions are stored internally as a `u32` bitmask, so 32 is a hard
-limit of the data type. ClickHouse's `windowFunnel` and `sequenceMatch` also
-stop at 32; its `sequenceNextNode` allows up to 64 event conditions.
+Conditions are packed into a `u32` bitmask, so 32 is a hard limit. ClickHouse's
+`windowFunnel` and `sequenceMatch` also stop at 32; its `sequenceNextNode`
+allows up to 64 event conditions. Passing a 33rd condition triggers a large
+DuckDB binder error listing registered overloads without explicitly mentioning
+the 32-condition limit.
+
+### Which timestamp types and time zones are supported?
+
+All timestamp-bearing functions register native overloads for seven types with
+no casting required:
+
+- **`DATE`**, **`TIMESTAMP_S`**, **`TIMESTAMP_MS`** — converted losslessly to
+  microseconds internally; `*_events` functions return `TIMESTAMP[]` (preserving
+  the full ±290,000-year range without implicit-cast hijacking to
+  `TIMESTAMP_NS`).
+- **`TIMESTAMP`** — native microsecond precision (`TIMESTAMP[]` on `*_events`).
+- **`TIMESTAMPTZ`** — native UTC microsecond epoch (`TIMESTAMPTZ[]` on
+  `*_events`), completely safe across daylight-saving transitions.
+- **`TIMESTAMP_NS`** — native nanosecond precision (`TIMESTAMP_NS[]` on
+  `*_events`).
+- **`TIMESTAMPTZ_NS`** — native UTC nanosecond precision (`TIMESTAMPTZ_NS[]` on
+  `*_events`), dynamically probed and registered on DuckDB 2.0+.
 
 ### How are NULL values handled?
 
-- **NULL timestamps**: Rows with NULL timestamps are ignored during update.
-- **NULL conditions**: NULL boolean conditions are treated as `false`.
+- **NULL timestamps**: Ignored by event-collecting functions during update
+  (configuration arguments such as patterns, modes, intervals, and directions on
+  those rows are still validated for invalid or conflicting values). In
+  `sessionize`, a `NULL` timestamp or `NULL` gap emits `NULL` for that row
+  without resetting the running session chain.
+- **Empty or all-NULL-timestamp groups**: `sequence_match`, `sequence_count`,
+  and `sequence_next_node` return `NULL`; `window_funnel` returns `0`;
+  `retention`, `window_funnel_events`, and `sequence_match_events` return `[]`.
+- **NULL boolean conditions**: Treated as `false`.
 - **NULL pattern**: `sequence_match` and `sequence_count` return `NULL`;
-  `sequence_match_events` returns an empty list. An empty pattern string is
-  malformed and raises an error.
-- **NULL configuration** (other than the pattern): a `NULL` `window_funnel`
-  window skips that row; a `NULL` mode means no mode; a `NULL`
-  `sequence_next_node` direction is treated as `'forward'` and a `NULL` base as
-  `'first_match'`.
-- **sequence_next_node**: NULL event column values are stored and can be returned
-  as the result. The function returns NULL when no match is found or no adjacent
-  event exists.
+  `sequence_match_events` returns `[]`. Mixing `NULL` and non-`NULL` patterns
+  within the same group raises a conflicting-configuration error. An empty
+  string `''` is malformed and raises an error.
+- **NULL configuration arguments**: A `NULL` `window_funnel` window skips that
+  row (its mode string is still validated); a `NULL` mode means no mode
+  (default); a `NULL` `sequence_next_node` direction defaults to `'forward'` and
+  a `NULL` base defaults to `'first_match'` — so `(NULL, 'tail')` resolves to
+  the invalid `('forward', 'tail')` pair and raises an error.
+- **`sequence_next_node` value column**: `NULL` values are stored as events and
+  can be returned as `NULL`. The function also returns `NULL` when no anchor
+  matches, the consecutive chain fails, or no adjacent event exists.
 
-### When should I use window_funnel vs. sequence_match?
+### When should I use `window_funnel` vs. `sequence_match`?
 
-Both functions analyze multi-step user journeys, but they serve different purposes:
+- **`window_funnel`** (and **`window_funnel_events`**) answers: *"How far did
+  the user progress through an ordered conversion funnel within a fixed total
+  time window?"* It returns a step count (`0`..`N`) or the step timestamps, and
+  supports combinable modes (`strict_deduplication`, `strict_order`,
+  `strict_increase`, `strict_once`, `allow_reentry`, `timestamp_dedup`).
+- **`sequence_match`** (plus **`sequence_count`** and
+  **`sequence_match_events`**) answers: *"Did this regex-like event pattern
+  occur, how many times, and when?"* It supports wildcards (`.`, `.*`) and
+  per-step elapsed-second constraints (`(?t<=3600)`).
 
-- **`window_funnel`** answers: "How far did the user get through a specific ordered
-  funnel within a time window?" It returns a step count (0 to N) and supports
-  behavioral modes (`strict`, `strict_once`, etc.). Best for conversion funnel
-  analysis where you want drop-off rates between steps.
+### Why do I get a conflicting-configuration or month-interval error?
 
-- **`sequence_match`** answers: "Did a specific pattern of events occur?" It uses
-  a flexible regex-like syntax supporting wildcards (`.`, `.*`) and time
-  constraints (`(?t<=3600)`). Best for detecting complex behavioral patterns
-  that go beyond simple ordered steps.
+- **Conflicting configuration**: Pattern strings, funnel windows, funnel modes,
+  `sequence_next_node` directions/bases, and `sessionize` gaps must be uniform
+  across every row in a group (otherwise the query would depend on scan order).
+- **Month-based intervals**: Intervals containing months or years (such as
+  `INTERVAL '1 month'`) are rejected because calendar months do not have a fixed
+  duration in microseconds or nanoseconds. Use fixed-length units (`days`,
+  `hours`, `minutes`, `seconds`, `milliseconds`, `microseconds`).
 
-Use `window_funnel` when you need step-by-step drop-off metrics. Use
-`sequence_match` when you need flexible pattern matching with arbitrary gaps
-and time constraints.
+### Are results deterministic across multiple threads?
+
+Yes. Every aggregate produces identical results regardless of `SET threads` or
+input chunk ordering:
+- Event-collecting functions break equal-timestamp ties using a deterministic
+  total order (e.g. `(timestamp, conditions)` in funnels and sequences;
+  `(timestamp, value, base_condition, conditions)` in `sequence_next_node`).
+- `window_funnel` with `strict_once` resolves equal-timestamp tie groups with
+  exact maximum bipartite matching (Kuhn's algorithm).
+- `sessionize` enforces ascending timestamp order across both `update` and
+  `combine`, raising an explicit error instead of returning thread-dependent
+  results.
 
 ## Pattern Syntax
 
@@ -133,15 +197,30 @@ and time constraints.
 
 | Pattern | Description |
 |---|---|
-| `(?N)` | Match an event where condition N (1-indexed) is true |
+| `(?N)` | Match an event where condition `N` (1-indexed, `1..=32`) is true |
 | `.` | Match exactly one stored event (a row with at least one true condition) |
 | `.*` | Match zero or more stored events |
-| `(?t>=N)` | At least N seconds since previous match |
-| `(?t<=N)` | At most N seconds since previous match |
-| `(?t>N)` | More than N seconds since previous match |
-| `(?t<N)` | Less than N seconds since previous match |
-| `(?t==N)` | Exactly N seconds since previous match |
-| `(?t!=N)` | Not exactly N seconds since previous match |
+| `(?t>=N)` | At least `N` seconds since previous matched condition |
+| `(?t<=N)` | At most `N` seconds since previous matched condition |
+| `(?t>N)` | More than `N` seconds since previous matched condition |
+| `(?t<N)` | Less than `N` seconds since previous matched condition |
+| `(?t==N)` | Exactly `N` seconds since previous matched condition |
+| `(?t!=N)` | *Extension:* not exactly `N` seconds since previous matched condition |
+
+### Why does `(?1)(?2)` match when other events occurred in between?
+
+Following ClickHouse's `sequenceMatch` semantics, rows where **all** passed
+boolean conditions are `false` (or `NULL`) are dropped before matching begins.
+So in `sequence_match('(?1)(?2)', ts, type = 'view', type = 'buy')`, an
+intervening `'click'` row satisfies neither condition and is invisible to the
+matcher.
+
+To require true row-level adjacency across *all* rows in the table, pass a
+trailing `true` condition so every row is kept in the stream:
+
+```sql
+sequence_match('(?1)(?2)', ts, type = 'view', type = 'buy', true)
+```
 
 ### Common patterns
 
@@ -149,14 +228,13 @@ and time constraints.
 -- User viewed then purchased (any events in between)
 '(?1).*(?2)'
 
--- User viewed then purchased with no stored event in between (rows with no
--- true condition are dropped first; add a final `true` condition to count them)
+-- User viewed then purchased with no stored event in between (add trailing `true` to count all rows)
 '(?1)(?2)'
 
 -- User viewed, then purchased within 1 hour (3600 seconds)
 '(?1).*(?t<=3600)(?2)'
 
--- Three-step funnel with time constraints
+-- Three-step funnel with per-step time constraints
 '(?1).*(?t<=3600)(?2).*(?t<=7200)(?3)'
 ```
 
@@ -169,12 +247,12 @@ adding an independent constraint:
 
 | Mode | Effect |
 |---|---|
-| `strict_deduplication` | A condition firing again for a step already reached stops the scan (`'strict'` is an alias that ClickHouse 26.9 rejects) |
+| `strict_deduplication` | A condition firing again for a step already reached stops the scan (`'strict'` is an alias that ClickHouse rejects) |
 | `strict_order` | Once a chain has been entered, an event matching no condition, or a step arriving before its predecessor has been reached, stops the scan |
 | `strict_increase` | Each step must be strictly later than the step before it, so one event cannot fill two steps |
 | `strict_once` | An event fills at most one step of a chain |
 | `allow_reentry` | Requires `strict_order`: a step arriving before its predecessor is skipped instead of stopping the scan |
-| `timestamp_dedup` | _Extension._ Same as `strict_increase` |
+| `timestamp_dedup` | *Extension.* Same as `strict_increase` |
 
 Modes are independently combinable via a comma-separated string:
 
@@ -185,11 +263,14 @@ window_funnel(INTERVAL '1 hour', 'strict_increase, strict_once',
 
 ## Differences from ClickHouse
 
+See [ClickHouse Compatibility](./internals/clickhouse-compatibility.md) for the
+complete parity matrix and five documented differences.
+
 ### How does the syntax differ from ClickHouse?
 
-ClickHouse uses a two-level call syntax where configuration parameters are
-separated from data parameters by an extra set of parentheses. `duckdb-behavioral`
-uses a flat parameter list, consistent with standard SQL function syntax.
+ClickHouse uses a two-level parametric call syntax separating configuration
+arguments from data columns. `duckdb-behavioral` uses standard flat SQL
+arguments:
 
 ```sql
 -- ClickHouse syntax
@@ -205,150 +286,112 @@ sequence_next_node('forward', 'head', timestamp, value, base_cond, ev1, ev2)
 
 ### What are the naming convention differences?
 
-| ClickHouse | duckdb-behavioral |
+| ClickHouse | `duckdb-behavioral` |
 |---|---|
-| `windowFunnel` | `window_funnel` |
+| `windowFunnel` | `window_funnel` (plus extension `window_funnel_events`) |
 | `sequenceMatch` | `sequence_match` |
 | `sequenceCount` | `sequence_count` |
+| `sequenceMatchEvents` | `sequence_match_events` |
 | `sequenceNextNode` | `sequence_next_node` |
 | `retention` | `retention` |
 
-ClickHouse uses `camelCase`. `duckdb-behavioral` uses `snake_case`, following
+ClickHouse uses `camelCase`; `duckdb-behavioral` uses `snake_case`, following
 DuckDB's naming conventions.
 
 ### Are there differences in parameter types?
 
-| Parameter | ClickHouse | duckdb-behavioral |
+| Parameter | ClickHouse | `duckdb-behavioral` |
 |---|---|---|
 | Window size | Integer (seconds) | DuckDB `INTERVAL` type |
-| Mode string | Second parameter in the parameter list | Optional `VARCHAR` before timestamp |
-| Time constraints in patterns | Seconds (integer) | Seconds (integer) -- same |
+| Mode string | Extra arguments in parameter list | Single optional comma-separated `VARCHAR` before timestamp |
+| Time constraints in patterns | Seconds (integer) | Seconds (integer) — same |
 | Condition limit | 32 (64 for `sequenceNextNode`) | 32 |
+| Timestamp precision | `DateTime` / `DateTime64` (`windowFunnel` rejects `DateTime64` in ClickHouse 26.12) | 7 native types (`DATE` through `TIMESTAMPTZ_NS`) across every function |
 
-The `INTERVAL` type is more expressive than raw seconds. You can write
-`INTERVAL '1 hour'`, `INTERVAL '30 minutes'`, or `INTERVAL '2 days'` instead of
-computing the equivalent number of seconds.
+### Does ClickHouse have a `sessionize` equivalent?
 
-### Does this extension have a sessionize equivalent in ClickHouse?
-
-No. The `sessionize` function has no direct equivalent in ClickHouse's behavioral
-analytics function set. It is an addition in this extension for assigning
-session IDs based on inactivity gaps, designed to be used as a window
-aggregate with `OVER (PARTITION BY ... ORDER BY ...)`.
+No. `sessionize` has no direct equivalent in ClickHouse's behavioral analytics
+function set; it is an extension addition designed to be called as a window
+aggregate with `OVER (PARTITION BY ... ORDER BY ts ASC)`.
 
 ### Do I need to set any experimental flags?
 
-No. In ClickHouse, `sequenceNextNode` requires
-`SET enable_funnel_functions = 1` (formerly `allow_experimental_funnel_functions`,
-which is still accepted). In `duckdb-behavioral`, all eight
-functions are available immediately after loading the extension, with no
-experimental flags required.
+No. In ClickHouse, `sequenceNextNode` requires `SET enable_funnel_functions = 1`
+(formerly `allow_experimental_funnel_functions`). In `duckdb-behavioral`, all
+eight aggregate functions and `behavioral_version()` are enabled immediately on
+`LOAD behavioral;`.
 
 ## Data Preparation
 
 ### What columns does my data need?
 
-The required columns depend on which function you use:
-
 | Function | Required Columns |
 |---|---|
-| `sessionize` | A `TIMESTAMP` column for event time |
+| `sessionize` | A timestamp column (`DATE` through `TIMESTAMPTZ_NS`) |
 | `retention` | Boolean expressions for each cohort period |
-| `window_funnel` | A `TIMESTAMP` column and boolean expressions for each funnel step |
-| `sequence_match` / `sequence_count` / `sequence_match_events` | A `TIMESTAMP` column and boolean expressions for conditions |
-| `sequence_next_node` | A `TIMESTAMP` column, a `VARCHAR` value column, and boolean expressions for conditions |
+| `window_funnel`, `window_funnel_events` | A timestamp column and 1–32 boolean expressions |
+| `sequence_match`, `sequence_count`, `sequence_match_events` | A timestamp column and 2–32 boolean expressions |
+| `sequence_next_node` | A timestamp column, a `VARCHAR` value column, a base boolean expression, and 1–32 event boolean expressions |
 
-The boolean "condition" parameters are typically inline expressions rather than
-stored columns. For example:
+Boolean conditions are normally inline SQL expressions:
 
 ```sql
--- Conditions are computed inline from existing columns
 window_funnel(INTERVAL '1 hour', event_time,
-  event_type = 'page_view',       -- cond1: computed from event_type
-  event_type = 'add_to_cart',     -- cond2: computed from event_type
-  event_type = 'purchase'         -- cond3: computed from event_type
+  event_type = 'page_view',
+  event_type = 'add_to_cart',
+  event_type = 'purchase'
 )
 ```
 
 ### What is the ideal table structure for behavioral analytics?
 
-A single event-level table with one row per user action works best. The minimum
-structure is:
-
-```sql
-CREATE TABLE events (
-    user_id    VARCHAR NOT NULL,   -- or INTEGER, UUID, etc.
-    event_time TIMESTAMP NOT NULL,
-    event_type VARCHAR NOT NULL    -- the action taken
-);
-```
-
-For richer analysis, add context columns:
+A flat event-level table (or Parquet dataset) with one row per user action:
 
 ```sql
 CREATE TABLE events (
     user_id      VARCHAR NOT NULL,
     event_time   TIMESTAMP NOT NULL,
     event_type   VARCHAR NOT NULL,
-    page_url     VARCHAR,            -- for web analytics
-    product_id   VARCHAR,            -- for e-commerce
-    revenue      DECIMAL(10,2),      -- for purchase events
-    device_type  VARCHAR,            -- for segmentation
-    campaign     VARCHAR             -- for attribution
+    page_url     VARCHAR,
+    product_id   VARCHAR,
+    revenue      DECIMAL(10,2),
+    device_type  VARCHAR,
+    campaign     VARCHAR
 );
 ```
 
-All behavioral functions operate on this flat event stream. There is no need for
-pre-aggregated or pivoted data.
+No pre-aggregation or pivoting is required.
 
 ### Do events need to be sorted before calling these functions?
 
-No. All event-collecting functions (`window_funnel`, `sequence_match`,
-`sequence_count`, `sequence_match_events`, `sequence_next_node`) sort events by
-timestamp internally during the finalize phase. You do not need an `ORDER BY`
-clause for these aggregate functions.
+No. `window_funnel`, `window_funnel_events`, `sequence_match`,
+`sequence_count`, and `sequence_match_events` check `(timestamp, conditions)`
+order in O(n) and skip `O(n log n)` `pdqsort` whenever events already arrive
+sorted; `sequence_next_node` does not even need a full sort, using an O(n)
+anchor scan and top-K selection directly over unsorted events.
 
-Do **not** put an `ORDER BY` inside the function call
-(`window_funnel(... ORDER BY ts)`): DuckDB runs such ordered aggregates
-through a code path that crashes every C API aggregate on DuckDB before
-2.0.0, this extension's included (see [Which query shapes crash DuckDB?](#which-query-shapes-crash-duckdb)).
-It is never needed, because every function sorts by timestamp itself.
+Do **not** put `ORDER BY` inside the function call
+(`window_funnel(... ORDER BY ts)`): on DuckDB before 2.0.0 that hits a DuckDB C
+API crash ([Which query shapes crash DuckDB?](#which-query-shapes-crash-duckdb)),
+and on DuckDB 2.0+ it only adds unnecessary sorting overhead.
 
-When events already arrive in timestamp order, a presorted check skips the
-O(n log n) sort, reducing finalize to O(n).
-
-`sessionize` is the exception: it is an aggregate meant to be used with
-`OVER (... ORDER BY ...)`, and the `ORDER BY` in the `OVER` clause is what
-makes it assign a running session ID per row (without `OVER` it returns the
-number of sessions in the group):
-
-```sql
-sessionize(event_time, INTERVAL '30 minutes') OVER (
-    PARTITION BY user_id ORDER BY event_time
-)
-```
+`sessionize` is the exception: it is an aggregate built for
+`OVER (... ORDER BY ts ASC)`, where the ascending `ORDER BY` assigns a running
+1-based session ID per row. Calling `sessionize` in a plain `GROUP BY` without
+`OVER` fails whenever DuckDB delivers rows or merges thread states out of
+timestamp order (see
+[Why does `sessionize` error with `GROUP BY` or descending order?](#why-does-sessionize-give-odd-results-with-group-by-or-an-error-with-a-descending-order)).
 
 ### Can I use these functions with Parquet, CSV, or other file formats?
 
-Yes. DuckDB can read from Parquet, CSV, JSON, and many other formats directly.
-The behavioral functions operate on DuckDB's internal columnar representation,
-so the source format is irrelevant:
+Yes. DuckDB feeds the extension standard columnar vectors regardless of storage
+format (Parquet, CSV, JSON, DuckLake, Iceberg, S3, GCS, local files):
 
 ```sql
--- Query Parquet files directly
 SELECT user_id,
   window_funnel(INTERVAL '1 hour', event_time,
     event_type = 'view', event_type = 'cart', event_type = 'purchase')
 FROM read_parquet('events/*.parquet')
-GROUP BY user_id;
-
--- Query CSV files
-SELECT user_id,
-  retention(
-    event_date = '2024-01-01',
-    event_date = '2024-01-02',
-    event_date = '2024-01-03')
-FROM read_csv('events.csv')
 GROUP BY user_id;
 ```
 
@@ -356,82 +399,68 @@ GROUP BY user_id;
 
 ### How much data can the extension handle?
 
-Memory is what bounds a group, and it is linear in the events of one group:
+Memory per group is constant for `sessionize` and `retention`, and linear in
+group size for event-collecting functions:
 
-| Function | Memory per group |
-|---|---|
-| `sessionize` | O(1) per partition segment |
-| `retention` | O(1) -- a single `u32` bitmask |
-| `window_funnel`, `window_funnel_events`, `sequence_match`, `sequence_count`, `sequence_match_events` | O(n) -- 16 bytes per event |
-| `sequence_next_node` | O(n) -- 24-byte `StoredEvent` (`<= 10 B` strings inline), plus external value bytes only for `> 10 B` values |
+| Function | Inline `FfiState` | Memory per group |
+|---|---|---|
+| `retention` | 24 B | O(1) — single `u32` bitmask, zero heap allocations |
+| `sessionize` | 56 B | O(1) — first/last timestamps + boundary counter, zero heap allocations |
+| `window_funnel`, `window_funnel_events` | 72 B | O(n) — 16 B per matching event (first 2 inline in `SmallVec`) |
+| `sequence_match`, `sequence_count`, `sequence_match_events` | 80 B | O(n) — 16 B per matching event (first 2 inline in `SmallVec`) |
+| `sequence_next_node` | 104 B | O(n) — 24 B `StoredEvent` (`<= 10 B` UTF-8 values inline; first 2 events inline in `SmallVec`) + external byte buffer only for `> 10 B` values |
 
-Throughput, measured with Criterion.rs on the Rust aggregate state and end to
-end in SQL, is on the [Performance](./internals/performance.md) page.
-
-In practice, real-world datasets with billions of rows are easily handled because
-the functions operate on partitioned groups (e.g., per-user), not the entire table
-at once. A table with 1 billion rows across 10 million users has only 100 events
-per user on average.
+Throughput numbers — Criterion.rs microbenchmarks, 10M-row SQL timings, and
+10M / 100M real-data ClickBench `hits` comparisons — are on the
+[Performance](./internals/performance.md) and
+[ClickBench `hits` Benchmark](./internals/hits-benchmark.md) pages.
 
 ### How much memory do the functions use?
 
-Memory usage depends on the function category:
+**O(1)-state functions (constant memory, 100% inline in DuckDB's arena):**
+- `retention`: 24 B `FfiState` holding a `u32` bitmask.
+- `sessionize`: 56 B `FfiState` (fits in a single 64-byte cache line) holding
+  `first_ts`, `last_ts`, `gap`, and `boundaries`.
 
-**O(1)-state functions** (constant memory regardless of group size):
-- `sessionize`: Tracks only `first_ts`, `last_ts`, and `boundaries` count. Requires
-  a few dozen bytes per partition segment, regardless of how many events exist.
-- `retention`: Stores a single `u32` bitmask (4 bytes) per group. One billion
-  rows with retention requires effectively zero additional memory.
-
-**Event-collecting functions** (linear memory proportional to group size):
+**Event-collecting functions (linear in events per group):**
 - `window_funnel`, `window_funnel_events`, `sequence_match`, `sequence_count`,
-  `sequence_match_events`: Store every event as a 16-byte `Event` struct (first
-  2 events inline in `SmallVec`). For a group with 10,000 events, this requires
-  approximately 160 KB.
-- `sequence_next_node`: Stores every event as a 24-byte `StoredEvent` record
-  (first 2 events inline in `SmallVec`) that stores strings up to 10 UTF-8
-  bytes directly inline, spilling only `> 10 B` values to a single byte buffer
-  per state (with adjacent equal values deduplicated). For a group with 10,000
-  events, this requires approximately 240 KB plus external bytes only for
-  values longer than 10 bytes.
-
-**Rule of thumb**: For event-collecting functions, estimate memory as
-`16 bytes * (events in largest group)` for most functions, or
-`24 bytes * (events in largest group)` plus external bytes for `> 10 B` values
-for `sequence_next_node`. The group is
-defined by `GROUP BY` for aggregate functions or `PARTITION BY` for `sessionize`.
+  `sequence_match_events`: 72 B or 80 B `FfiState` with the first 2 events
+  stored inline in `SmallVec<[Event; 2]>`. Larger groups spill to 16 bytes per
+  stored event (~160 KB for 10,000 events).
+- `sequence_next_node`: 104 B `FfiState` with the first 2 events inline in
+  `SmallVec<[StoredEvent; 2]>`. Each 24-byte `StoredEvent` packs UTF-8 strings
+  `<= 10 B` directly inline; only values `> 10 B` spill into a single byte
+  buffer per state (with adjacent equal values deduplicated). For 10,000 events
+  with short labels (`<= 10 B`), that is ~240 KB total with zero per-string
+  allocations.
 
 ### What happens if a single user has millions of events?
 
-Memory scales linearly with the number of events in that group: a single user
-with 10 million events needs about 160 MB for the event-collecting functions
-(16 bytes per event). While finalizing, `sequence_*` patterns that use more
-than conditions and `.*` also need about 4 bytes per event (`u32` `NextTrue`
-index, plus an `i32` difference buffer below `i32::MAX` events) plus two
-rolling bitsets (`n / 4` bytes) for `sequence_match`, or one bit per event per
-`(?N)`/`.` step for `sequence_count` and `sequence_match_events`; patterns are
-capped at 1024 steps (and 64 KiB raw input). This memory is not counted against
-DuckDB's `memory_limit`; an allocation that fails raises an `out of memory`
-error instead of crashing.
+Memory scales linearly with the events in that single group: 10 million stored
+events need ~160 MB for `window_funnel` / `sequence_*`. While finalizing,
+general `sequence_*` patterns (those using time constraints, `.`, or mixed
+adjacent + `.*` steps) also need ~4 B/event (`u32` `NextTrue` index + `i32`
+difference buffer below `i32::MAX` events) plus two rolling bitsets (`n / 4` B)
+for `sequence_match` or 1 bit per event per `(?N)`/`.` step for
+`sequence_count` and `sequence_match_events`; patterns are capped at 1,024
+steps and 64 KiB raw input. Extension heap allocations are not tracked by
+DuckDB's `memory_limit`, and an allocation failure raises a clean `out of
+memory` SQL error instead of aborting.
 
-Time is linear for `window_funnel`, `retention`, `sessionize`,
-`sequence_next_node`, and for `sequence_*` patterns built only from
-conditions and `.*` (adjacent conditions up to 1,024 steps use bit-parallel
-Shift-And). Other `sequence_*` patterns (time constraints, `.`,
-adjacent conditions mixed with `.*`) take O(s · n) worst-case time for `s`
-pattern steps after gap normalization and monotonic two-pointer gate cursors.
-With one group of 10 million events and a 3-step `sequence_*` pattern on
-DuckDB 2.0.1, finalize took 0.41–0.57 s (350 MB). Through v0.9.1 these patterns
-used a backtracking search that was quadratic when the pattern did not complete:
-8.3–9.1 s at 32,000 events, and 32–35 s for `sequence_match_events`. DuckDB's C
-API gives an aggregate no way to observe an interrupt, so a query cannot be
-cancelled while one group is being finalized.
+Time is linear for `retention`, `sessionize`, `window_funnel` (default and
+non-tie paths), `sequence_next_node` (O(n) anchor + top-K selection), and
+`sequence_*` patterns built only from conditions and `.*` (or adjacent
+conditions via bit-parallel Shift-And). General `sequence_*` patterns run in
+worst-case O(s · n) time via gap normalization and monotonic two-pointer gate
+cursors — with no ClickHouse-style 1M-iteration `TOO_SLOW` abort. On DuckDB
+2.0.1 LTS, finalizing a single 10M-event group with a 3-step `sequence_*`
+pattern took 0.41–0.57 s (~350 MB). DuckDB's C API provides no interrupt hook
+inside an aggregate finalize call, so a query cannot be cancelled mid-finalize
+of one huge group.
 
-If you have users with extremely large event counts, consider pre-filtering to a
-relevant time window before applying behavioral functions:
+Pre-filter by date range when scanning multi-year logs for a single entity:
 
 ```sql
--- Pre-filter to last 90 days before funnel analysis
 SELECT user_id,
   window_funnel(INTERVAL '1 hour', event_time,
     event_type = 'view', event_type = 'cart', event_type = 'purchase')
@@ -442,92 +471,43 @@ GROUP BY user_id;
 
 ### Does the extension support out-of-core processing?
 
-The extension itself does not implement out-of-core (disk-spilling) strategies.
-However, DuckDB's query engine handles memory management for the overall query
-pipeline. The aggregate state for each group is held in memory during execution.
-For most workloads where `GROUP BY` partitions data into reasonably sized groups
-(thousands to tens of thousands of events per user), this is not a concern.
+No. Aggregate states are held in memory during execution (DuckDB's C API does
+not expose external hash-aggregation spilling callbacks to extensions). For
+typical `GROUP BY user_id` workloads, per-user groups stay small enough to fit
+comfortably in RAM.
 
 ## Combine and Aggregate Behavior
 
-### How does GROUP BY work with these functions?
+### How does `GROUP BY` work with these functions?
 
-The aggregate functions (`retention`, `window_funnel`, `sequence_match`,
-`sequence_count`, `sequence_match_events`, `sequence_next_node`) follow standard
-SQL `GROUP BY` semantics. Each group produces one output row:
-
-```sql
--- One result per user
-SELECT user_id,
-  window_funnel(INTERVAL '1 hour', event_time,
-    event_type = 'view', event_type = 'purchase') as steps
-FROM events
-GROUP BY user_id;
-
--- One result per user per day
-SELECT user_id, event_time::DATE as day,
-  sequence_match('(?1).*(?2)', event_time,
-    event_type = 'view', event_type = 'purchase') as converted
-FROM events
-GROUP BY user_id, day;
-```
-
-If you omit `GROUP BY`, the function aggregates over the entire table (all rows
-form a single group):
-
-```sql
--- Single result for the entire table
-SELECT retention(
-    event_date = '2024-01-01',
-    event_date = '2024-01-02'
-  ) as overall_retention
-FROM events;
-```
+All seven grouped aggregates (`retention`, `window_funnel`,
+`window_funnel_events`, `sequence_match`, `sequence_count`,
+`sequence_match_events`, `sequence_next_node`) follow standard SQL `GROUP BY`
+semantics and emit one output row per group (or one row for the whole table if
+`GROUP BY` is omitted).
 
 ### What is the combine operation and why does it matter?
 
-DuckDB processes aggregate functions using a segment tree, which requires merging
-partial aggregate states. The `combine` operation merges two states into one.
-For event-collecting functions, this means appending one state's events to
-another's.
+DuckDB executes aggregates in parallel across worker threads — building
+per-thread partial hash-table states during `GROUP BY`, or segment-tree nodes
+during windowed `OVER (...)` execution — and merges them through `combine`:
 
-This is an internal implementation detail that you do not need to worry about for
-correctness. However, it affects performance:
+- `sessionize` and `retention` combine in **O(1)** (single cache-line merge or
+  bitmask OR).
+- Event-collecting functions combine in **O(m)** by appending the source
+  state's events in place (`combine` never mutates `source`, because DuckDB's
+  `WindowSegmentTree` can share source nodes across frames).
 
-- `sessionize` and `retention` have O(1) combine (constant time regardless of
-  data size), making them extremely fast even at billion-row scale.
-- Event-collecting functions have O(m) combine where m is the number of events
-  in the source state. With many partial states, combine becomes the dominant
-  cost; the [Performance](./internals/performance.md) page has the measured
-  figures.
+### Can I use these functions with `PARTITION BY` (window functions)?
 
-### Can I use these functions with PARTITION BY (window functions)?
-
-Yes. DuckDB can run any aggregate as a window function, and `sessionize` is
-designed to be used that way:
-
-```sql
-SELECT sessionize(event_time, INTERVAL '30 minutes') OVER (
-    PARTITION BY user_id ORDER BY event_time
-) as session_id
-FROM events;
-```
-
-The other functions are normally used with `GROUP BY`:
-
-```sql
-SELECT user_id,
-  window_funnel(INTERVAL '1 hour', event_time, cond1, cond2)
-FROM events
-GROUP BY user_id;
-```
-
-They also work over running or sliding frames, for example
-`OVER (PARTITION BY user_id ORDER BY event_time)` gives a running funnel
-step per row; over large partitions that is slow (see
-[Why is my windowed query slow](#why-is-my-windowed-query-slow-or-using-a-lot-of-memory)).
-Avoid `OVER ()` and `UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` frames; see
-the next question.
+Yes. `sessionize` is designed specifically for
+`OVER (PARTITION BY user_id ORDER BY event_time)`. The other seven aggregates
+can also run over running or bounded frames (`OVER (PARTITION BY user_id ORDER
+BY event_time ROWS BETWEEN 1000 PRECEDING AND CURRENT ROW)`), though running
+frames over large partitions are quadratic for event-collecting functions (see
+[Why is my windowed query slow or using a lot of memory?](#why-is-my-windowed-query-slow-or-using-a-lot-of-memory)).
+On DuckDB before 2.0.0, avoid `OVER ()` and `UNBOUNDED PRECEDING AND UNBOUNDED
+FOLLOWING` frames (next question).
 
 ### Which query shapes crash DuckDB?
 
@@ -554,28 +534,17 @@ On DuckDB 2.0.0 and 2.0.1 none of the shapes crashed for any of the eight
 functions (100,000 rows in one partition), and the seven event functions
 returned the same values as the plain aggregate. On 1.3.2 all eight functions
 crashed in the whole-partition shapes. On 2.0.1 CI asserts all eight functions
-on every crashing shape. The extension cannot work around this: it never sees
-the problem state array (see below). So on a release older than 2.0.0:
+on every crashing shape. The extension cannot work around this: DuckDB passes a
+one-element state array while reporting several rows, and the C API has no bind
+hook through which an aggregate could reject the query. On a release older than
+2.0.0:
 
-- Drop `ORDER BY` from inside the call: every function sorts by timestamp itself.
-- Do not use `OVER ()`, `UNBOUNDED..UNBOUNDED` frames, or a window with only a
-  `PARTITION BY`. **`OVER (PARTITION BY u)` is safe only from DuckDB 1.5.0**;
-  earlier versions of this page recommended it as the replacement, which
-  crashes on 1.3.2, 1.4.4 and 1.4.5.
-- For one value per partition use `GROUP BY` and join back (below), or a
-  bounded frame such as `ROWS BETWEEN 100000 PRECEDING AND 100000 FOLLOWING`
-  with an `ORDER BY`, which ran cleanly.
-
-The safe alternatives return the same values as the equivalent `GROUP BY` (0
-mismatches over 50 partitions of 400 rows).
-
-The extension cannot detect or refuse the crashing shapes: DuckDB passes a
-one-element state array while reporting several rows, and the C API has no
-bind hook through which an aggregate could reject the query. Valgrind showed
-no invalid reads for `GROUP BY`, `FILTER`, `DISTINCT`, running frames
-(`OVER (... ORDER BY ts)`), sliding frames, or `EXCLUDE`.
-
-A whole-partition value can also be computed with `GROUP BY` and joined back:
+- Drop `ORDER BY` from inside the call: every event function sorts by timestamp
+  itself.
+- Do not use `OVER ()`, `UNBOUNDED..UNBOUNDED` frames, or (before 1.5.0)
+  `OVER (PARTITION BY u)` without `ORDER BY`.
+- For one value per partition, use `GROUP BY` and join back, or use a bounded
+  frame with `ORDER BY`:
 
 ```sql
 WITH f AS (
@@ -587,12 +556,11 @@ SELECT e.*, f.step FROM events e JOIN f USING (user_id);
 
 ### Why is my windowed query slow or using a lot of memory?
 
-Over a running frame (`OVER (ORDER BY ts)`) every row is a separate
-aggregate over all rows before it, so the event-collecting functions
-(`window_funnel`, `window_funnel_events`, the `sequence_*` functions,
-`sequence_next_node`) do work quadratic in the partition size. DuckDB also
-keeps about 2,048 of those frames in memory at once. Measured on DuckDB 2.0.1
-LTS over one 40,000-row partition:
+Over a running frame (`OVER (ORDER BY ts)`) every row evaluates a separate
+aggregate over all preceding rows, so the event-collecting functions
+(`window_funnel`, `window_funnel_events`, `sequence_*`, `sequence_next_node`)
+do quadratic work in the partition size, and DuckDB holds ~2,048 active frames
+in memory at once. Measured on DuckDB 2.0.1 LTS over one 40,000-row partition:
 
 | Query | Time | Peak memory |
 |---|---|---|
@@ -600,74 +568,61 @@ LTS over one 40,000-row partition:
 | `window_funnel` over bounded frame `ROWS 1000 PRECEDING` | 0.23 s | 80 MB |
 | `sessionize` / `retention` over running frame `OVER (ORDER BY ts)` | O(N log N) | ~48 MB (flat) |
 
-This is inherent to running frames through DuckDB's C API, which has no
-window-specific callback. Partition by user (`PARTITION BY user_id ORDER BY
-ts`) so each partition stays small, bound the frame (`ROWS BETWEEN 1000
-PRECEDING AND CURRENT ROW`; the cost is then proportional to rows times frame
-width), or use `GROUP BY` when one value per user is enough. Both `sessionize`
-and `retention` are constant-size exceptions: their states fit inline in 56 B
-and 24 B (`O(N log N)` segment-tree combine, flat ~48 MB RAM at 40,000 rows).
+Partition by user (`PARTITION BY user_id ORDER BY ts`), bound the frame
+(`ROWS BETWEEN 1000 PRECEDING AND CURRENT ROW`), or use `GROUP BY` when one
+result per user suffices. Both `sessionize` (56 B inline) and `retention` (24 B
+inline) are constant-size exceptions with flat memory and O(N log N)
+segment-tree work.
 
 ### Why does memory grow after `GROUP BY ... LIMIT`?
 
-When DuckDB stops a grouped scan early, for example `SELECT g, window_funnel_events(...)
-FROM t GROUP BY g LIMIT 10`, or when a query is interrupted or fails above the
-aggregate, it never destroys the aggregate states of the groups it did not
-reach. Any heap-allocated event buffers owned by those unreached states stay
-allocated until the process exits. This is DuckDB's behaviour for every
-aggregate that owns heap memory, and valgrind attributes the loss to the
-unreached groups only: a full scan leaks nothing.
+When DuckDB stops a grouped scan early — for example
+`SELECT g, window_funnel_events(...) FROM t GROUP BY g LIMIT 10` — or when a
+query is interrupted or errors above the aggregate, DuckDB does not invoke
+`destroy` on aggregate states of groups it never finalized. Any heap buffers
+owned by those unreached states stay allocated until process exit. A full scan
+leaks nothing.
 
-Confirmed still present on DuckDB 2.0.1 LTS for spilled groups: on 300,000
-groups of 10 events, each `LIMIT 10` query leaks about 37 MB for
-`window_funnel_events` and `sequence_count` and about 124 MB for
-`sequence_next_node`. By contrast, all five aggregate states live inline in
-DuckDB's aggregate state arena (via `FfiState<T>`) and the event-collecting
-functions keep their first 2 events inline in `SmallVec`, so **`retention`**
-(`+0.01 MB`, 100% inline) and small 1–2 matching-event groups in
+Confirmed still present on DuckDB 2.0.1 LTS for spilled groups: across 300,000
+groups of 10 events, each `LIMIT 10` query leaks ~37 MB for
+`window_funnel_events` / `sequence_count` and ~124 MB for `sequence_next_node`.
+By contrast, all five aggregate states live inline in DuckDB's arena and the
+event-collecting functions keep their first 2 events inline in `SmallVec`, so
+**`retention`** (`+0.01 MB`, 100% inline) and small 1–2 matching-event groups in
 `window_funnel` (`+0.01 MB`), `sequence_*`, and 1–2 event `<= 10 B`
-`sequence_next_node` groups (`+0.00 MB`) never spill to the Rust heap and leak
-nothing. If you need the first few groups over larger event histories, put an
-`ORDER BY` before the `LIMIT` (the scan then reaches every group), filter first
-(`WHERE user_id IN (...)`), or materialise the aggregate into a table and
-`LIMIT` that. A process that runs many such queries and lives long, such as a
-notebook, will grow.
+`sequence_next_node` groups (`+0.00 MB`) never touch the Rust heap and leak
+nothing. For larger groups, add `ORDER BY` before `LIMIT` (forcing DuckDB to
+finalize all groups), filter with `WHERE` first, or materialize the `GROUP BY`
+before applying `LIMIT`.
 
 ### Why does `sessionize` give odd results with `GROUP BY`, or an error with a descending order?
 
-`sessionize` compares each row with the previous one in window order, so it
-needs `OVER (... ORDER BY ts)` with an ascending order. A plain `GROUP BY`
-aggregate sees rows in whatever order and thread split DuckDB chooses and
-merges per-thread states in any order, so a run is either correct or raises
-`rows must arrive in ascending timestamp order` (it used to return a different
-count per run). A descending order is that same error: it used to read every
-gap as enormous and open a session on every row. Within an ascending window
-the result is exact, including across `±infinity` timestamps.
+`sessionize` compares each row with the previous row in window order, so it
+requires `OVER (... ORDER BY ts ASC)`. A plain `GROUP BY` feeds rows in
+arbitrary thread order and merges partial states arbitrarily, which either
+succeeds accidentally or fails with an explicit ordering error:
+- Out-of-order rows within `update`: `sessionize: rows must arrive in ascending timestamp order (got ... before ...); add ORDER BY <timestamp> ASC to the OVER (...) clause`
+- Out-of-order states within `combine`: `sessionize: out-of-order window combine (state ending at ... merged before state starting at ...); use sessionize(...) OVER (PARTITION BY ... ORDER BY <timestamp> ASC)`
 
-### How many conditions can I pass?
-
-At most 32 (`retention`, `sequence_match`, `sequence_count` and
-`sequence_match_events` need at least 2; `window_funnel` and
-`window_funnel_events` at least 1; `sequence_next_node` takes a base condition
-plus 1 to 32 event conditions). With a 33rd, DuckDB reports a binder error that
-lists every overload (tens of kilobytes); the limit is not mentioned in it.
+Descending windows (`ORDER BY ts DESC`) trigger the same error immediately.
+Within an ascending window, results are exact across all supported timestamp
+types including `±infinity`.
 
 ### Can I nest these functions or use them in subqueries?
 
-Yes. The results of behavioral functions can be used in subqueries, CTEs, and
-outer queries like any other SQL expression:
+Yes. Behavioral aggregate results behave like ordinary SQL values in CTEs,
+subqueries, `HAVING`, `QUALIFY`, and downstream aggregations:
 
 ```sql
--- Use window_funnel results in a downstream aggregation
 WITH user_funnels AS (
     SELECT user_id,
       window_funnel(INTERVAL '1 hour', event_time,
         event_type = 'view', event_type = 'cart', event_type = 'purchase'
-      ) as steps
+      ) AS steps
     FROM events
     GROUP BY user_id
 )
-SELECT steps, COUNT(*) as user_count
+SELECT steps, COUNT(*) AS user_count
 FROM user_funnels
 GROUP BY steps
 ORDER BY steps;
@@ -677,9 +632,6 @@ ORDER BY steps;
 
 ### How do I use this extension with Python?
 
-Use the `duckdb` Python package. Install and load the extension from the
-community repository:
-
 ```python
 import duckdb
 
@@ -687,19 +639,18 @@ conn = duckdb.connect()
 conn.execute("INSTALL behavioral FROM community")
 conn.execute("LOAD behavioral")
 
-# Run behavioral queries and get results as a DataFrame
 df = conn.execute("""
     SELECT user_id,
       window_funnel(INTERVAL '1 hour', event_time,
         event_type = 'view',
         event_type = 'cart',
-        event_type = 'purchase') as steps
+        event_type = 'purchase') AS steps
     FROM events
     GROUP BY user_id
 """).fetchdf()
 ```
 
-You can also pass pandas DataFrames directly to DuckDB:
+You can also query pandas DataFrames directly:
 
 ```python
 import pandas as pd
@@ -717,7 +668,7 @@ result = conn.execute("""
     SELECT user_id,
       window_funnel(INTERVAL '1 hour', event_time,
         event_type = 'view', event_type = 'cart', event_type = 'purchase'
-      ) as steps
+      ) AS steps
     FROM events_df
     GROUP BY user_id
 """).fetchdf()
@@ -725,36 +676,33 @@ result = conn.execute("""
 
 ### How do I use this extension with Node.js?
 
-Use the `duckdb-async` or `duckdb` npm package:
+Use the official [`@duckdb/node-api`](https://duckdb.org/docs/stable/clients/nodejs/overview)
+package:
 
 ```javascript
-const duckdb = require('duckdb');
-const db = new duckdb.Database(':memory:');
+import { DuckDBInstance } from '@duckdb/node-api';
 
-db.run("INSTALL behavioral FROM community", (err) => {
-    if (err) throw err;
-    db.run("LOAD behavioral", (err) => {
-        if (err) throw err;
+const instance = await DuckDBInstance.create(':memory:');
+const connection = await instance.connect();
 
-        db.all(`
-            SELECT user_id,
-              window_funnel(INTERVAL '1 hour', event_time,
-                event_type = 'view',
-                event_type = 'cart',
-                event_type = 'purchase') as steps
-            FROM read_parquet('events.parquet')
-            GROUP BY user_id
-        `, (err, rows) => {
-            console.log(rows);
-        });
-    });
-});
+await connection.run('INSTALL behavioral FROM community');
+await connection.run('LOAD behavioral');
+
+const reader = await connection.runAndReadAll(`
+  SELECT user_id,
+    window_funnel(INTERVAL '1 hour', event_time,
+      event_type = 'view',
+      event_type = 'cart',
+      event_type = 'purchase') AS steps
+  FROM read_parquet('events.parquet')
+  GROUP BY user_id
+`);
+console.log(reader.getRowObjects());
 ```
 
 ### How do I use this extension with dbt?
 
-dbt-duckdb supports loading community extensions. Add the extension to your
-`profiles.yml`:
+Add `behavioral` from `community` to `profiles.yml` with `dbt-duckdb`:
 
 ```yaml
 my_project:
@@ -768,7 +716,7 @@ my_project:
           repo: community
 ```
 
-Then use the behavioral functions directly in your dbt models:
+Then call the functions directly in SQL models:
 
 ```sql
 -- models/staging/stg_user_funnels.sql
@@ -780,69 +728,54 @@ SELECT
         event_type = 'view',
         event_type = 'cart',
         event_type = 'purchase'
-    ) as furthest_step
+    ) AS furthest_step
 FROM {{ ref('stg_events') }}
 GROUP BY user_id
 ```
 
-```sql
--- models/staging/stg_user_sessions.sql
-SELECT
-    user_id,
-    event_time,
-    sessionize(event_time, INTERVAL '30 minutes') OVER (
-        PARTITION BY user_id ORDER BY event_time
-    ) as session_id
-FROM {{ ref('stg_events') }}
-```
-
 ### Can I use the extension in DuckDB's WASM or HTTP client?
 
-No. The extension is a native loadable binary (`.so` on Linux, `.dylib` on macOS)
-and requires the native DuckDB runtime. It cannot be loaded in DuckDB-WASM
-(browser) or through the DuckDB HTTP API without a native DuckDB server process
-backing the connection.
+Not yet. The extension is distributed as a native binary (`.so` on Linux,
+`.dylib` on macOS, `.dll` on Windows) and requires a native DuckDB runtime.
+While CI verifies that the crate compiles for `wasm32-unknown-emscripten`,
+DuckDB-WASM targets remain excluded from community distribution pending
+end-to-end Emscripten linking and browser load verification.
 
 ## Performance
 
 ### How fast is the extension?
 
-The current numbers, with their intervals, the machine and the build, are on
-the [Performance](./internals/performance.md) page: Criterion.rs microbenchmarks
-of the Rust aggregate state, and end-to-end SQL timings for 10 million rows.
-
-See the [Performance](./internals/performance.md) page for full methodology and
-optimization history.
+See [Performance](./internals/performance.md) for Criterion.rs microbenchmarks
+(up to 1B elements) and 10M-row SQL timings (`scripts/bench-sql.sh`), and
+[ClickBench `hits` Benchmark](./internals/hits-benchmark.md) for real-data
+10M & 100M web-analytics comparisons against plain SQL and ClickHouse `26.12.1`.
 
 ### Can I run the benchmarks myself?
 
-Yes:
-
-```bash
-cargo bench                    # Run all benchmarks
-cargo bench -- sessionize      # Run a specific group
-cargo bench -- sequence_match  # Another specific group
-```
-
-Results are stored in `target/criterion/` and automatically compared against
-previous runs.
+Yes — see [Benchmarking Methodology](./operations/benchmarking.md) for full
+instructions covering Criterion (`cargo bench`), `scripts/bench-sql.sh`, and
+`scripts/bench-hits.py`.
 
 ### What can I do to improve query performance?
 
-1. **Pre-filter by time range.** Reduce the number of events before applying
-   behavioral functions. A `WHERE event_time >= '2024-01-01'` clause can
-   dramatically reduce the working set.
+1. **Pre-filter by time range.** A `WHERE event_time >= TIMESTAMP '2024-01-01'`
+   clause pushes straight into Parquet row-group pruning and shrinks every
+   user's event vector.
 
-2. **Use `GROUP BY` to keep group sizes reasonable.** Partitioning by `user_id`
-   ensures each group contains only one user's events rather than the entire table.
+2. **Compute multiple behavioral metrics in one `GROUP BY` scan.** Putting
+   `window_funnel`, `window_funnel_events`, `sequence_match`, and
+   `sequence_count` in the same `SELECT ... GROUP BY user_id` avoids scanning
+   and hashing the table multiple times.
 
-3. **Don't add `ORDER BY` for the functions' sake.** Every event-collecting
-   function sorts by timestamp itself, and when rows already arrive in
-   timestamp order (for example, from a file written in that order) a
-   presorted check skips the O(n log n) sort. Never put `ORDER BY` inside the
-   call (`window_funnel(... ORDER BY ts)`): it crashes DuckDB before 2.0.0 (see
-   [Which query shapes crash DuckDB?](#which-query-shapes-crash-duckdb)).
+3. **Keep `sequence_next_node` labels concise (`<= 10 B` UTF-8) when practical.**
+   Values of 10 UTF-8 bytes or fewer pack inline inside each 24-byte
+   `StoredEvent` with zero external value-buffer traffic.
 
-4. **Use Parquet format.** Parquet's columnar storage and predicate pushdown
-   work well with DuckDB's query optimizer, reducing I/O for behavioral queries
-   that typically read only a few columns.
+4. **Don't add `ORDER BY` for the functions' sake.** Every event-collecting
+   function handles unsorted input internally (`sequence_next_node` in O(n)
+   without sorting; funnels and sequences with an O(n) presorted check that
+   skips `pdqsort` whenever Parquet files are already ordered by timestamp).
+
+5. **Add `ORDER BY` before `LIMIT` on large `GROUP BY` queries.** Prevents
+   DuckDB's early-stop `LIMIT` from skipping `destroy` on unreached spilled
+   groups in long-lived sessions.

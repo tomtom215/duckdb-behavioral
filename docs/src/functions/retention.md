@@ -18,8 +18,10 @@ retention(cond1 BOOLEAN, cond2 BOOLEAN [, ...]) -> BOOLEAN[]
 
 Supports 2 to 32 boolean parameters.
 
-**Returns:** `BOOLEAN[]` -- an array of length N where element `i` indicates
-whether condition `i` was satisfied alongside the anchor condition.
+**Returns:** `BOOLEAN[]` -- an array of length N where element `i` (1-indexed)
+indicates whether condition `i` was satisfied alongside the anchor condition.
+Over zero input rows (an empty table with no `GROUP BY`), returns an empty list
+`[]` (length 0, not `NULL`).
 
 ## Usage
 
@@ -61,17 +63,31 @@ Result: `[true, true, false]`
 - Month 1 retention is confirmed (row 2 satisfies `cond2`, anchor was met by row 1).
 - Month 2 was never satisfied.
 
+## Errors & NULL Handling
+
+- **`NULL` boolean conditions** count as `false` (never raise an error and never
+  turn the output list element `NULL`).
+- **Empty input (0 rows)** returns `[]` (empty `BOOLEAN[]`, not `NULL`).
+- **Arity limits:** Passing fewer than 2 or more than 32 boolean arguments
+  raises a DuckDB binder error (overload limit is 2..=32).
+- **List output size limit:** Writing more than `2^28` (`268,435,456`) total
+  boolean elements into a single output chunk is rejected cleanly via a SQL
+  error rather than overflowing DuckDB's `LIST` child vector.
+
 ## Implementation
 
-Conditions are tracked as a `u32` bitmask, where bit `i` is set when condition
-`i` evaluates to true for any row. The combine operation is a single bitwise OR.
+`RetentionState` (16 B, inline `FfiState` = 24 B, zero heap allocations) tracks
+met conditions in a `u32` bitmask (`conditions_met`) plus `num_conditions`.
+Update batches runs of equal states, short-circuits once all `N` bits are set,
+uses word-level `validity_words` checks on nullable boolean columns, and keeps
+already-satisfied non-matching runs read-only. Combine is a single bitwise OR.
 
 | Operation | Complexity |
 |---|---|
-| Update | O(k) where k = number of conditions |
+| Update | O(k) where k = number of conditions (early-exits when saturated) |
 | Combine | O(1) |
 | Finalize | O(k) |
-| Space | O(1) -- a single `u32` bitmask |
+| Space | O(1) -- 24 B inline `FfiState` (zero heap allocations; constant-size even in running windows) |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 

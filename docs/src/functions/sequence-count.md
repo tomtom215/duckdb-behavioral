@@ -18,8 +18,9 @@ sequence_count(pattern VARCHAR, timestamp TIMESTAMP,
 | `timestamp` | `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `DATE`, `TIMESTAMP_S`, or `TIMESTAMP_MS` | Event timestamp (see [Timestamp types](#timestamp-types)) |
 | `cond1..condN` | `BOOLEAN` | Event conditions (2 to 32) |
 
-**Returns:** `BIGINT` -- the number of non-overlapping matches of the pattern
-in the event stream.
+**Returns:** `BIGINT` (nullable) -- the number of non-overlapping matches of the
+pattern in the event stream, or `NULL` for an empty group, an all-`NULL`-timestamp
+group, or a group with no non-`NULL` pattern.
 
 ## Usage
 
@@ -36,7 +37,9 @@ GROUP BY user_id;
 
 ## Behavior
 
-1. Events are sorted by timestamp.
+1. Only rows matching at least one condition are stored (see
+   [`sequence_match`: Which events count](./sequence-match.md#which-events-count)),
+   and stored events sort deterministically by `(timestamp, conditions)`.
 2. The pattern is compiled and matched with the same engine as
    [`sequence_match`](./sequence-match.md).
 3. Each time the pattern matches, the count increments and the search resumes
@@ -45,7 +48,8 @@ GROUP BY user_id;
 4. Matches are non-overlapping: once a set of events is consumed by a match,
    those events cannot participate in another match. A match that consumes no
    events (only a pattern made of `.*` alone) still advances one event, as in
-   ClickHouse, so `sequence_count('.*', ...)` counts one match per event.
+   ClickHouse, so `sequence_count('.*', ...)` counts one match per **stored**
+   event (returning `0` when all rows in a valid group have all-false conditions).
 
 ### Example
 
@@ -70,7 +74,7 @@ Result: `2`
 Uses the same pattern syntax as [`sequence_match`](./sequence-match.md). Refer
 to that page for the full syntax reference.
 
-## Errors
+## Errors & NULL Handling
 
 A malformed pattern aborts the query with the parser's position-annotated
 message instead of silently returning `NULL`:
@@ -79,18 +83,22 @@ message instead of silently returning `NULL`:
 sequence_count: invalid sequence pattern '(?1)(?': pattern error at position 6: ...
 ```
 
-An out-of-range condition number and a time constraint with no `(?N)` or `.`
-before it are errors too (see [`sequence_match`](./sequence-match.md#errors)).
+Shares all validation rules with
+[`sequence_match`](./sequence-match.md#errors--null-handling) (empty patterns,
+out-of-range conditions, leading time constraints, `> i64::MAX` thresholds,
+1,024-step / 64 KiB caps, conflicting per-group patterns, coarse timestamp
+overflow, invalid UTF-8, and OOM).
 
-A `NULL` pattern yields a `NULL` result (lenient), matching SQL aggregate
-conventions.
+**`NULL` and empty input:**
 
-The `pattern` argument must be the same for every row of a group (normally a
-literal). A group with two different non-`NULL` values is an error, whatever
-the row order (`... the pattern argument must be the same for every row of a
-group`). `NULL` values are ignored.
+- A group with no rows, only `NULL`-timestamp rows, or no non-`NULL` pattern
+  returns `NULL`.
+- Rows with a `NULL` pattern still contribute their events if another row in
+  the group supplies a valid pattern; non-`NULL` patterns on `NULL`-timestamp
+  rows are still validated and recorded.
+- `NULL` boolean conditions count as `false`.
 
-### Timestamp types
+## Timestamp Types
 
 `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS`, `DATE`, `TIMESTAMP_S`,
 `TIMESTAMP_MS` (all DuckDB 1.3.2+ releases), and `TIMESTAMPTZ_NS` (DuckDB 2.0+,
@@ -114,10 +122,10 @@ probed dynamically at load time) are all accepted via native overloads:
 
 | Operation | Complexity |
 |---|---|
-| Update | O(1) amortized (event append) |
-| Combine | O(m) where m = events in other state |
-| Finalize | As [`sequence_match`](./sequence-match.md#implementation) |
-| Space | O(n) -- all collected events |
+| Update | O(1) amortized (read-only on non-matching rows; lock-free `u16` pattern interning) |
+| Combine | O(m) where m = stored events in other state |
+| Finalize | As [`sequence_match`](./sequence-match.md#implementation) (no backtracking iteration cap; handles 10M-event single groups cleanly) |
+| Space | O(n) stored matching events (`SequenceState` = 72 B, inline `FfiState` = 80 B for `<= 2` events) + O(n · s) bits + O(n) `i32` scratch during general-matcher finalize |
 
 Measured throughput is on the [Performance](../internals/performance.md) page.
 

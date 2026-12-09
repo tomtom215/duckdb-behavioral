@@ -1,177 +1,168 @@
 # CI/CD
 
-The project uses GitHub Actions for continuous integration, end-to-end testing,
-and release management. All workflows are defined in `.github/workflows/`; the
-toolchain, cache, and prebuilt-libduckdb handling every job shares lives in one
-composite action, `.github/actions/setup-rust`.
+The repository uses GitHub Actions for continuous integration, multi-version
+DuckDB end-to-end testing, security scanning, documentation deployment, and
+provenance-attested releases. All workflows live in `.github/workflows/`;
+shared toolchain, caching, and prebuilt-`libduckdb` setup lives in the
+composite action `.github/actions/setup-rust`.
 
 ## Workflows
 
 ### CI (`ci.yml`)
 
-Runs on every push to `main` and every pull request. Fourteen jobs cover code
-quality across several dimensions, and the single **CI Gate** job is the only
-required status check: it fails if any job in its `needs` list did not succeed.
-A new job must be added to that list (the informational `coverage` job is
-deliberately not in it, so the required check does not wait for it). The
-workflow sets `DUCKDB_DOWNLOAD_LIB=1` (so the extension-load tests link a
-prebuilt libduckdb instead of compiling DuckDB from source) and
-`QUACK_RS_REQUIRE_STRICT_ABI=1`, and every `cargo` call uses `--locked`. A push
-to `main` is never cancelled by a later one; a pull request's superseded run is.
+Triggered on every push to `main`, every pull request targeting `main`, and
+manually via `workflow_dispatch`. Fourteen jobs enforce correctness, memory
+safety, ABI stability, and hygiene. **CI Gate** is the single required status
+check — it succeeds only when every job in its `needs` list succeeds (the
+informational `coverage` job is intentionally outside `CI Gate` so required
+merges do not wait for coverage instrumentation).
 
-| Job | Purpose | Tool |
-|-----|---------|------|
-| **fmt** | Formatting verification | `cargo fmt --all -- --check` |
-| **clippy** | Zero-warning lint enforcement, including the unsafe-code lints; also type-checks every target, benchmarks included | `cargo clippy --all-targets --all-features -- -D warnings` |
-| **test** | 610 unit tests + 44 in-process integration tests, then the doc-test, on Linux, macOS, and Windows (`--lib --tests`, not `--all-targets`, which would run the Criterion benchmarks as tests at full scale) | `cargo nextest run --lib --tests --all-features --profile ci`, then `cargo test --doc` |
-| **doc** | Documentation builds without warnings | `cargo doc --no-deps --document-private-items` with `-Dwarnings` |
-| **msrv** | Minimum Supported Rust Version (1.88) | the `setup-rust` action with `toolchain: "1.88"`, then `cargo check --all-targets --all-features` |
-| **cross-check** | The library compiles for platforms CI does not execute: DuckDB-WASM (not shipped), Windows x86_64 (served by the community channel), macOS x86_64 and Linux ARM64 (built, not run, by the release workflow) | `cargo check --target <target> --lib` for `wasm32-unknown-emscripten`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` |
-| **miri** | Undefined-behavior, uninitialized-byte, and Stacked Borrows verification on pure-Rust core, `MockRegistrar` registration tests, `validity_words` bitmap tests, and FFI string-slot layout tests | `cargo miri test --lib` (nightly) |
-| **asan** | Memory-safety and leak checking on the pure-Rust unit + property test suite | `RUSTFLAGS="-Z sanitizer=address"` `cargo test --lib` (nightly) |
-| **fuzz-smoke** | 10-second per-target libFuzzer smoke on all 4 targets (`parse`, `sequence`, `funnel`, and `next_node`) on every PR | `cargo fuzz run` (nightly) |
-| **deny** | License, advisory, and source auditing for both the root crate and `fuzz/` | `cargo-deny` |
-| **hygiene** | Unused dependencies, spelling, workflow lint and security audit, shell scripts, license headers, documentation consistency | `cargo machete --with-metadata`, `typos`, `actionlint`, `zizmor`, `shellcheck`, `scripts/add-spdx-headers.sh --check`, `scripts/check-docs.py` |
-| **coverage** | Code coverage reporting (informational, not in the gate) | `cargo llvm-cov nextest --all-features` + Codecov |
-| **e2e** | The reusable `e2e.yml` below | |
-| **ci-gate** | Required status check gate | `jq` over `toJSON(needs)` |
+Every job sets `QUACK_RS_REQUIRE_STRICT_ABI=1` and passes `--locked` to
+`cargo` (the only exception is `fuzz-smoke`, where `cargo fuzz` manages its
+detached `fuzz/` manifest, whose lockfile consistency is verified by
+`scripts/check-docs.py`). Jobs passing `--all-features` (`clippy`, `test`,
+`msrv`, `coverage`) set `DUCKDB_DOWNLOAD_LIB=1` so the `e2e` feature links a
+prebuilt `libduckdb`; jobs building `--lib` or `--doc` explicitly set
+`DUCKDB_DOWNLOAD_LIB=0` so `libduckdb-sys` stays header-only. Pushes to `main`
+are never cancelled; superseded pull-request runs are cancelled automatically.
 
-The repository has no `cargo-semver-checks` job: the crate is not published
-(`publish = false`) and its Rust API is internal; the SQL surface is the API,
-and the exact overload counts are asserted in `tests/extension_load.rs` and
-`scripts/compat-check.sh`.
+| Job | Purpose | Command / Tool |
+|---|---|---|
+| **fmt** | Formatting check | `cargo fmt --all -- --check` |
+| **clippy** | Zero-warning pedantic/nursery/cargo lints + type-checking every target (including benches) | `DUCKDB_DOWNLOAD_LIB=1 cargo clippy --all-targets --all-features --locked -- -D warnings` |
+| **test** | 610 unit tests + 44 in-process integration tests + 1 doc-test on **Linux, macOS, and Windows** | `cargo nextest run --lib --tests --all-features --locked --profile ci`, then `DUCKDB_DOWNLOAD_LIB=0 cargo test --doc --locked` |
+| **doc** | Zero-warning rustdoc check | `DUCKDB_DOWNLOAD_LIB=0 RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items --locked` |
+| **msrv** | Minimum Supported Rust Version (`1.88`) | `setup-rust` (`toolchain: "1.88"`) + `DUCKDB_DOWNLOAD_LIB=1 cargo check --all-targets --all-features --locked` |
+| **cross-check** | Verifies `--lib` compiles for targets without native E2E runners here (`wasm32-unknown-emscripten` not shipped; `osx_amd64` cross-built in `release.yml`; plus `x86_64-pc-windows-msvc` and `aarch64-unknown-linux-gnu`) | `DUCKDB_DOWNLOAD_LIB=0 cargo check --target <target> --lib --locked` |
+| **miri** | Undefined behavior, uninitialized bytes, and Stacked Borrows on core + `MockRegistrar` + FFI string-slot & `validity_words` layout tests | `MIRIFLAGS="-Zmiri-disable-isolation" cargo miri test --lib --locked -- <module filters>` (nightly) |
+| **asan** | Memory-safety and leak detection across the pure-Rust unit + property suite | `RUSTFLAGS="-Z sanitizer=address" ASAN_OPTIONS="allocator_may_return_null=1:detect_leaks=1" cargo test --target x86_64-unknown-linux-gnu --lib --locked` (nightly) |
+| **fuzz-smoke** | 10-second per-target libFuzzer smoke on all 4 targets (`parse`, `sequence`, `funnel`, `next_node`) | `cargo fuzz run "$TARGET" -- -max_total_time=10 -timeout=5 -dict=fuzz/dict.txt` (nightly) |
+| **deny** | Advisories, licenses, bans, and sources for **both** root crate and `fuzz/` (`--config fuzz/deny.toml`) | `EmbarkStudios/cargo-deny-action` |
+| **hygiene** | Unused deps, spelling, workflow lint/security, shell scripts, SPDX headers, doc consistency | `cargo machete --with-metadata`, `typos`, `actionlint` (SHA-256 verified), `zizmor --offline --min-severity medium .github`, `shellcheck scripts/*.sh`, `scripts/add-spdx-headers.sh --check`, `python3 -I scripts/check-docs.py` |
+| **coverage** | LCOV code coverage uploaded to Codecov (informational, `continue-on-error: true`) | `cargo llvm-cov nextest --all-features --locked --lcov` |
+| **e2e** | Reusable `e2e.yml` workflow below | |
+| **ci-gate** | Required status check gate | `jq -e 'all(.[]; .result == "success")'` over `toJSON(needs)` |
 
-**One compiler everywhere.** `rust-toolchain.toml` pins the toolchain
-(1.100.1 at the time of writing). The `setup-rust` action installs exactly that
-and exports `RUSTUP_TOOLCHAIN`, which outranks the toolchain file, so the MSRV
-job really runs 1.88. (Before that, a bare `cargo check` after installing 1.87
-silently ran the pinned toolchain; see `LESSONS.md`, lesson 19.) Only pushes to
-`main` save the cargo cache; pull requests restore it.
+There is no `cargo-semver-checks` job because the crate is `publish = false`:
+the SQL surface is the public API, enforced by exact overload-count assertions
+in `tests/extension_load.rs`, `MockRegistrar` tests, and `scripts/compat-check.sh`.
+
+**Pinned toolchain everywhere:** `rust-toolchain.toml` pins `1.100.1`. The
+`setup-rust` composite action exports `RUSTUP_TOOLCHAIN` explicitly so MSRV
+(`1.88`) and canary runs (`nightly`/`stable`/`beta`) genuinely override
+`rust-toolchain.toml`. Only pushes to `main` save the Cargo cache; pull
+requests restore read-only caches.
 
 ### E2E (`e2e.yml`)
 
-A reusable workflow (`workflow_call`, also runnable by hand) that `ci.yml`
-calls. It builds the extension with the community Makefile exactly as the
-community-extensions CI does, then asserts results.
+A reusable workflow (`workflow_call` + `workflow_dispatch`) invoked by `ci.yml`.
+Builds the extension through DuckDB's community Makefile and asserts behavior
+across seven DuckDB releases:
 
-| Step | What it checks |
-|------|----------------|
-| `make configure release` | The extension builds and is stamped for the stable C API (`C_STRUCT`, C API v1.2.0) |
-| `make test_release` | The SQL logic tests in `test/sql/` (8 files, 102 directives: 68 result-checked queries + 34 statements) pass in DuckDB 2.0.1 |
-| `scripts/check-stable-api.py` (Linux) | The unstripped library calls only C API functions inside the stable prefix of `duckdb_ext_api_v1` (76 of 548 slots, highest 306, limit 357), so the C API v1.2.0 stamp stays true |
-| `scripts/compat-check.sh` | 25 asserted queries (33 on DuckDB 2.x, where the crash shapes of duckdb/duckdb#26109 and `TIMESTAMPTZ_NS` checks also run) covering all 8 functions, `TIMESTAMPTZ`, `TIMESTAMP_NS`, NULLs, error messages, the exact overload count (1,556 on 1.x / 1,810 on 2.0+), and one `GROUP BY` run at 1 and 4 threads that must give identical rows |
+| Step | What it verifies |
+|---|---|
+| `make configure release` + `git diff --exit-code -- Cargo.lock` | Builds and stamps the stable C API binary (`C_STRUCT`, C API `v1.2.0`) and confirms `make` did not silently alter `Cargo.lock` |
+| `make test_release` | Passes all 8 SQL logic test files (102 directives: 68 result-checked queries + 34 statements) in DuckDB `2.0.1` |
+| `scripts/check-stable-api.py` (Linux) | Confirms every called C API slot lies inside the 357-slot stable prefix of `duckdb_ext_api_v1` (76 of 548 used; highest 306) |
+| `scripts/compat-check.sh` | Runs 25 asserted queries on every release (33 on DuckDB 2.x, adding `duckdb/duckdb#26109` crash shapes and `TIMESTAMPTZ_NS`), checking all 8 aggregates, `behavioral_version()`, error messages, exact overload counts (1,556 on 1.x / 1,810 on 2.0+), and 1-thread vs 4-thread determinism |
 
-`build` runs these on Linux x86_64 and macOS ARM64. The `compat` job then loads
-the Linux binary into DuckDB v1.3.2, v1.4.4, v1.4.5, v1.5.0, v1.5.6, and v2.0.0 (v2.0.1
-runs in the build job) and runs the same script, so one binary is shown to answer identically on every release with
-that C API. `scripts/install-duckdb-cli.sh` downloads the CLIs (DuckDB 2.0.0
-renamed its assets: `.tar.gz` for 2.x, `.zip` before).
+The `build` job executes on **Linux x86_64** and **macOS ARM64**; the `compat`
+job then loads that exact Linux binary into DuckDB `v1.3.2`, `v1.4.4`, `v1.4.5`,
+`v1.5.0`, `v1.5.6`, and `v2.0.0` (`v2.0.1` runs in `build`) to prove
+single-binary compatibility.
 
 ### Scheduled (`scheduled.yml`)
 
-Weekly (Monday 04:23 UTC) and on demand. A red run is a heads-up, not a blocked
-merge:
+Runs weekly (Mondays 04:23 UTC) and on demand (`workflow_dispatch`) to detect
+upstream drift early:
 
-| Job | Question it answers |
-|-----|---------------------|
-| **advisories** | Did a RustSec advisory land for a locked dependency? (`cargo deny check advisories`) |
-| **toolchain** (stable, beta) | Would the next Rust release break clippy or the tests? |
-| **latest-deps** | Do the tests pass after `cargo update` (what a build without `--locked` gets)? |
-| **duckdb-nightly** | Does the stamped binary still load and answer in the DuckDB nightly (`pip install --pre duckdb`, `scripts/nightly-smoke.py`)? |
-| **fuzz** (parse, sequence, funnel, next_node) | Does coverage-guided fuzzing (`fuzz/`, two minutes per target) find a panic, a hang or a broken invariant? A crashing input is kept as an artifact |
+| Job | What it checks |
+|---|---|
+| **advisories** | `cargo-deny check advisories` on both root `Cargo.toml` and `fuzz/Cargo.toml` (`--config fuzz/deny.toml`) |
+| **toolchain** (`stable`, `beta`) | `cargo clippy --all-targets --all-features --locked -- -D warnings` + `cargo test --all-features --locked` on upcoming Rust releases |
+| **latest-deps** | `cargo update` + `cargo test --all-features` (catches regressions for users building without `--locked`) |
+| **duckdb-nightly** | Loads the stamped binary into `pip install --pre duckdb` via `scripts/nightly-smoke.py` |
+| **fuzz** (`parse`, `sequence`, `funnel`, `next_node`) | 2 minutes per target (`-max_total_time=120 -timeout=5 -dict=fuzz/dict.txt`); uploads crashing artifacts on failure |
 
 ### CodeQL (`codeql.yml`)
 
-Runs GitHub's CodeQL static analysis for Rust on every push to `main`, every
-pull request, and on a weekly schedule (Monday 06:00 UTC). Uses the
-`security-and-quality` query suite for comprehensive coverage.
-
-- **Triggers**: push to main, PRs, weekly cron
-- **Language**: Rust
-- **Permissions**: `security-events: write` (required to upload SARIF results)
-
-**Prerequisite — Disable Default Setup:**
-
-This workflow uses CodeQL's "advanced setup" (explicit workflow file). GitHub
-does not allow both Default Setup and advanced setup to be active simultaneously.
-If Default Setup is enabled, the SARIF upload will fail with:
-
-> `CodeQL analyses from advanced configurations cannot be processed when the default setup is enabled`
-
-The workflow includes a pre-flight check that detects this conflict and fails
-fast with actionable remediation steps. To resolve:
-
-1. Go to **Settings → Code security → Code scanning → CodeQL analysis**
-2. Click the **⋯** menu → **Disable CodeQL**
-3. Or via CLI: `gh api --method PATCH repos/OWNER/REPO/code-scanning/default-setup -f state=not-configured`
+Runs GitHub CodeQL (`security-and-quality` query suite for Rust) on pushes to
+`main`, pull requests, and Mondays at 06:00 UTC (`security-events: write`).
+Includes a pre-flight guard detecting conflicts with GitHub's Default Setup.
 
 ### Release (`release.yml`)
 
-Triggered on a `vX.Y.Z` tag push, or by hand for an existing tag. The steps and
-the follow-up pull request to the community repository are in
-[`RELEASING.md`](https://github.com/tomtom215/duckdb-behavioral/blob/main/RELEASING.md).
+Triggered on `vX.Y.Z` tag pushes (or `workflow_dispatch` for an existing tag).
+Full release steps and the community-extensions follow-up PR are in
+[`RELEASING.md`](https://github.com/tomtom215/duckdb-behavioral/blob/main/RELEASING.md):
 
-1. **validate**: the tag is SemVer, and `Cargo.toml`, `description.yml` and a
-   `CHANGELOG.md` section all carry the same version. A stable tag must also be
-   a commit of `main` on which the `CI Gate` check passed (pre-release tags are
-   exempt), so a tag on a feature branch cannot publish.
-2. **build** (4 platforms): the community Makefile, a check that the build left
-   `Cargo.lock` unchanged (the Makefile's `cargo build` is not `--locked`), an
-   architecture check with `file`, then on the platforms that can run the
-   binary the SQL logic tests and `scripts/compat-check.sh`. The tests step
-   must not set `DUCKDB_PLATFORM`: extension-ci-tools turns the test targets
-   into no-ops for `linux_amd64` when it is set. Builds use no cargo cache, so
-   a cache written by a pull request cannot influence an attested binary.
-3. **release**: a GitHub release whose notes are the `CHANGELOG.md` section,
-   with `SHA256SUMS.txt` and a build-provenance attestation per archive.
-4. **update-description-ref**: opens a pull request updating
-   `description.yml`'s `repo.ref` on `main` to the tagged commit's SHA,
-   keeping branch protection strictly enforced.
+1. **validate**: Enforces SemVer format, confirms `Cargo.toml`,
+   `description.yml`, and `CHANGELOG.md` agree on the version, and verifies
+   stable tags (no `-` pre-release suffix) are ancestors of `main` with a
+   passing `CI Gate` check run.
+2. **build** (4 platforms, **no Cargo cache**): Runs `make configure release`,
+   asserts `Cargo.lock` was unchanged, verifies architecture via `file`, runs
+   `make test_release` + `scripts/compat-check.sh` on all three native runners
+   (**Linux x86_64**, **Linux ARM64** natively on `ubuntu-24.04-arm`, and
+   **macOS ARM64**; only `osx_amd64` is cross-compiled without running),
+   packages `.tar.gz` + `SHA256SUMS.txt`, and generates a GitHub build
+   provenance attestation (`actions/attest-build-provenance` v4.2.2,
+   SHA-pinned).
+3. **release**: Creates the GitHub Release with `CHANGELOG.md` notes, combined
+   `SHA256SUMS.txt`, and all 4 platform archives.
+4. **update-description-ref** *(stable tag pushes only — skipped on pre-releases
+   and `workflow_dispatch`)*: Opens a pull request updating `description.yml`'s
+   `repo.ref` on `main` to the tagged commit SHA without bypassing branch
+   protection.
 
-| Platform | Runner | Target |
-|----------|--------|--------|
-| Linux x86_64 | `ubuntu-latest` | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | `ubuntu-24.04-arm` (native) | `aarch64-unknown-linux-gnu` |
-| macOS x86_64 | `macos-latest` | `x86_64-apple-darwin` |
-| macOS ARM64 | `macos-latest` | `aarch64-apple-darwin` |
+| Platform | Runner | Target | Native E2E? |
+|---|---|---|---|
+| Linux x86_64 | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | Yes |
+| Linux ARM64 | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | Yes |
+| macOS x86_64 | `macos-latest` | `x86_64-apple-darwin` | Cross-compiled |
+| macOS ARM64 | `macos-latest` | `aarch64-apple-darwin` | Yes |
 
-Inputs reach shell steps through `env:` (never interpolated into the script),
-and each job holds only the permissions it needs.
+### Documentation Site (`pages.yml`)
 
-### Documentation site (`pages.yml`)
+Triggered on pushes to `main` and pull requests touching `docs/`, `demo/`,
+`scripts/generate-seo.py`, or `.github/workflows/pages.yml` (plus
+`workflow_dispatch`). Builds the mdBook (`mdbook 0.4.40` + `mdbook-mermaid
+0.14.0`), copies `demo/index.html` → `docs/book/demo.html`, runs
+`python3 -I scripts/generate-seo.py docs/book` (injecting canonical URLs,
+`og:url`, `noindex` on `print.html`/`404.html`, `sitemap.xml`, and
+`robots.txt`), and deploys to GitHub Pages on pushes to `main`.
 
-Builds the mdBook (v0.4.40 with `mdbook-mermaid` v0.14.0) on every pull request
-that touches `docs/` or `demo/`, so broken links and preprocessor errors fail
-before merge, and deploys it to GitHub Pages on pushes to `main`.
+### Dependabot (`.github/dependabot.yml`)
 
-### Dependabot
-
-Weekly updates for Cargo and GitHub Actions, with a 7-day cooldown and grouped
-pull requests. Every `uses:` is pinned to a commit SHA. `libduckdb-sys`,
-`quack-rs`, and `quack-rs-tools` are locked by `Cargo.lock` and move with the
-DuckDB release the bindings target; review those pull requests against
-"Updating DuckDB version" in `CLAUDE.md`.
+Weekly Monday updates with a **7-day cooldown** across four ecosystems:
+- `github-actions` in `/` and `/.github/actions/setup-rust` (every `uses:` is
+  commit-SHA-pinned)
+- `cargo` in `/` (grouped dev dependencies; `libduckdb-sys` minor/major ignored
+  until `quack-rs` widens its version range)
+- `cargo` in `/fuzz` (root path dependencies `libduckdb-sys`, `quack-rs`,
+  `smallvec` ignored to avoid lockfile drift)
 
 ## Reproducing CI Locally
 
 ```bash
-# The CI checks that run offline, in one command (tools that are not
-# installed are skipped; CI always runs them)
+# Run local CI quality checks in one command (tools not installed are skipped;
+# CI enforces all of them)
 ./scripts/check.sh
 
-# Or one at a time
-cargo test --lib --locked                                  # 610 unit tests, no libduckdb
-DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked   # 610 unit + 44 integration + 1 doc-test
-cargo clippy --all-targets --all-features --locked -- -D warnings
+# Or run individual gates directly
+cargo test --lib --locked                                       # 610 unit tests, no libduckdb
+DUCKDB_DOWNLOAD_LIB=1 cargo test --all-features --locked        # + 44 integration tests
+DUCKDB_DOWNLOAD_LIB=0 cargo test --doc --locked                 # 1 doc-test
+DUCKDB_DOWNLOAD_LIB=1 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo fmt --all -- --check
-RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items --locked
-cargo deny check advisories bans licenses sources
+DUCKDB_DOWNLOAD_LIB=0 RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps --document-private-items --locked
+cargo deny --all-features check advisories bans licenses sources
+cargo deny --manifest-path fuzz/Cargo.toml --all-features --config fuzz/deny.toml check advisories bans licenses sources
+python3 -I scripts/check-docs.py
 
-# Build the extension (requires the submodule); do not set DUCKDB_DOWNLOAD_LIB here
+# Build & verify the stamped extension (requires extension-ci-tools submodule)
 git submodule update --init --recursive
-make configure release
-make test_release        # SQL logic tests
-
-# Assert results through any DuckDB CLI
+QUACK_RS_REQUIRE_STRICT_ABI=1 make configure release
+make test_release
 scripts/compat-check.sh "$(command -v duckdb)" build/release/behavioral.duckdb_extension
 ```
